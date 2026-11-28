@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Time away from the desk after a clock jump (an NTP correction, a missed suspend) no longer counts
+  as screen time: the no-input stretch it cut now goes on.
+- The daemon's memory: it uses one malloc arena instead of one per worker thread, which kept about
+  35 MB between reports, and the tray's tooltip reuses the day total the notifications already
+  count instead of building the same report again.
+- A lock or unlock is handled and logged once (KDE signals it twice), and a config save is read
+  and logged as one reload instead of up to three.
+- Sway: events are read whole, so a busy desktop no longer knocks window tracking out of step.
+- The agent notices read Claude Code's and Codex's logs read-only like everything else (no link
+  followed, no access time changed).
+- `arch-tracker pause 0` and durations too long for the clock are refused instead of ending the
+  pause at once or wrapping into the past.
+- `arch-tracker status`, `doctor` and the dashboard's notice name the desktop the windows come
+  from (GNOME, Hyprland, Sway) instead of KWin; `doctor` checks the daemon's own memory figure.
+- The tray's "paused until" follows the 12-hour clock setting.
+- Renaming a category in Settings keeps its "counts as deep work" tick.
+- A hand-edited setting outside the dashboard's limits is clamped on load, so Settings can still
+  be saved.
+- A folder linked back into itself among the desktop entries is no longer indexed dozens of
+  times, and a malformed /proc line or stored interval can no longer stop a report.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
