@@ -101,8 +101,38 @@ async fn run(
     let mut agent_tick = tokio::time::interval(AGENTS_EVERY);
     agent_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
+    // Claude sessions that send hooks: announced from their events, not the transcripts.
+    let mut hooks = crate::agentwatch::HookWatch::new(crate::util::now_ms());
+    let mut claude = shared.lock().map(|s| s.claude_live.subscribe()).ok();
+    let mut hooks_again: Option<tokio::time::Instant> = None;
     loop {
+        let hook_wait = async {
+            match hooks_again {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        let claude_changed = async {
+            match &mut claude {
+                Some(rx) => rx.changed().await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            _ = hook_wait => {
+                let (notes, again) = hook_notes(&shared, &mut hooks);
+                hooks_again = again;
+                send_all(&conn, &shared, notes, &mut shown, &mut routes).await;
+            }
+            alive = claude_changed => {
+                if !alive {
+                    claude = None;
+                    continue;
+                }
+                let (notes, again) = hook_notes(&shared, &mut hooks);
+                hooks_again = again;
+                send_all(&conn, &shared, notes, &mut shown, &mut routes).await;
+            }
             _ = agent_tick.tick() => {
                 let (cfg, live) = snapshot(&shared);
                 let n = &cfg.notifications;
@@ -111,7 +141,13 @@ async fn run(
                     continue;
                 }
                 let Some(mut w) = watch.take() else { continue };
-                let (agents, focus) = agent_status(&shared);
+                let (mut agents, focus) = agent_status(&shared);
+                // Sessions that send hooks are announced from them (see hook_notes).
+                let hooked: Vec<u32> = shared
+                    .lock()
+                    .map(|s| s.claude_sessions.iter().filter(|c| c.hooked).map(|c| c.pid).collect())
+                    .unwrap_or_default();
+                agents.retain(|a| !hooked.contains(&a.pid));
                 let sound = n.sound;
                 let r = tokio::task::spawn_blocking(move || {
                     let looking = focus.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
@@ -211,6 +247,56 @@ async fn run(
                     routes.remove(&id);
                 }
             },
+        }
+    }
+}
+
+/// Notices for Claude sessions that send hooks, and when to look again.
+fn hook_notes(
+    shared: &SharedRef,
+    hooks: &mut crate::agentwatch::HookWatch,
+) -> (Vec<Note>, Option<tokio::time::Instant>) {
+    let (cfg, live) = snapshot(shared);
+    let n = &cfg.notifications;
+    let now = crate::util::now_ms();
+    if !n.enabled || !n.agents || live.paused {
+        *hooks = crate::agentwatch::HookWatch::new(now);
+        return (vec![], None);
+    }
+    let (sessions, looking) = shared
+        .lock()
+        .map(|s| {
+            let pid = s.status["focus_pid"].as_u64().map(|p| p as u32);
+            (s.claude_sessions.clone(), pid)
+        })
+        .unwrap_or_default();
+    let (notes, again) = hooks.check(&sessions, looking, now);
+    let again = again.map(|at| {
+        tokio::time::Instant::now()
+            + std::time::Duration::from_millis((at - now).max(0) as u64 + 20)
+    });
+    (notes, again)
+}
+
+async fn send_all(
+    conn: &Connection,
+    shared: &SharedRef,
+    notes: Vec<Note>,
+    shown: &mut HashMap<String, u32>,
+    routes: &mut HashMap<u32, String>,
+) {
+    if notes.is_empty() {
+        return;
+    }
+    let sound = snapshot(shared).0.notifications.sound;
+    for note in notes {
+        let replaces = shown.get(&note.family).copied().unwrap_or(0);
+        match notify(conn, &note, replaces, sound).await {
+            Ok(id) => {
+                shown.insert(note.family.clone(), id);
+                routes.insert(id, note.route.clone());
+            }
+            Err(e) => tracing::warn!("notification not shown: {e}"),
         }
     }
 }

@@ -190,6 +190,112 @@ impl Watch {
     }
 }
 
+/// Claude Code sessions that send hooks: their notices come from the exact events, the
+/// moment they happen (after the same grace), instead of from the transcripts.
+#[derive(Default)]
+pub struct HookWatch {
+    started: i64,
+    /// Per session: the state (and when it began) already announced or seen.
+    handled: HashMap<u32, (crate::overlay::sessions::State, i64)>,
+}
+
+impl HookWatch {
+    pub fn new(now: i64) -> HookWatch {
+        HookWatch {
+            started: now,
+            handled: HashMap::new(),
+        }
+    }
+
+    /// The notices due now, and when to look again (a turn still in its grace period).
+    /// `looking`: the process in the terminal tab in front of you.
+    pub fn check(
+        &mut self,
+        sessions: &[crate::overlay::sessions::Session],
+        looking: Option<u32>,
+        now: i64,
+    ) -> (Vec<Note>, Option<i64>) {
+        use crate::overlay::sessions::State;
+        self.handled
+            .retain(|pid, _| sessions.iter().any(|s| s.pid == *pid));
+        let mut notes = vec![];
+        let mut again: Option<i64> = None;
+        for s in sessions.iter().filter(|s| s.hooked) {
+            if !matches!(s.state, State::Done | State::Waiting) {
+                self.handled.remove(&s.pid);
+                continue;
+            }
+            let key = (s.state, s.since);
+            if self.handled.get(&s.pid) == Some(&key) {
+                continue;
+            }
+            if s.since < self.started || now - s.since > STALE_MS || looking == Some(s.pid) {
+                self.handled.insert(s.pid, key);
+                continue;
+            }
+            if now - s.since < GRACE_MS {
+                let at = s.since + GRACE_MS;
+                again = Some(again.map_or(at, |a| a.min(at)));
+                continue;
+            }
+            self.handled.insert(s.pid, key);
+            notes.push(hook_note(s, now));
+        }
+        (notes, again)
+    }
+}
+
+fn hook_note(s: &crate::overlay::sessions::Session, now: i64) -> Note {
+    use crate::overlay::sessions::{Need, State};
+    let project = s
+        .cwd
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("its terminal");
+    let work = s.turn_since.map_or(0, |t| s.since - t).max(0);
+    let worked = if work >= 60_000 && s.state == State::Done {
+        format!(", after {} of work", crate::tray::fmt_dur(work / 1000))
+    } else {
+        String::new()
+    };
+    let (summary, body) = match (s.state, s.need) {
+        (State::Done, _) => (
+            "Claude Code finished".to_string(),
+            format!("In {project}{worked}. It waits for your next message."),
+        ),
+        (_, Some(Need::Permission)) => (
+            "Claude Code needs your permission".into(),
+            format!("In {project}. It waits for you to allow or deny a tool."),
+        ),
+        (_, Some(Need::Question)) => (
+            "Claude Code has a question".into(),
+            format!("In {project}. It waits for your answer."),
+        ),
+        (_, Some(Need::Plan)) => (
+            "Claude Code has a plan for you".into(),
+            format!("In {project}. It waits for you to approve it."),
+        ),
+        (_, Some(Need::Error)) => (
+            "Claude Code stopped".into(),
+            format!("In {project}. The turn ended on an API error."),
+        ),
+        _ => (
+            "Claude Code is waiting for you".into(),
+            format!("In {project}. It needs your answer to go on."),
+        ),
+    };
+    let _ = now;
+    Note {
+        key: format!("agent:{}", s.pid),
+        family: format!("agent:{}", s.pid),
+        route: format!("focus:{}", s.pid),
+        summary,
+        body,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum What {
     Done,
@@ -518,6 +624,85 @@ mod tests {
         assert_eq!(
             codex_turn(&[started, aborted].join("\n")),
             Some(Turn::Stopped)
+        );
+    }
+
+    fn session(
+        pid: u32,
+        state: crate::overlay::sessions::State,
+        since: i64,
+    ) -> crate::overlay::sessions::Session {
+        let mut t = crate::overlay::sessions::Table::default();
+        let m = crate::overlay::hook::Msg {
+            v: 1,
+            pid,
+            ev: "UserPromptSubmit".into(),
+            cwd: "/home/u/code/atlas".into(),
+            ..Default::default()
+        };
+        t.hook(&m, since - 120_000, 0);
+        let mut s = t.sessions.remove(&pid).unwrap();
+        s.state = state;
+        s.since = since;
+        s
+    }
+
+    #[test]
+    fn hook_sessions_are_announced_after_the_grace_unless_you_look() {
+        use crate::overlay::sessions::{Need, State};
+        let mut w = HookWatch::new(0);
+        let done = session(7, State::Done, 10_000);
+        // Within the grace: nothing yet, look again when it ends.
+        let (n, again) = w.check(std::slice::from_ref(&done), None, 11_000);
+        assert!(n.is_empty());
+        assert_eq!(again, Some(10_000 + GRACE_MS));
+        let (n, _) = w.check(std::slice::from_ref(&done), None, 13_500);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].summary, "Claude Code finished");
+        assert_eq!(
+            n[0].body,
+            "In atlas, after 2m of work. It waits for your next message."
+        );
+        assert_eq!(n[0].route, "focus:7");
+        // Once.
+        assert!(
+            w.check(std::slice::from_ref(&done), None, 20_000)
+                .0
+                .is_empty()
+        );
+        // A permission prompt in front of you: nothing; elsewhere: said what it needs.
+        let mut ask = session(7, State::Waiting, 30_000);
+        ask.need = Some(Need::Permission);
+        assert!(
+            w.check(std::slice::from_ref(&ask), Some(7), 34_000)
+                .0
+                .is_empty()
+        );
+        let mut ask2 = session(8, State::Waiting, 30_000);
+        ask2.need = Some(Need::Question);
+        let (n, _) = w.check(&[ask2], None, 34_000);
+        assert_eq!(n[0].summary, "Claude Code has a question");
+        // What happened before the daemon started, or long ago, is not announced.
+        let mut w = HookWatch::new(50_000);
+        assert!(
+            w.check(&[session(9, State::Done, 40_000)], None, 60_000)
+                .0
+                .is_empty()
+        );
+        assert!(
+            w.check(
+                &[session(9, State::Done, 70_000)],
+                None,
+                70_000 + STALE_MS + 1
+            )
+            .0
+            .is_empty()
+        );
+        // Working sessions never are.
+        assert!(
+            w.check(&[session(9, State::Working, 80_000)], None, 90_000)
+                .0
+                .is_empty()
         );
     }
 

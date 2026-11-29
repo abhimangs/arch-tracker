@@ -21,6 +21,13 @@ All notable changes to this project are documented here. The format follows
   show what is in place.
 - `arch-tracker overlay show|hide|reset|status`.
 
+### Changed
+
+- Claude Code's "finished" and "waiting for you" notices come from its hooks: the moment it stops
+  or asks, saying what it needs, and never for a turn you stopped. Codex, opencode and other agents
+  keep the check of their logs.
+- A click on an agent's notice also switches Ghostty to its tab.
+
 ### Fixed
 
 - Time away from the desk after a clock jump (an NTP correction, a missed suspend) no longer counts
