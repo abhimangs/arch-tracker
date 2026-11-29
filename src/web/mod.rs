@@ -162,10 +162,6 @@ fn router(ctx: Ctx) -> Router {
         .route("/api/pause", post(api_pause))
         .route("/api/recompute", post(api_recompute))
         .route("/api/notify-test", post(api_notify_test))
-        .route(
-            "/api/claude-hooks",
-            get(api_claude_hooks).post(api_claude_hooks_post),
-        )
         .route("/api/overlay", post(api_overlay))
         .route("/api/folders", get(api_folders))
         .route("/api/resume", post(api_resume))
@@ -1184,61 +1180,6 @@ async fn api_notify_test(State(ctx): State<Ctx>) -> Response {
             "Notifications are not running.",
         ),
     }
-}
-
-/// Claude Code's hooks as installed now, the overlay's state and the open sessions.
-async fn api_claude_hooks(State(ctx): State<Ctx>) -> Response {
-    let (overlay, sessions) = ctx
-        .web
-        .shared
-        .lock()
-        .map(|s| (s.overlay_status.clone(), s.claude_sessions.clone()))
-        .unwrap_or_default();
-    blocking(move || {
-        Ok(json!({
-            "hooks": crate::claude_hooks::status(),
-            "overlay": overlay,
-            "sessions": sessions,
-        }))
-    })
-    .await
-}
-
-#[derive(Deserialize)]
-struct HooksBody {
-    /// "install" or "remove".
-    action: String,
-}
-
-/// Installs or removes arch-tracker's hooks in Claude Code's settings.json (only its own
-/// entries change).
-async fn api_claude_hooks_post(
-    State(ctx): State<Ctx>,
-    JsonBody(b): JsonBody<HooksBody>,
-) -> Response {
-    if ctx.web.viewer {
-        return err(StatusCode::FORBIDDEN, VIEWER_MSG);
-    }
-    let install = match b.action.as_str() {
-        "install" => true,
-        "remove" => false,
-        _ => {
-            return err_field(
-                StatusCode::BAD_REQUEST,
-                "Choose install or remove.",
-                "action",
-            );
-        }
-    };
-    blocking(move || {
-        let out = if install {
-            crate::claude_hooks::install()?
-        } else {
-            crate::claude_hooks::remove()?
-        };
-        Ok(json!({"outcome": out, "hooks": crate::claude_hooks::status()}))
-    })
-    .await
 }
 
 #[derive(Deserialize)]

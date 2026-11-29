@@ -190,18 +190,18 @@ impl Watch {
     }
 }
 
-/// Claude Code sessions that send hooks: their notices come from the exact events, the
-/// moment they happen (after the same grace), instead of from the transcripts.
+/// Claude Code sessions with a live status (from Claude Code itself): their notices come the
+/// moment the status changes (after the same grace), instead of from the transcripts.
 #[derive(Default)]
-pub struct HookWatch {
+pub struct LiveWatch {
     started: i64,
     /// Per session: the state (and when it began) already announced or seen.
     handled: HashMap<u32, (crate::overlay::sessions::State, i64)>,
 }
 
-impl HookWatch {
-    pub fn new(now: i64) -> HookWatch {
-        HookWatch {
+impl LiveWatch {
+    pub fn new(now: i64) -> LiveWatch {
+        LiveWatch {
             started: now,
             handled: HashMap::new(),
         }
@@ -220,7 +220,7 @@ impl HookWatch {
             .retain(|pid, _| sessions.iter().any(|s| s.pid == *pid));
         let mut notes = vec![];
         let mut again: Option<i64> = None;
-        for s in sessions.iter().filter(|s| s.hooked) {
+        for s in sessions.iter().filter(|s| s.live) {
             if !matches!(s.state, State::Done | State::Waiting) {
                 self.handled.remove(&s.pid);
                 continue;
@@ -239,13 +239,13 @@ impl HookWatch {
                 continue;
             }
             self.handled.insert(s.pid, key);
-            notes.push(hook_note(s, now));
+            notes.push(live_note(s));
         }
         (notes, again)
     }
 }
 
-fn hook_note(s: &crate::overlay::sessions::Session, now: i64) -> Note {
+fn live_note(s: &crate::overlay::sessions::Session) -> Note {
     use crate::overlay::sessions::{Need, State};
     let project = s
         .cwd
@@ -269,24 +269,19 @@ fn hook_note(s: &crate::overlay::sessions::Session, now: i64) -> Note {
             "Claude Code needs your permission".into(),
             format!("In {project}. It waits for you to allow or deny a tool."),
         ),
-        (_, Some(Need::Question)) => (
-            "Claude Code has a question".into(),
-            format!("In {project}. It waits for your answer."),
+        (_, Some(Need::Answer)) => (
+            "Claude Code needs your answer".into(),
+            format!("In {project}. It asked you something and waits."),
         ),
-        (_, Some(Need::Plan)) => (
-            "Claude Code has a plan for you".into(),
-            format!("In {project}. It waits for you to approve it."),
-        ),
-        (_, Some(Need::Error)) => (
-            "Claude Code stopped".into(),
-            format!("In {project}. The turn ended on an API error."),
+        (_, Some(Need::Dialog)) => (
+            "Claude Code is waiting for you".into(),
+            format!("In {project}. A dialog is open in it."),
         ),
         _ => (
             "Claude Code is waiting for you".into(),
             format!("In {project}. It needs your answer to go on."),
         ),
     };
-    let _ = now;
     Note {
         key: format!("agent:{}", s.pid),
         family: format!("agent:{}", s.pid),
@@ -633,14 +628,14 @@ mod tests {
         since: i64,
     ) -> crate::overlay::sessions::Session {
         let mut t = crate::overlay::sessions::Table::default();
-        let m = crate::overlay::hook::Msg {
-            v: 1,
+        let r = crate::overlay::sessions::Record {
             pid,
-            ev: "UserPromptSubmit".into(),
             cwd: "/home/u/code/atlas".into(),
+            kind: Some("interactive".into()),
+            status: Some("busy".into()),
             ..Default::default()
         };
-        t.hook(&m, since - 120_000, 0);
+        t.apply(&r, since - 120_000);
         let mut s = t.sessions.remove(&pid).unwrap();
         s.state = state;
         s.since = since;
@@ -648,9 +643,9 @@ mod tests {
     }
 
     #[test]
-    fn hook_sessions_are_announced_after_the_grace_unless_you_look() {
+    fn live_sessions_are_announced_after_the_grace_unless_you_look() {
         use crate::overlay::sessions::{Need, State};
-        let mut w = HookWatch::new(0);
+        let mut w = LiveWatch::new(0);
         let done = session(7, State::Done, 10_000);
         // Within the grace: nothing yet, look again when it ends.
         let (n, again) = w.check(std::slice::from_ref(&done), None, 11_000);
@@ -679,11 +674,11 @@ mod tests {
                 .is_empty()
         );
         let mut ask2 = session(8, State::Waiting, 30_000);
-        ask2.need = Some(Need::Question);
+        ask2.need = Some(Need::Answer);
         let (n, _) = w.check(&[ask2], None, 34_000);
-        assert_eq!(n[0].summary, "Claude Code has a question");
+        assert_eq!(n[0].summary, "Claude Code needs your answer");
         // What happened before the daemon started, or long ago, is not announced.
-        let mut w = HookWatch::new(50_000);
+        let mut w = LiveWatch::new(50_000);
         assert!(
             w.check(&[session(9, State::Done, 40_000)], None, 60_000)
                 .0

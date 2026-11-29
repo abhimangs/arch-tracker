@@ -640,7 +640,6 @@ pub fn run() -> Result<()> {
             Err(e) => println!("GNOME: could not switch the Shell extension on: {e:#}"),
         }
     }
-    claude_hooks_step();
     let chromium = !chromium_browsers().is_empty();
     let firefox = !firefox_browsers().is_empty();
     println!();
@@ -654,53 +653,6 @@ pub fn run() -> Result<()> {
         print_firefox_steps(&ext);
     }
     Ok(())
-}
-
-/// Claude Code: the hooks that drive the Claude overlay and the agent notices.
-fn claude_hooks_step() {
-    let path = crate::claude_hooks::settings_path();
-    let shown = util::abbreviate_home(&path);
-    let claude = std::process::Command::new("sh")
-        .args(["-c", "command -v claude"])
-        .output()
-        .is_ok_and(|o| !o.stdout.is_empty());
-    println!();
-    if !claude && !path.exists() {
-        println!("Claude Code: not found. After installing it, run: arch-tracker hooks install");
-        return;
-    }
-    println!("Claude Code: hooks for the Claude overlay and agent notices, in {shown}");
-    match crate::claude_hooks::install() {
-        Ok(out) if !out.changed() => println!("  already in place; nothing changed."),
-        Ok(out) => {
-            if !out.added.is_empty() {
-                println!("  added: {}", out.added.join(", "));
-            }
-            if !out.replaced.is_empty() {
-                println!(
-                    "  replaced (they differed from arch-tracker's): {}",
-                    out.replaced.join(", ")
-                );
-            }
-            if !out.removed.is_empty() {
-                println!(
-                    "  removed (duplicates or unused): {}",
-                    out.removed.join(", ")
-                );
-            }
-            println!(
-                "  Each runs \"arch-tracker hook\" in the background; Claude never waits for it."
-            );
-            println!("  Nothing else in the file changed.");
-            if let Some(b) = &out.backup {
-                println!("  The file as it was: {}", util::abbreviate_home(b));
-            }
-        }
-        Err(e) => {
-            println!("  not changed: {e:#}\n  Add them later with: arch-tracker hooks install")
-        }
-    }
-    println!("  See them: arch-tracker hooks status    Take them out: arch-tracker hooks remove");
 }
 
 fn print_chromium_steps(dir: &Path) {

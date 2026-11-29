@@ -1,6 +1,5 @@
 mod agentwatch;
 mod alerts;
-mod claude_hooks;
 mod config;
 mod daemon;
 mod demo;
@@ -83,19 +82,11 @@ enum Cmd {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Claude Code hooks for the Claude overlay and agent notices: install, remove or status.
-    Hooks {
-        #[arg(value_enum, default_value_t = HooksAction::Status)]
-        action: HooksAction,
-    },
     /// The Claude overlay: show (after hiding it with its ×), hide, reset its place, or status.
     Overlay {
         #[arg(value_enum, default_value_t = OverlayAction::Status)]
         action: OverlayAction,
     },
-    /// Run by Claude Code's hooks: reads one event on stdin and tells the daemon.
-    #[command(hide = true)]
-    Hook,
     /// Export raw recorded intervals, e.g. "export --from 2026-11-01 --to 2026-11-22 --format csv".
     Export {
         #[arg(long)]
@@ -105,16 +96,6 @@ enum Cmd {
         #[arg(long, default_value = "csv")]
         format: String,
     },
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum HooksAction {
-    /// Add arch-tracker's entries to Claude Code's settings.json (once; fixes wrong ones).
-    Install,
-    /// Take every arch-tracker entry out again.
-    Remove,
-    /// Show what is installed.
-    Status,
 }
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
@@ -130,9 +111,10 @@ enum OverlayAction {
 }
 
 fn main() {
-    // Claude Code runs this on every hook event: answer before anything else starts up.
+    // Earlier development builds had Claude Code run "arch-tracker hook"; a leftover entry
+    // must never fail Claude: read what it sends and finish at once.
     if std::env::args_os().nth(1).is_some_and(|a| a == "hook") {
-        overlay::hook::run();
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
         return;
     }
     if let Err(e) = real_main() {
@@ -256,11 +238,6 @@ fn real_main() -> Result<()> {
             println!("Tracking resumed.");
             Ok(())
         }
-        Cmd::Hook => {
-            overlay::hook::run();
-            Ok(())
-        }
-        Cmd::Hooks { action } => hooks_cmd(action),
         Cmd::Overlay {
             action: OverlayAction::Run,
         } => {
@@ -287,105 +264,6 @@ fn real_main() -> Result<()> {
     }
 }
 
-/// `arch-tracker hooks`: install, remove or show Claude Code's hooks, step by step.
-fn hooks_cmd(action: HooksAction) -> Result<()> {
-    let path = claude_hooks::settings_path();
-    let shown = util::abbreviate_home(&path);
-    match action {
-        HooksAction::Status => {
-            print_hooks(&claude_hooks::status());
-            Ok(())
-        }
-        HooksAction::Install => {
-            let out = claude_hooks::install()?;
-            if !out.changed() {
-                println!("Claude Code's hooks are already in place in {shown}; nothing changed.");
-            } else {
-                println!("Claude Code's hooks, in {shown}:");
-                for e in &out.added {
-                    println!("  added     {e}");
-                }
-                for e in &out.replaced {
-                    println!("  replaced  {e} (it was different from what arch-tracker writes)");
-                }
-                for e in &out.removed {
-                    println!(
-                        "  removed   {e} (a duplicate, or an event arch-tracker no longer uses)"
-                    );
-                }
-                if let Some(b) = &out.backup {
-                    println!("The file as it was before: {}", util::abbreviate_home(b));
-                }
-            }
-            for e in &out.skipped {
-                println!(
-                    "  skipped   {e}: its entry in settings.json is not a list, so it was left as it is"
-                );
-            }
-            println!();
-            print_hooks(&claude_hooks::status());
-            Ok(())
-        }
-        HooksAction::Remove => {
-            let out = claude_hooks::remove()?;
-            if out.removed.is_empty() {
-                println!("No arch-tracker hooks in {shown}; nothing changed.");
-            } else {
-                println!(
-                    "Removed arch-tracker's hooks from {shown}: {}.",
-                    out.removed.join(", ")
-                );
-                println!("Everything else in the file is as it was.");
-                if let Some(b) = &out.backup {
-                    println!("The file as it was before: {}", util::abbreviate_home(b));
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn print_hooks(st: &claude_hooks::Status) {
-    use claude_hooks::EntryState;
-    println!("Claude Code hooks in {}", util::abbreviate_home(&st.path));
-    if let Some(e) = &st.error {
-        println!("  The file can't be changed: {e}.");
-        println!("  Fix it, then run: arch-tracker hooks install");
-        return;
-    }
-    for (event, state, why) in &st.events {
-        let mark = match state {
-            EntryState::Ok => "ok       ",
-            EntryState::Missing => "missing  ",
-            EntryState::Outdated => "outdated ",
-            EntryState::Duplicated => "twice    ",
-            EntryState::Unreadable => "can't read",
-        };
-        println!("  {mark} {event:<19} {why}");
-    }
-    if st.strays > 0 {
-        println!(
-            "  {} arch-tracker entr{} under events it no longer uses",
-            st.strays,
-            if st.strays == 1 { "y" } else { "ies" }
-        );
-    }
-    if st.all_disabled {
-        println!(
-            "  \"disableAllHooks\": true is set in this file: Claude Code runs no hooks at all."
-        );
-    }
-    if st.complete() {
-        println!(
-            "Each one runs \"arch-tracker hook\" in the background; Claude never waits for it."
-        );
-    } else if st.absent() {
-        println!("Not installed. Add them with: arch-tracker hooks install");
-    } else {
-        println!("Fix them with: arch-tracker hooks install (only arch-tracker's entries change)");
-    }
-}
-
 fn print_overlay(v: &serde_json::Value) {
     let o = &v["overlay"];
     let state = if !o["enabled"].as_bool().unwrap_or(false) {
@@ -400,37 +278,40 @@ fn print_overlay(v: &serde_json::Value) {
         "waiting for a Claude session".to_string()
     };
     println!("Overlay  {state}");
-    let n = v["sessions"].as_array().map_or(0, |a| a.len());
-    println!("Sessions {n} open");
-    if let Some(at) = o["last_event_ms"].as_i64().filter(|t| *t > 0) {
-        let lat = o["latency_us"].as_u64().unwrap_or(0);
+    let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
+    let live = sessions.iter().filter(|s| s["live"] == true).count();
+    println!(
+        "Sessions {} open ({live} with their status from Claude Code)",
+        sessions.len()
+    );
+    let dirs: Vec<&str> = o["watching"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|d| d.as_str()).collect())
+        .unwrap_or_default();
+    if dirs.is_empty() {
         println!(
-            "Hooks    {} events, the last at {} ({:.1} ms from Claude to the overlay)",
-            o["events"],
+            "Status   no Claude Code session folder yet (~/.claude/sessions appears once Claude Code runs)"
+        );
+    } else if let Some(at) = o["last_update_ms"].as_i64().filter(|t| *t > 0) {
+        println!(
+            "Status   from {}; the last change at {} reached the overlay {} ms after Claude Code wrote it",
+            dirs.join(", "),
             clock(at),
-            lat as f64 / 1000.0
+            o["delay_ms"].as_i64().unwrap_or(0)
         );
     } else {
-        println!("Hooks    no events yet (arch-tracker hooks status)");
+        println!("Status   watching {}", dirs.join(", "));
     }
 }
 
 /// The overlay alone, in the foreground: hook events in, Clawd on screen, its messages printed.
 fn overlay_run() -> Result<()> {
-    if block_on(ipc::call(&ipc::Request::Status)).is_ok() {
-        bail!(
-            "the daemon is running and owns the hook socket: stop it first (systemctl --user stop arch-tracker)"
-        );
-    }
     let cfg = config::Config::load().unwrap_or_default();
     let mut settings = overlay::Settings::from_config(&cfg.overlay);
     settings.enabled = true;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let _handle = overlay::spawn(settings, tx);
-    println!(
-        "Overlay running; listening on {}. Ctrl+C to stop.",
-        overlay::hook::socket_path().display()
-    );
+    println!("Overlay running (Ctrl+C to stop).");
     while let Some(msg) = rx.blocking_recv() {
         match msg {
             overlay::Out::Sessions(s) => {

@@ -101,8 +101,8 @@ async fn run(
     let mut agent_tick = tokio::time::interval(AGENTS_EVERY);
     agent_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
-    // Claude sessions that send hooks: announced from their events, not the transcripts.
-    let mut hooks = crate::agentwatch::HookWatch::new(crate::util::now_ms());
+    // Claude sessions with a live status: announced from it, not from the transcripts.
+    let mut hooks = crate::agentwatch::LiveWatch::new(crate::util::now_ms());
     let mut claude = shared.lock().map(|s| s.claude_live.subscribe()).ok();
     let mut hooks_again: Option<tokio::time::Instant> = None;
     loop {
@@ -120,7 +120,7 @@ async fn run(
         };
         tokio::select! {
             _ = hook_wait => {
-                let (notes, again) = hook_notes(&shared, &mut hooks);
+                let (notes, again) = live_notes(&shared, &mut hooks);
                 hooks_again = again;
                 send_all(&conn, &shared, notes, &mut shown, &mut routes).await;
             }
@@ -129,7 +129,7 @@ async fn run(
                     claude = None;
                     continue;
                 }
-                let (notes, again) = hook_notes(&shared, &mut hooks);
+                let (notes, again) = live_notes(&shared, &mut hooks);
                 hooks_again = again;
                 send_all(&conn, &shared, notes, &mut shown, &mut routes).await;
             }
@@ -142,12 +142,12 @@ async fn run(
                 }
                 let Some(mut w) = watch.take() else { continue };
                 let (mut agents, focus) = agent_status(&shared);
-                // Sessions that send hooks are announced from them (see hook_notes).
-                let hooked: Vec<u32> = shared
+                // Sessions with a live status are announced from it (see live_notes).
+                let live: Vec<u32> = shared
                     .lock()
-                    .map(|s| s.claude_sessions.iter().filter(|c| c.hooked).map(|c| c.pid).collect())
+                    .map(|s| s.claude_sessions.iter().filter(|c| c.live).map(|c| c.pid).collect())
                     .unwrap_or_default();
-                agents.retain(|a| !hooked.contains(&a.pid));
+                agents.retain(|a| !live.contains(&a.pid));
                 let sound = n.sound;
                 let r = tokio::task::spawn_blocking(move || {
                     let looking = focus.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
@@ -251,16 +251,16 @@ async fn run(
     }
 }
 
-/// Notices for Claude sessions that send hooks, and when to look again.
-fn hook_notes(
+/// Notices for Claude sessions with a live status, and when to look again.
+fn live_notes(
     shared: &SharedRef,
-    hooks: &mut crate::agentwatch::HookWatch,
+    hooks: &mut crate::agentwatch::LiveWatch,
 ) -> (Vec<Note>, Option<tokio::time::Instant>) {
     let (cfg, live) = snapshot(shared);
     let n = &cfg.notifications;
     let now = crate::util::now_ms();
     if !n.enabled || !n.agents || live.paused {
-        *hooks = crate::agentwatch::HookWatch::new(now);
+        *hooks = crate::agentwatch::LiveWatch::new(now);
         return (vec![], None);
     }
     let (sessions, looking) = shared

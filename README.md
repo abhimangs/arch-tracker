@@ -65,7 +65,7 @@ fullscreen ones too, and shows what Claude is doing:
 | --- | --- |
 | Asleep | The session is open, between turns |
 | Building, hammer in hand | Working on your prompt |
-| Blinking a beacon | Needs you: a permission prompt, a question, a plan to approve, an MCP form, or an API error |
+| Blinking a beacon | Needs you: a permission prompt, a question or plan to approve, an MCP form, or another dialog |
 | Celebrating | Finished, until you look at that session |
 
 - Click him to jump straight to that session: the kitty tab and split, the tmux window and pane, or
@@ -77,15 +77,11 @@ fullscreen ones too, and shows what Claude is doing:
   Claude overlay can give each session its own Clawd instead, and sets his size, the label (on hover
   by default) and the frame rate.
 
-Claude Code tells the overlay what it is doing through its hooks, the moment it happens.
-`arch-tracker setup` adds them to `~/.claude/settings.json` (so do `arch-tracker hooks install`
-and the button in Settings). Each runs `arch-tracker hook` in the background, so Claude never
-waits for it, and an event reaches the overlay in under a millisecond. Installing is surgical: an
-entry already in place is left alone, a wrong one is replaced on its own, duplicates are removed,
-nothing else in the file changes, and the file as it was is kept as `settings.json.arch-tracker.bak`.
-`arch-tracker hooks remove` takes them out again. Sessions that started before the hooks were in
-place are shown from their activity until their first event. An Esc that stops a turn fires no hook:
-the overlay notices it in the session's transcript.
+Clawd follows the status Claude Code itself keeps for every session in `~/.claude/sessions`
+(busy, waiting for you and why, idle; the file goes away when the session ends). arch-tracker
+watches that folder, so there is nothing to install or set up, a change reaches Clawd within
+milliseconds, and nothing is spent while nothing changes. Sessions of a Claude Code too old to
+keep that status are shown asleep rather than guessed at.
 
 The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
@@ -244,8 +240,7 @@ listen_on unix:/tmp/kitty.sock
 | `arch-tracker doctor` | Check every source, with fixes |
 | `arch-tracker export --from 2026-11-01 --to 2026-11-22 --format csv` | Every recorded interval, as CSV or JSON |
 | `arch-tracker serve --db copy.db` | A read-only dashboard for any database, without tracking |
-| `arch-tracker setup` | Unpack the extensions and register the bridge in every installed browser, and add Claude Code's hooks |
-| `arch-tracker hooks [install\|remove\|status]` | Claude Code's hooks for the overlay and the agent notices: add them, take them out, or see what is in place |
+| `arch-tracker setup` | Unpack the extensions and register the bridge in every installed browser |
 | `arch-tracker overlay [show\|hide\|reset\|status]` | The Claude overlay: show it again after its ×, hide it, move it back to the top right, or see its state |
 
 ## Configuration
@@ -296,10 +291,9 @@ are picked up live. You can change:
   counts and its folder are kept; prompts, replies and file contents are never stored. Claude Code
   deletes transcripts after 30 days by default (`cleanupPeriodDays`); arch-tracker keeps the
   counts. Switch it off under Settings → AI agents.
-- Claude Code's hooks send the daemon only the event's kind, its session id, Claude's process id,
-  its folder and the transcript's path: never a prompt, a tool's input or output, or a message, and
-  none of it is stored. To jump to a Ghostty tab, Ghostty's surface id is read from Claude's
-  environment at the click and forgotten.
+- The Claude overlay reads only each session's status, kind and folder from Claude Code's
+  `~/.claude/sessions` (read-only, nothing stored), never what a session says. To jump to a
+  Ghostty tab, Ghostty's surface id is read from Claude's environment at the click and forgotten.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 

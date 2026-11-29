@@ -10,24 +10,22 @@ All notable changes to this project are documented here. The format follows
 
 - The Claude overlay: Clawd, the Claude Code mascot, on top of every window while a Claude Code
   session is open. He sleeps between turns, builds while Claude works, blinks a beacon when it
-  needs you (a permission, a question, a plan, an MCP form, an API error) and celebrates when it is
-  done. Click him to jump to that exact session (kitty tab and split, tmux pane, Ghostty tab), drag
+  needs you (a permission, a question or plan to approve, an MCP form, another dialog) and
+  celebrates when it is done. Click him to jump to that exact session (kitty tab and split, tmux pane, Ghostty tab), drag
   him anywhere, scroll over him to resize him, right-click him for his settings, hide him with his ×
   and bring him back from the tray menu. One Clawd for all sessions or one each; his size (a
   slider), label and frame rate are in Settings → Claude overlay, linked from the tray menu and the
-  Claude Code page. A session without hooks sleeps instead of being guessed at.
-- Claude Code hooks, so the overlay and the notices learn what Claude does the moment it happens:
-  `arch-tracker setup`, `arch-tracker hooks install` or Settings add them to Claude Code's
-  settings.json and touch nothing else (an entry in place stays, a wrong one is replaced, duplicates
-  go, a backup is kept); `arch-tracker hooks remove` takes them out; `hooks status` and `doctor`
-  show what is in place.
+  Claude Code page.
+- The overlay and Claude's notices follow the status Claude Code itself keeps for each session
+  (`~/.claude/sessions`: busy, waiting for you and why, idle), watched with inotify: exact, within
+  milliseconds, nothing to install, and nothing spent while nothing changes.
 - `arch-tracker overlay show|hide|reset|status`.
 
 ### Changed
 
-- Claude Code's "finished" and "waiting for you" notices come from its hooks: the moment it stops
-  or asks, saying what it needs, and never for a turn you stopped. Codex, opencode and other agents
-  keep the check of their logs.
+- Claude Code's "finished" and "waiting for you" notices come from that status: the moment it
+  stops or asks, saying what it needs (a permission, an answer), and never for a turn you stopped.
+  Codex, opencode and other agents keep the check of their logs.
 - A click on an agent's notice also switches Ghostty to its tab.
 
 ### Fixed

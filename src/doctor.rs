@@ -36,83 +36,60 @@ impl Report {
     }
 }
 
-/// Claude Code's hooks (the overlay and agent notices) and the overlay itself.
+/// The Claude overlay: where Claude Code's own session status is read, and the overlay itself.
 fn claude_checks(r: &mut Report, s: &serde_json::Value) {
-    let st = crate::claude_hooks::status();
-    let file = util::abbreviate_home(&st.path);
-    let claude_found =
-        st.exists || sh("sh", &["-c", "command -v claude"]).is_some_and(|p| !p.is_empty());
-    if !claude_found {
-        r.note(
-            "Claude Code",
-            "not found (no claude command, no ~/.claude/settings.json): no hooks needed",
-        );
-        return;
-    }
-    if let Some(e) = &st.error {
-        r.line(
-            false,
-            &format!("Claude Code hooks: {file} can't be changed ({e})"),
-            "Fix the file, then run: arch-tracker hooks install",
-        );
-    } else if st.complete() {
-        r.line(
-            true,
-            &format!("Claude Code hooks in {file} ({} events)", st.events.len()),
-            "",
-        );
-    } else {
-        let off: Vec<String> = st
-            .events
-            .iter()
-            .filter(|e| e.1 != crate::claude_hooks::EntryState::Ok)
-            .map(|e| format!("{} ({:?})", e.0, e.1).to_lowercase())
-            .collect();
-        let what = if st.absent() {
-            "not installed".to_string()
-        } else {
-            off.join(", ")
-        };
-        r.line(
-            false,
-            &format!("Claude Code hooks in {file}: {what}"),
-            "Run: arch-tracker hooks install (only arch-tracker's entries change; see arch-tracker hooks status)",
-        );
-    }
-    if st.all_disabled {
-        r.line(
-            false,
-            &format!("Claude Code runs hooks (\"disableAllHooks\" is true in {file})"),
-            "Remove \"disableAllHooks\": true from that file, or the overlay can't follow Claude",
-        );
-    }
-    if !st.absent() {
-        let on_path = sh("sh", &["-c", "command -v arch-tracker"]).is_some_and(|p| !p.is_empty());
-        r.line(
-            on_path,
-            "arch-tracker is on PATH (the hooks run it by name)",
-            "Install the package, or put the arch-tracker binary in a folder on PATH",
-        );
-    }
     let o = &s["overlay"];
     if o.is_null() {
         return;
     }
-    let events = o["events"].as_u64().unwrap_or(0);
-    if events > 0 {
-        let lat = o["latency_us"].as_u64().unwrap_or(0) as f64 / 1000.0;
+    let claude = sh("sh", &["-c", "command -v claude"]).is_some_and(|p| !p.is_empty())
+        || crate::overlay::session_dirs().iter().any(|d| d.is_dir());
+    if !claude {
         r.note(
-            "Claude hook events",
+            "Claude Code",
+            "not found: the overlay shows up once a Claude Code session runs",
+        );
+        return;
+    }
+    let watching: Vec<&str> = o["watching"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|d| d.as_str()).collect())
+        .unwrap_or_default();
+    let sessions = s["claude_sessions"].as_array().cloned().unwrap_or_default();
+    let live = sessions.iter().filter(|x| x["live"] == true).count();
+    if watching.is_empty() {
+        r.line(
+            false,
+            "Claude Code's session status (~/.claude/sessions)",
+            "Claude Code writes it while a session runs: start one, then run arch-tracker doctor again",
+        );
+    } else {
+        r.line(
+            true,
             &format!(
-                "{events} received since the daemon started; the last took {lat:.1} ms to arrive"
+                "Claude Code's session status, read from {}",
+                watching.join(", ")
+            ),
+            "",
+        );
+    }
+    if sessions.len() > live {
+        r.note(
+            "Claude sessions without a status of their own",
+            &format!(
+                "{} shown asleep: their Claude Code is older than the status it keeps per session; updating it fixes this",
+                sessions.len() - live
             ),
         );
     }
-    if let Some(e) = o["hook_error"].as_str() {
-        r.line(
-            false,
-            &format!("hook events can't be received: {e}"),
-            "systemctl --user restart arch-tracker",
+    let updates = o["updates"].as_u64().unwrap_or(0);
+    if updates > 0 {
+        r.note(
+            "Claude status changes",
+            &format!(
+                "{updates} read since the daemon started; the last reached the overlay {} ms after Claude Code wrote it",
+                o["delay_ms"].as_i64().unwrap_or(0)
+            ),
         );
     }
     if !o["enabled"].as_bool().unwrap_or(false) {
@@ -126,7 +103,11 @@ fn claude_checks(r: &mut Report, s: &serde_json::Value) {
             "hidden with its ×: show it from the tray menu or with: arch-tracker overlay show",
         );
     } else if let Some(e) = o["error"].as_str() {
-        r.line(false, &format!("Claude overlay can't show: {e}"), "It needs a compositor with the layer shell (KDE Plasma, Hyprland, Sway); GNOME has none.");
+        r.line(
+            false,
+            &format!("Claude overlay can't show: {e}"),
+            "It needs a compositor with the layer shell (KDE Plasma, Hyprland, Sway); GNOME has none.",
+        );
     } else {
         r.line(
             true,

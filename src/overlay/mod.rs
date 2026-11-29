@@ -1,45 +1,44 @@
-//! The Claude overlay: Clawd, always on top, showing what each Claude Code session is doing
-//! (from its hooks), and the session state the agent notices use.
+//! The Claude overlay: Clawd, always on top, showing what each Claude Code session is doing, and
+//! the session state the agent notices use.
 //!
-//! One thread runs everything with a single poll(): the hook socket, the daemon's commands
-//! (an eventfd wakes it), inotify on the transcripts of busy sessions (for an Esc), a pidfd
-//! per session (it ended) and the Wayland connection. Timers only run while there is
-//! something to animate, or while a permission prompt waits (its approval is watched).
+//! Claude Code keeps the status of every session it runs in ~/.claude/sessions/<pid>.json:
+//! "busy", "waiting" (with what for: a permission prompt, an answer, a dialog) or "idle", and it
+//! removes the file when the session ends. The overlay watches that folder (inotify: nothing to
+//! install, no cost while nothing changes) and reads only that status, the folder and the kind
+//! of session; never anything a session says.
+//!
+//! One thread runs everything with a single poll(): the folder watch, the daemon's commands (an
+//! eventfd wakes it), a pidfd per session (it ended) and the Wayland connection. Its only timer
+//! is the next animation frame while Clawd is on screen.
 
 pub mod anim;
 pub mod draw;
 pub mod font;
-pub mod hook;
 pub mod sessions;
 pub mod window;
 
 use draw::{Art, Cell, Geometry, Labels};
 use serde::{Deserialize, Serialize};
-use sessions::{Session, State, Table};
+use sessions::{Record, Session, State, Table};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use window::{Place, UiEvent, Window};
 
-/// How often an open permission prompt checks whether you approved it.
-const ASK_EVERY: Duration = Duration::from_millis(250);
-/// A new shell under Claude counts as the approved command once it has lived this long
-/// (hooks and status lines are shorter-lived, and run under sh).
-const ASK_SHELL_MS: u128 = 400;
 /// A turn that ends while you are looking at its tab celebrates this long, then sleeps.
 const SEEN_DONE: Duration = Duration::from_millis(2500);
-const READ_MAX: u64 = 4 << 20;
 /// Clawd's height limits and the change per wheel notch, in pixels.
 pub const SIZE_MIN: u32 = 24;
 pub const SIZE_MAX: u32 = 256;
 const SIZE_STEP: i32 = 4;
-/// How long a session that said it ended is not brought back from the process list.
+/// How long a session whose file went away is not brought back from the process list (the
+/// process takes a moment to exit).
 const ENDED_GRACE: Duration = Duration::from_secs(10);
+/// A session file larger than this is not Claude Code's.
+const RECORD_MAX: u64 = 64 << 10;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -103,13 +102,13 @@ pub struct Status {
     pub shown: bool,
     /// Why the overlay can't show (no Wayland, no layer shell).
     pub error: Option<String>,
-    /// Why hook events can't be received.
-    pub hook_error: Option<String>,
-    /// Hook events received since the daemon started, and when the last one came.
-    pub events: u64,
-    pub last_event_ms: i64,
-    /// How long the last event took from Claude to the overlay, in µs.
-    pub latency_us: u64,
+    /// The folders of Claude Code's session status being watched.
+    pub watching: Vec<String>,
+    /// Status changes read since the daemon started, when the last came, and how long it took
+    /// from Claude Code writing it to the overlay reading it (ms).
+    pub updates: u64,
+    pub last_update_ms: i64,
+    pub delay_ms: i64,
 }
 
 #[derive(Clone)]
@@ -167,6 +166,19 @@ fn store_saved(s: &Saved) {
     }
 }
 
+/// Where Claude Code keeps its sessions' status: $CLAUDE_CONFIG_DIR/sessions, ~/.claude/sessions
+/// and $XDG_CONFIG_HOME/claude/sessions (those that exist).
+pub fn session_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(d).join("sessions"));
+    }
+    dirs.push(crate::util::home().join(".claude/sessions"));
+    dirs.push(crate::util::xdg("XDG_CONFIG_HOME", ".config").join("claude/sessions"));
+    dirs.dedup();
+    dirs
+}
+
 pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::channel();
     // SAFETY: eventfd returns a new descriptor or -1.
@@ -185,29 +197,15 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
     h
 }
 
-/// Per session: what watches it.
-#[derive(Default)]
-struct Watch {
-    pidfd: Option<OwnedFd>,
-    wd: Option<i32>,
-    path: Option<PathBuf>,
-    offset: u64,
-    /// When a permission prompt opened: the process's children then, and new shells seen
-    /// since (with when).
-    ask: Option<(Vec<u32>, HashMap<u32, Instant>)>,
-    /// Your login shell, the one Claude runs commands in.
-    shell: Option<String>,
-}
-
 struct Runtime {
     settings: Settings,
     saved: Saved,
     table: Table,
     order: Vec<u32>,
-    watches: HashMap<u32, Watch>,
+    pidfds: HashMap<u32, OwnedFd>,
     inotify: Option<OwnedFd>,
-    wds: HashMap<i32, u32>,
-    hook: Option<UnixDatagram>,
+    /// Watched folders of session files: watch descriptor -> folder.
+    dirs: HashMap<i32, PathBuf>,
     status: Status,
     sent_status: Option<Status>,
     win: Option<Window>,
@@ -220,10 +218,8 @@ struct Runtime {
     drag: Option<(f64, f64)>,
     looking: Option<u32>,
     seen_at: HashMap<u32, Instant>,
-    /// Sessions that just ended: the tracker's process list may still show them for a moment.
     ended: HashMap<u32, Instant>,
     next_frame: Option<Instant>,
-    next_ask: Option<Instant>,
     out: UnboundedSender<Out>,
     dirty: bool,
 }
@@ -232,27 +228,43 @@ fn now_ms() -> i64 {
     crate::util::now_ms()
 }
 
-/// A Claude process run interactively in a terminal (not `claude -p` or an SDK host).
+/// Fields of /proc/<pid>/stat after the command name.
+fn stat_fields(pid: u32) -> Option<Vec<String>> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = s.rfind(')')?;
+    Some(
+        s[close + 1..]
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// A Claude process run in a terminal (has a tty; not `claude -p`): for processes without a
+/// status file. The arguments are only looked at, never kept.
 fn interactive_claude(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some(close) = stat.rfind(')') else {
-        return false;
-    };
-    let tty: i64 = stat[close + 1..]
-        .split_whitespace()
-        .nth(4)
-        .and_then(|v| v.parse().ok())
+    let tty: i64 = stat_fields(pid)
+        .and_then(|f| f.get(4)?.parse().ok())
         .unwrap_or(0);
     if tty == 0 {
         return false;
     }
-    // The arguments are only looked at, never kept.
     let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     !args
         .split(|b| *b == 0)
         .any(|a| a == b"-p" || a == b"--print")
+}
+
+/// Whether the process the record names is alive and is the one that wrote it (a pid can be
+/// reused after a crash left the file behind).
+fn record_alive(r: &Record) -> bool {
+    let Some(f) = stat_fields(r.pid) else {
+        return false;
+    };
+    match &r.proc_start {
+        Some(start) => f.get(19).map(String::as_str) == Some(start.as_str()),
+        None => true,
+    }
 }
 
 /// One variable from a process's environment, read and forgotten.
@@ -264,23 +276,24 @@ pub fn env_of(pid: u32, name: &str) -> Option<String> {
         .map(|kv| String::from_utf8_lossy(&kv[want.len()..]).into_owned())
 }
 
-/// The children of a process (all its threads').
-fn children(pid: u32) -> Vec<u32> {
-    let mut out = vec![];
-    if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-        for t in rd.flatten() {
-            if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
-                out.extend(s.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
-            }
-        }
-    }
-    out
+/// The pid a session file is named for ("1234.json").
+fn file_pid(name: &str) -> Option<u32> {
+    let pid = name.strip_suffix(".json")?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then(|| pid.parse().ok())?
 }
 
-fn comm(pid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|s| s.trim().to_string())
+/// Reads a session file; None when it isn't one (yet: a file being written reads again when
+/// the write ends).
+fn read_record(path: &Path) -> Option<Record> {
+    let f = crate::sources::claude::open_read_only(path).ok()?;
+    if f.metadata().ok()?.len() > RECORD_MAX {
+        return None;
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(f, RECORD_MAX), &mut text).ok()?;
+    let r: Record = serde_json::from_str(&text).ok()?;
+    let named = path.file_name().and_then(|n| n.to_str()).and_then(file_pid);
+    (named == Some(r.pid)).then_some(r)
 }
 
 fn project_name(cwd: &str) -> String {
@@ -307,10 +320,9 @@ impl Runtime {
             saved: load_saved(),
             table: Table::default(),
             order: vec![],
-            watches: HashMap::new(),
+            pidfds: HashMap::new(),
             inotify: (ino >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ino) }),
-            wds: HashMap::new(),
-            hook: None,
+            dirs: HashMap::new(),
             sent_status: None,
             win: None,
             retry_at: None,
@@ -324,34 +336,14 @@ impl Runtime {
             seen_at: HashMap::new(),
             ended: HashMap::new(),
             next_frame: None,
-            next_ask: None,
             out,
             dirty: true,
         };
         rt.status.hidden = rt.saved.hidden;
-        rt.bind_hook();
+        for d in session_dirs() {
+            rt.watch_dir(d);
+        }
         rt
-    }
-
-    fn bind_hook(&mut self) {
-        let path = hook::socket_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::remove_file(&path);
-        match UnixDatagram::bind(&path) {
-            Ok(s) => {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                let _ = s.set_nonblocking(true);
-                self.hook = Some(s);
-                self.status.hook_error = None;
-            }
-            Err(e) => {
-                tracing::warn!("claude hooks: can't listen on {}: {e}", path.display());
-                self.status.hook_error = Some(format!("can't listen on {}: {e}", path.display()));
-            }
-        }
     }
 
     fn run(&mut self, rx: mpsc::Receiver<Cmd>, wake: RawFd) {
@@ -363,20 +355,11 @@ impl Runtime {
                 self.window_failed(format!("{e:#}"));
             }
             let mut fds: Vec<libc::pollfd> = vec![pollfd(wake)];
-            let ino = self.inotify.as_ref().map(|f| f.as_raw_fd());
-            fds.push(pollfd(ino.unwrap_or(-1)));
-            fds.push(pollfd(self.hook.as_ref().map_or(-1, |h| h.as_raw_fd())));
+            fds.push(pollfd(self.inotify.as_ref().map_or(-1, |f| f.as_raw_fd())));
             fds.push(pollfd(self.win.as_ref().map_or(-1, |w| w.fd())));
-            let pids: Vec<u32> = self
-                .watches
-                .iter()
-                .filter(|(_, w)| w.pidfd.is_some())
-                .map(|(p, _)| *p)
-                .collect();
+            let pids: Vec<u32> = self.pidfds.keys().copied().collect();
             for p in &pids {
-                fds.push(pollfd(
-                    self.watches[p].pidfd.as_ref().map_or(-1, |f| f.as_raw_fd()),
-                ));
+                fds.push(pollfd(self.pidfds[p].as_raw_fd()));
             }
             let timeout = self.timeout();
             // SAFETY: fds is a valid array of pollfd for its length.
@@ -398,26 +381,21 @@ impl Runtime {
                     }
                 }
             }
-            if ready(2) {
-                self.hook_messages();
-            }
             if ready(1) {
-                self.inotify_events();
+                self.dir_events();
             }
             for (i, p) in pids.iter().enumerate() {
-                if ready(4 + i) && self.table.exited(*p) {
-                    self.forget(*p);
-                    self.dirty = true;
+                if ready(3 + i) {
+                    self.end(*p);
                 }
             }
-            if ready(3)
+            if ready(2)
                 && let Some(w) = &mut self.win
                 && let Err(e) = w.read()
             {
                 self.window_failed(format!("{e:#}"));
             }
             self.ui_events();
-            self.check_asks();
             self.check_seen();
             if self.dirty {
                 self.dirty = false;
@@ -433,11 +411,14 @@ impl Runtime {
     }
 
     fn timeout(&self) -> i32 {
+        // Changes not yet shown (the first scan, say): handle them before waiting.
+        if self.dirty {
+            return 0;
+        }
         let now = Instant::now();
         let mut t: Option<Instant> = None;
         for d in [
             self.next_frame,
-            self.next_ask,
             self.retry_at,
             self.seen_at.values().min().copied(),
         ]
@@ -505,13 +486,24 @@ impl Runtime {
                 }
             }
             Cmd::Running(list) => {
+                // Folders that didn't exist at start, and a session's own CLAUDE_CONFIG_DIR.
+                let mut dirs = session_dirs();
+                for (pid, _, _) in &list {
+                    if let Some(d) = env_of(*pid, "CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+                        dirs.push(PathBuf::from(d).join("sessions"));
+                    }
+                }
+                for d in dirs {
+                    self.watch_dir(d);
+                }
+                // Claude processes without a status file: shown asleep.
                 let now = now_ms();
                 self.ended.retain(|_, t| t.elapsed() < ENDED_GRACE);
                 for (pid, _busy, cwd) in list {
-                    if self.ended.contains_key(&pid) {
-                        continue;
-                    }
-                    if !self.table.sessions.contains_key(&pid) && !interactive_claude(pid) {
+                    if self.ended.contains_key(&pid)
+                        || self.table.sessions.contains_key(&pid)
+                        || !interactive_claude(pid)
+                    {
                         continue;
                     }
                     let a = self.table.seen_running(pid, &cwd, now);
@@ -524,264 +516,148 @@ impl Runtime {
         }
     }
 
-    fn hook_messages(&mut self) {
-        let mut buf = vec![0u8; 64 << 10];
-        loop {
-            let Some(sock) = &self.hook else { return };
-            let n = match sock.recv(&mut buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(_) => return,
-            };
-            let Ok(m) = serde_json::from_slice::<hook::Msg>(&buf[..n]) else {
-                continue;
-            };
-            if m.v != 1 {
-                continue;
-            }
-            let known = self.table.sessions.contains_key(&m.pid);
-            if !known && !interactive_claude(m.pid) {
-                continue;
-            }
-            if m.ev != "SessionEnd" {
-                self.ended.remove(&m.pid);
-            }
-            let mono = hook::monotonic_us();
-            let a = self.table.hook(&m, now_ms(), mono);
-            self.status.events += 1;
-            self.status.last_event_ms = now_ms();
-            self.status.latency_us = mono.saturating_sub(m.t);
-            if a.created {
-                self.track(m.pid);
-            }
-            if a.removed {
-                self.forget(m.pid);
-                self.ended.insert(m.pid, Instant::now());
-            }
-            if a.asked
-                && let Some(w) = self.watches.get_mut(&m.pid)
-            {
-                w.ask = Some((children(m.pid), HashMap::new()));
-                self.next_ask = Some(Instant::now() + ASK_EVERY);
-            }
-            if a.changed {
-                self.dirty = true;
-                // Finished while you look at it: a short celebration, then sleep.
-                if let Some(s) = self.table.sessions.get(&m.pid)
-                    && s.state == State::Done
-                    && self.looking == Some(m.pid)
-                {
-                    self.seen_at.insert(m.pid, Instant::now() + SEEN_DONE);
-                }
-            }
-            self.sync_watch(m.pid);
+    /// Watches a folder of session files (once) and reads what is in it.
+    fn watch_dir(&mut self, dir: PathBuf) {
+        if self.dirs.values().any(|d| *d == dir) || !dir.is_dir() {
+            return;
         }
-    }
-
-    /// Starts watching a session's process (and keeps its transcript watch in step).
-    fn track(&mut self, pid: u32) {
-        if !self.order.contains(&pid) {
-            self.order.push(pid);
-        }
-        let w = self.watches.entry(pid).or_default();
-        if w.pidfd.is_none() {
-            // SAFETY: pidfd_open returns a new descriptor or -1.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as i32;
-            if fd >= 0 {
-                w.pidfd = Some(unsafe { OwnedFd::from_raw_fd(fd) });
-            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                // Already gone.
-                self.table.exited(pid);
-                self.forget(pid);
-                return;
-            }
-        }
-        self.sync_watch(pid);
-    }
-
-    fn forget(&mut self, pid: u32) {
-        self.order.retain(|p| *p != pid);
-        self.seen_at.remove(&pid);
-        if let Some(w) = self.watches.remove(&pid)
-            && let Some(wd) = w.wd
-        {
-            self.unwatch(wd);
-        }
-    }
-
-    fn unwatch(&mut self, wd: i32) {
-        self.wds.remove(&wd);
-        if let Some(ino) = &self.inotify {
-            // SAFETY: removes a watch from our own inotify instance.
-            unsafe { libc::inotify_rm_watch(ino.as_raw_fd(), wd) };
-        }
-    }
-
-    /// Watches the transcript while the session works or waits (for an Esc), not otherwise.
-    fn sync_watch(&mut self, pid: u32) {
-        let Some(s) = self.table.sessions.get(&pid) else {
+        let Some(ino) = &self.inotify else { return };
+        let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
             return;
         };
-        let busy = matches!(s.state, State::Working | State::Waiting);
-        let want = s.transcript.clone().filter(|p| busy && valid_transcript(p));
-        let Some(w) = self.watches.get_mut(&pid) else {
-            return;
-        };
-        if w.path == want && (want.is_none() || w.wd.is_some()) {
-            return;
-        }
-        let old = w.wd.take();
-        w.path = want.clone();
-        if let Some(wd) = old {
-            self.unwatch(wd);
-        }
-        let (Some(path), Some(ino)) = (want, &self.inotify) else {
-            return;
-        };
-        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-            return;
-        };
-        // SAFETY: adds a watch on a path to our own inotify instance.
-        let wd = unsafe { libc::inotify_add_watch(ino.as_raw_fd(), c.as_ptr(), libc::IN_MODIFY) };
+        let mask = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_CREATE
+            | libc::IN_MODIFY
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM;
+        // SAFETY: adds a watch on a folder to our own inotify instance.
+        let wd = unsafe { libc::inotify_add_watch(ino.as_raw_fd(), c.as_ptr(), mask) };
         if wd < 0 {
             return;
         }
-        let w = self.watches.get_mut(&pid).expect("found above");
-        w.wd = Some(wd);
-        w.offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        self.wds.insert(wd, pid);
+        self.dirs.insert(wd, dir.clone());
+        self.status.watching = self
+            .dirs
+            .values()
+            .map(|d| crate::util::abbreviate_home(d))
+            .collect();
+        self.status.watching.sort();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if let Some(name) = e.file_name().to_str()
+                    && file_pid(name).is_some()
+                {
+                    self.read_file(&e.path(), false);
+                }
+            }
+        }
     }
 
-    fn inotify_events(&mut self) {
+    fn dir_events(&mut self) {
         let Some(ino) = &self.inotify else { return };
+        let fd = ino.as_raw_fd();
         let mut buf = [0u8; 8192];
-        let mut changed: Vec<u32> = vec![];
+        let mut changed: Vec<(PathBuf, bool)> = vec![];
         loop {
             // SAFETY: reads inotify events into a buffer we own.
-            let n = unsafe {
-                libc::read(
-                    ino.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n <= 0 {
                 break;
             }
             let mut i = 0usize;
             while i + 16 <= n as usize {
                 let wd = i32::from_ne_bytes(buf[i..i + 4].try_into().unwrap_or_default());
+                let mask = u32::from_ne_bytes(buf[i + 4..i + 8].try_into().unwrap_or_default());
                 let len =
                     u32::from_ne_bytes(buf[i + 12..i + 16].try_into().unwrap_or_default()) as usize;
-                if let Some(pid) = self.wds.get(&wd)
-                    && !changed.contains(pid)
+                let end = (i + 16 + len).min(n as usize);
+                let name = std::str::from_utf8(&buf[i + 16..end])
+                    .unwrap_or("")
+                    .trim_end_matches('\0')
+                    .to_string();
+                if mask & libc::IN_IGNORED != 0 {
+                    // The folder itself went away: watch it again if it comes back.
+                    self.dirs.remove(&wd);
+                } else if let Some(dir) = self.dirs.get(&wd)
+                    && file_pid(&name).is_some()
                 {
-                    changed.push(*pid);
+                    let gone = mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0;
+                    let p = dir.join(&name);
+                    changed.retain(|(q, _)| *q != p);
+                    changed.push((p, gone));
                 }
                 i += 16 + len;
             }
         }
-        for pid in changed {
-            self.read_transcript(pid);
+        for (path, gone) in changed {
+            if gone {
+                if let Some(pid) = path.file_name().and_then(|n| n.to_str()).and_then(file_pid)
+                    && self.table.sessions.get(&pid).is_some_and(|s| s.live)
+                {
+                    self.end(pid);
+                }
+            } else {
+                self.read_file(&path, true);
+            }
         }
     }
 
-    /// Reads what was appended to a busy session's transcript: an Esc (or a permission turned
-    /// down) stops the turn; Claude answering after a permission prompt means it is over.
-    fn read_transcript(&mut self, pid: u32) {
-        let Some(w) = self.watches.get_mut(&pid) else {
-            return;
-        };
-        let Some(path) = w.path.clone() else { return };
-        let Ok(mut f) = crate::sources::claude::open_read_only(&path) else {
-            return;
-        };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < w.offset {
-            w.offset = 0; // rewritten
-        }
-        let from = w.offset.max(len.saturating_sub(READ_MAX));
-        if f.seek(SeekFrom::Start(from)).is_err() {
+    /// Reads one session file and applies its status. `live`: Claude Code just wrote it (not the
+    /// first look at the folder), so how long it took to arrive means something.
+    fn read_file(&mut self, path: &Path, live: bool) {
+        let Some(r) = read_record(path) else { return };
+        if !record_alive(&r) {
             return;
         }
-        let mut text = Vec::with_capacity((len - from) as usize);
-        let _ = f.by_ref().take(READ_MAX).read_to_end(&mut text);
-        // Only whole lines; the rest is read next time.
-        let end = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        w.offset = from + end as u64;
         let now = now_ms();
-        for line in text[..end].split(|b| *b == b'\n') {
-            match transcript_line(line) {
-                Some(Seen::Interrupt) => self.dirty |= self.table.interrupted(pid, now),
-                Some(Seen::Reply) => self.dirty |= self.table.permission_answered(pid, now),
-                None => {}
+        let a = self.table.apply(&r, now);
+        self.status.updates += 1;
+        self.status.last_update_ms = now;
+        if live && let Some(at) = r.updated_at.or(r.status_updated_at) {
+            self.status.delay_ms = (now - at).max(0);
+        }
+        if a.created {
+            self.ended.remove(&r.pid);
+            self.track(r.pid);
+        }
+        if a.changed {
+            self.dirty = true;
+            // Finished while you look at it: a short celebration, then sleep.
+            if let Some(s) = self.table.sessions.get(&r.pid)
+                && s.state == State::Done
+                && self.looking == Some(r.pid)
+            {
+                self.seen_at.insert(r.pid, Instant::now() + SEEN_DONE);
             }
         }
-        self.sync_watch(pid);
     }
 
-    /// While a permission prompt is open: a new login shell under Claude that lasts is the
-    /// command you approved, running.
-    fn check_asks(&mut self) {
-        let Some(at) = self.next_ask else { return };
-        if Instant::now() < at {
+    /// Watches a session's process: when it exits the session ends, even if its file stays.
+    fn track(&mut self, pid: u32) {
+        if !self.order.contains(&pid) {
+            self.order.push(pid);
+        }
+        if self.pidfds.contains_key(&pid) {
             return;
         }
-        self.next_ask = None;
-        let asking: Vec<u32> = self
-            .table
-            .sessions
-            .values()
-            .filter(|s| s.asking_permission())
-            .map(|s| s.pid)
-            .collect();
-        let now = Instant::now();
-        for pid in asking {
-            let Some(w) = self.watches.get_mut(&pid) else {
-                continue;
-            };
-            let shell = w.shell.get_or_insert_with(|| {
-                env_of(pid, "SHELL")
-                    .and_then(|s| s.rsplit('/').next().map(str::to_string))
-                    .unwrap_or_default()
-            });
-            let Some((before, seen)) = &mut w.ask else {
-                w.ask = Some((children(pid), HashMap::new()));
-                continue;
-            };
-            let mut approved = false;
-            for c in children(pid) {
-                if before.contains(&c) {
-                    continue;
-                }
-                let name = comm(c).unwrap_or_default();
-                let is_shell = name != "sh"
-                    && (name == *shell
-                        || (shell.is_empty() && matches!(name.as_str(), "bash" | "zsh" | "fish")));
-                if !is_shell {
-                    continue;
-                }
-                let first = *seen.entry(c).or_insert(now);
-                if now.duration_since(first).as_millis() >= ASK_SHELL_MS {
-                    approved = true;
-                }
-            }
-            if approved {
-                w.ask = None;
-                if self.table.permission_answered(pid, now_ms()) {
-                    self.dirty = true;
-                }
-                self.sync_watch(pid);
-            }
+        // SAFETY: pidfd_open returns a new descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as i32;
+        if fd >= 0 {
+            self.pidfds.insert(pid, unsafe { OwnedFd::from_raw_fd(fd) });
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            self.end(pid);
         }
-        for w in self.watches.values_mut() {
-            if w.ask.is_some() && !self.table.sessions.values().any(|s| s.asking_permission()) {
-                w.ask = None;
-            }
-        }
-        if self.table.sessions.values().any(|s| s.asking_permission()) {
-            self.next_ask = Some(Instant::now() + ASK_EVERY);
-        }
+    }
+
+    /// The session is over (its file went away, or its process did).
+    fn end(&mut self, pid: u32) {
+        self.table.ended(pid);
+        self.order.retain(|p| *p != pid);
+        self.seen_at.remove(&pid);
+        self.pidfds.remove(&pid);
+        self.ended.insert(pid, Instant::now());
+        self.dirty = true;
     }
 
     fn check_seen(&mut self) {
@@ -1083,80 +959,54 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
     }
 }
 
-/// A transcript arch-tracker may read: a .jsonl file in one of Claude Code's folders.
-fn valid_transcript(p: &Path) -> bool {
-    p.is_absolute()
-        && p.extension().is_some_and(|e| e == "jsonl")
-        && !p
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        && (crate::sources::claude::roots()
-            .iter()
-            .any(|r| p.starts_with(r))
-            || std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|d| p.starts_with(d)))
-}
-
-#[derive(Debug, PartialEq)]
-enum Seen {
-    /// You stopped the turn, or turned a permission down.
-    Interrupt,
-    /// Claude wrote a reply.
-    Reply,
-}
-
-/// What a transcript line says, looking only at its kind (never its text beyond the marker
-/// Claude Code writes for a stopped turn).
-fn transcript_line(line: &[u8]) -> Option<Seen> {
-    let s = std::str::from_utf8(line).ok()?;
-    let interrupt =
-        s.contains("\"interruptedMessageId\"") || s.contains("[Request interrupted by user");
-    let reply = s.contains("\"type\":\"assistant\"");
-    if !interrupt && !reply {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_str(s).ok()?;
-    if v["isSidechain"] == true {
-        return None;
-    }
-    match v["type"].as_str()? {
-        "user" if interrupt => Some(Seen::Interrupt),
-        "assistant" => Some(Seen::Reply),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn transcript_lines_tell_an_escape_from_a_reply() {
-        let esc = br#"{"type":"user","isSidechain":false,"interruptedMessageId":"m1","message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
-        assert_eq!(transcript_line(esc), Some(Seen::Interrupt));
-        let old = br#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
-        assert_eq!(transcript_line(old), Some(Seen::Interrupt));
-        let reply = br#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#;
-        assert_eq!(transcript_line(reply), Some(Seen::Reply));
-        let side = br#"{"type":"assistant","isSidechain":true,"message":{}}"#;
-        assert_eq!(transcript_line(side), None);
-        let quoted =
-            br#"{"type":"user","message":{"content":"tell me about \"type\":\"assistant\""}}"#;
-        assert_eq!(transcript_line(quoted), None);
-        assert_eq!(transcript_line(b"{\"type\":\"permission-mode\"}"), None);
-        assert_eq!(transcript_line(b"garbage"), None);
+    fn session_files_are_named_for_their_pid() {
+        assert_eq!(file_pid("1647581.json"), Some(1647581));
+        assert_eq!(file_pid("1647581.44dfed.key"), None);
+        assert_eq!(file_pid(".json"), None);
+        assert_eq!(file_pid("12a.json"), None);
+        assert_eq!(file_pid("x.json.tmp"), None);
     }
 
     #[test]
-    fn only_claude_transcripts_are_read() {
-        let home = crate::util::home();
-        assert!(valid_transcript(
-            &home.join(".claude/projects/-x/abc.jsonl")
-        ));
-        assert!(!valid_transcript(
-            &home.join(".claude/projects/../secret.jsonl")
-        ));
-        assert!(!valid_transcript(Path::new("/etc/passwd")));
-        assert!(!valid_transcript(Path::new("relative/x.jsonl")));
+    fn reads_only_real_session_files() {
+        let dir = std::env::temp_dir().join(format!("at-sessions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = std::process::id();
+        let good = dir.join(format!("{me}.json"));
+        std::fs::write(
+            &good,
+            format!(r#"{{"pid":{me},"kind":"interactive","status":"busy"}}"#),
+        )
+        .unwrap();
+        let r = read_record(&good).unwrap();
+        assert_eq!((r.pid, r.status.as_deref()), (me, Some("busy")));
+        // This process is alive; without procStart that is enough.
+        assert!(record_alive(&r));
+        // The wrong start time: a reused pid, not the session that wrote the file.
+        assert!(!record_alive(&Record {
+            proc_start: Some("1".into()),
+            ..r.clone()
+        }));
+        // The right one.
+        let start = stat_fields(me).unwrap()[19].clone();
+        assert!(record_alive(&Record {
+            proc_start: Some(start),
+            ..r.clone()
+        }));
+        // Named for another pid, half written, or too big: not read.
+        let other = dir.join("12345.json");
+        std::fs::write(&other, format!(r#"{{"pid":{me}}}"#)).unwrap();
+        assert!(read_record(&other).is_none());
+        std::fs::write(&good, r#"{"pid":1, "sta"#).unwrap();
+        assert!(read_record(&good).is_none());
+        std::fs::write(&good, "x".repeat(RECORD_MAX as usize + 10)).unwrap();
+        assert!(read_record(&good).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

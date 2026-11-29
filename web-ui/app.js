@@ -2305,7 +2305,7 @@
         ${field("Daily goal", "When today's screen time reaches your daily goal.", check("ngoal", nt.goal, "Tell me when I reach my goal"))}
         ${field("Heads-up", "A notice this long before a limit or the goal. 0 for none.", num("nwarn", nt.warn_mins, "minutes before", 0, 240))}
         ${field("Codex limits", "When Codex's 5-hour or weekly limit passes this share. Codex reports its limits while it works; a notice comes once per limit, and the dashboard shows a banner until it resets.", `${check("nplan", nt.plan_limits !== false, "Tell me when a limit runs low")}${num("n5h", nt.limit_5h_percent ?? 70, "% of the 5-hour limit", 1, 100)}${num("nweek", nt.limit_week_percent ?? 70, "% of the weekly limit", 1, 100)}`)}
-        ${field("Agents", "When Claude Code, Codex, opencode or another agent finishes its turn or waits for your answer while you look at something else. Claude Code says so the moment it happens through its hooks (see Claude overlay), Codex and opencode in their own logs; any other agent counts once it has been quiet this long after working. Clicking the notice brings its terminal tab forward.", `${check("nagents", nt.agents !== false, "Tell me when an agent needs me")}${num("nagentq", nt.agent_quiet_secs ?? 20, "seconds quiet", 5, 600)}`)}
+        ${field("Agents", "When Claude Code, Codex, opencode or another agent finishes its turn or waits for your answer while you look at something else. Claude Code says so the moment it happens in the status it keeps for each session, Codex and opencode in their own logs; any other agent counts once it has been quiet this long after working. Clicking the notice brings its terminal tab forward.", `${check("nagents", nt.agents !== false, "Tell me when an agent needs me")}${num("nagentq", nt.agent_quiet_secs ?? 20, "seconds quiet", 5, 600)}`)}
         ${field("Weekly summary", "On the first morning of the week: last week's screen time, top apps and sites, and what your agents did and would cost, against the week before.", check("nweekly", nt.weekly !== false, "Send me a summary every week"))}
         ${field("Sound", "A short sound with each notice.", check("nsound", nt.sound !== false, "Play a sound"))}
         ${field("Breaks", `A reminder after a long stretch on screen. Locking the screen, or stepping away for ${plural(Math.ceil(Math.max(c.idle.threshold_secs, c.insights.session_gap_secs) / 60), "minute")}, starts a new one. It waits until a call or a video ends.`, `${check("nbreak", nt.breaks, "Remind me to take a break")}${num("nbreakmins", nt.break_after_mins, "minutes without a break", 5, 480)}`)}
@@ -2321,8 +2321,7 @@
         ${field("Smoothness", "Frames per second while he moves; asleep he uses half. Repeating moves are drawn once and reused.", num("ovfps", ov.fps ?? 30, "frames per second", 5, 60))}
         </div>
         ${field("Where he is", "He hangs from the corner he is nearest to and remembers where you leave him.", `<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button><span class="msg" id="ovmsg"></span></div>`)}
-        ${field("Claude Code hooks", "How Claude tells the overlay and the agent notices what it is doing, the moment it happens. They live in Claude Code's settings.json; each runs \"arch-tracker hook\" in the background, so Claude never waits. Only arch-tracker's own entries are ever added, fixed or removed: nothing else in the file changes, and a copy of it is kept as it was.", `<div class="hooks" id="ovhooks"><p class="hint">Checking…</p></div><div class="inline"><button type="button" class="btn" id="hkinstall">Install or fix the hooks</button><button type="button" class="btn" id="hkremove">Remove them</button><span class="msg" id="hkmsg"></span></div>`)}
-      `, "Clawd is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).")}
+      `, "Clawd follows the status Claude Code itself keeps for each session (in ~/.claude/sessions): nothing to install. He is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).")}
       ${sec("projects", "Projects", `
         ${field("Code editors", "Apps whose window titles name the open project. One per line, by app id or name.", `<textarea id="editors">${esc(lines(c.projects.editors))}</textarea>`)}
         ${field("Rename or merge", "One per line as old=new. Old can be a folder (~/code/site) or a name.", `<textarea id="aliases" spellcheck="false">${esc(lines(c.projects.aliases))}</textarea>`)}
@@ -2454,57 +2453,10 @@
         $("ovmsg").textContent = err.message;
         $("ovmsg").dataset.kind = "error";
       }
-      loadHooks();
     };
+    $("ovshow").disabled = !(status && status.overlay && status.overlay.hidden);
     $("ovshow").addEventListener("click", () => ovAct("show", "Shown (he appears while a Claude session is open)."));
     $("ovreset").addEventListener("click", () => ovAct("reset", "Back in the top-right corner."));
-    const HOOK_STATE = { ok: "in place", missing: "missing", outdated: "differs", duplicated: "twice", unreadable: "can't read" };
-    const renderHooks = (r) => {
-      const h = r.hooks;
-      const o = r.overlay || {};
-      const okN = h.events.filter((e) => e[1] === "ok").length;
-      let head;
-      if (h.error) head = `${esc(h.path)} can't be changed: ${esc(h.error)}.`;
-      else if (okN === h.events.length && !h.strays) head = `All ${okN} in place in ${esc(h.path)}.`;
-      else if (!okN && !h.strays) head = `Not installed in ${esc(h.path)}.`;
-      else head = `${okN} of ${h.events.length} in place in ${esc(h.path)}; “Install or fix” repairs only arch-tracker's entries.`;
-      const warn = h.all_disabled ? `<p class="hint">"disableAllHooks" is true in that file: Claude Code runs no hooks at all.</p>` : "";
-      const live = o.events
-        ? `<p class="hint">${o.events} events since the daemon started; the last took ${(o.latency_us / 1000).toFixed(1)} ms to arrive.${o.hidden ? " The overlay is hidden (Show him again)." : ""}${o.error ? " It can't show: " + esc(o.error) : ""}</p>`
-        : `<p class="hint">No events yet${o.hidden ? "; the overlay is hidden (Show him again)" : ""}.</p>`;
-      $("ovhooks").innerHTML = `<p>${head}</p>${warn}<ul class="hooklist">${h.events
-        .map((e) => `<li data-state="${e[1]}"><span class="hk">${esc(e[0])}</span><span class="hs">${HOOK_STATE[e[1]] || e[1]}</span><span class="hint">${esc(e[2])}</span></li>`)
-        .join("")}</ul>${live}`;
-      $("ovshow").disabled = !o.hidden;
-    };
-    async function loadHooks() {
-      try {
-        renderHooks(await get("/api/claude-hooks"));
-      } catch (err) {
-        $("ovhooks").innerHTML = `<p class="hint">${esc(err.message)}</p>`;
-      }
-    }
-    const hooksAct = async (action) => {
-      $("hkmsg").dataset.kind = "";
-      $("hkmsg").textContent = action === "install" ? "Installing…" : "Removing…";
-      try {
-        const r = await send("POST", "/api/claude-hooks", { action });
-        const out = r.outcome;
-        const did = [
-          out.added.length && `added ${out.added.length}`,
-          out.replaced.length && `fixed ${out.replaced.join(", ")}`,
-          out.removed.length && `removed ${out.removed.length}`,
-        ].filter(Boolean);
-        $("hkmsg").textContent = did.length ? `Done: ${did.join(", ")}. Running Claude sessions pick them up by themselves.` : "Nothing to change.";
-        renderHooks({ ...r, overlay: (await get("/api/claude-hooks").catch(() => ({}))).overlay });
-      } catch (err) {
-        $("hkmsg").textContent = err.message;
-        $("hkmsg").dataset.kind = "error";
-      }
-    };
-    $("hkinstall").addEventListener("click", () => hooksAct("install"));
-    $("hkremove").addEventListener("click", () => hooksAct("remove"));
-    loadHooks();
     // #/settings/<section> (the tray's and Clawd's "Claude overlay settings") opens at it.
     if (section && SECTIONS.some(([id]) => id === section)) $(`s-${section}`)?.scrollIntoView({ block: "start" });
 

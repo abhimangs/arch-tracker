@@ -124,9 +124,8 @@ pub fn label(c: &Cell, now: i64) -> String {
         (State::Done, _) => format!("done {}", ago(now - c.since)),
         (State::Working, _) => format!("working {}", ago(now - c.turn_since.unwrap_or(c.since))),
         (State::Waiting, Some(Need::Permission)) => "needs your permission".into(),
-        (State::Waiting, Some(Need::Question)) => "has a question".into(),
-        (State::Waiting, Some(Need::Plan)) => "has a plan for you".into(),
-        (State::Waiting, Some(Need::Error)) => "stopped on an error".into(),
+        (State::Waiting, Some(Need::Answer)) => "needs your answer".into(),
+        (State::Waiting, Some(Need::Dialog)) => "has a dialog open".into(),
         (State::Waiting, _) => "needs you".into(),
     };
     let what = what.trim_end().to_string();
