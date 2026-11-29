@@ -139,7 +139,8 @@ jobs:
               card=
               for c in /sys/class/drm/card[0-9]*; do
                 case "$c" in *-*) continue;; esac  # connectors, not cards
-                case "$(basename "$(readlink -f "$c/device/driver")")" in vkms) card=/dev/dri/$(basename "$c");; esac
+                # vkms is a faux device (…/devices/faux/vkms/drm/cardN), with no driver link.
+                case "$(readlink -f "$c")" in */vkms/*) card=/dev/dri/$(basename "$c");; esac
               done
               [ -n "$card" ] || { echo "FAILED: no vkms card in /sys/class/drm"; ls -l /sys/class/drm; exit 1; }
               echo "vkms card: $card"
