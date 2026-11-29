@@ -897,7 +897,7 @@ impl Tracker {
                 tracing::info!("resumed");
                 json!({"ok": true})
             }
-            Request::Overlay { action } => {
+            Request::Overlay { action, size } => {
                 let (handle, mut status, sessions) = self
                     .shared
                     .lock()
@@ -923,6 +923,15 @@ impl Tracker {
                         status.hidden = true;
                     }
                     "reset" => h.send(Cmd::ResetPlace),
+                    "size" => match size {
+                        Some(px)
+                            if (crate::overlay::SIZE_MIN..=crate::overlay::SIZE_MAX)
+                                .contains(&px) =>
+                        {
+                            h.send(Cmd::Size(px))
+                        }
+                        _ => return json!({"error": "a size between 24 and 256 pixels"}),
+                    },
                     "status" => {}
                     other => return json!({"error": format!("unknown overlay action {other:?}")}),
                 }

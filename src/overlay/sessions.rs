@@ -304,8 +304,9 @@ impl Table {
     }
 
     /// A Claude process found running (one that started before the daemon, or whose hooks
-    /// aren't set up): its state is a guess from its activity until its first hook event.
-    pub fn seen_running(&mut self, pid: u32, cwd: &str, busy: bool, now: i64) -> Applied {
+    /// aren't set up). Without hooks its state isn't guessed (Claude Code's screen redraws look
+    /// like work): it sleeps until its first hook event.
+    pub fn seen_running(&mut self, pid: u32, cwd: &str, now: i64) -> Applied {
         let mut a = Applied::default();
         let s = self.sessions.entry(pid).or_insert_with(|| {
             a.created = true;
@@ -315,19 +316,6 @@ impl Table {
         if s.cwd.is_empty() && !cwd.is_empty() {
             s.cwd = cwd.to_string();
             a.changed = true;
-        }
-        if !s.hooked {
-            let want = if busy {
-                State::Working
-            } else if s.state == State::Working {
-                State::Done
-            } else {
-                s.state
-            };
-            if want == State::Working && s.turn_since.is_none() {
-                s.turn_since = Some(now);
-            }
-            a.changed |= s.set(want, now);
         }
         a
     }
@@ -496,17 +484,17 @@ mod tests {
     }
 
     #[test]
-    fn sessions_without_hooks_follow_their_activity_until_a_hook_arrives() {
+    fn sessions_without_hooks_sleep_until_a_hook_arrives() {
         let mut t = Table::default();
-        assert!(t.seen_running(9, "/p", false, 0).created);
+        assert!(t.seen_running(9, "/p", 0).created);
         assert_eq!(state(&t, 9), (State::Idle, None));
-        t.seen_running(9, "/p", true, 1);
-        assert_eq!(state(&t, 9), (State::Working, None));
-        t.seen_running(9, "/p", false, 2);
-        assert_eq!(state(&t, 9), (State::Done, None));
-        // The first hook takes over; activity no longer decides.
+        assert!(!t.sessions[&9].hooked);
+        // Seen again: nothing changes, nothing is guessed.
+        assert!(!t.seen_running(9, "/p", 1).changed);
+        assert_eq!(state(&t, 9), (State::Idle, None));
+        // The first hook takes over.
         t.hook(&ev(9, "UserPromptSubmit"), 3, 0);
-        t.seen_running(9, "/p", false, 4);
+        t.seen_running(9, "/p", 4);
         assert_eq!(state(&t, 9), (State::Working, None));
     }
 

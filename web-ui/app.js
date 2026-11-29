@@ -223,6 +223,8 @@
   const errorHtml = (e) =>
     `<p class="empty">Couldn't load this page: ${esc(e.message)}. Check that the tracker is running (systemctl --user status arch-tracker), then reload.</p>`;
 
+  // Claude Code's page links to its overlay's settings.
+  const overlayLink = (id) => (id === "claude" ? '<a class="btn" href="#/settings/overlay">Overlay settings</a>' : "");
   function head(title, meta = "", actions = "") {
     return `<div class="page-head"><div class="titles"><h1>${title}</h1>${meta ? `<span class="meta">${meta}</span>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
   }
@@ -1720,7 +1722,7 @@
     const costKind = entry ? entry.cost : null;
     const reuse = !quiet && aState && aState.id === id && aState.n === n && aState.r;
     if (!reuse && !quiet) {
-      paint(head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES)) + '<p class="empty">Loading…</p>');
+      paint(head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES) + overlayLink(id)) + '<p class="empty">Loading…</p>');
       bindRange("agent/" + enc);
     }
     let r;
@@ -1824,7 +1826,7 @@
       if (cc.unpriced.length) foot += " No price for " + cc.unpriced.map(esc).join(", ") + ": add one in config.toml under [agents.prices].";
     }
     paint(
-      head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES)) +
+      head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES) + overlayLink(id)) +
         '<div id="alive"></div>' +
         (cc && cc.reading ? '<p class="note">Reading the history for the first time: the totals grow for a moment.</p>' : "") +
         '<div class="figures">' +
@@ -2245,7 +2247,7 @@
     ["data", "Data"],
   ];
 
-  async function pageSettings(gen) {
+  async function pageSettings(gen, section) {
     let s;
     try {
       s = await loadSettings();
@@ -2314,7 +2316,7 @@
         ${field("Overlay", "Clawd stays on top of every window, fullscreen ones too, while a Claude Code session is open: asleep between turns, building while it works, a beacon when it needs you, celebrating when it is done. Click him to jump to that session's tab; drag him anywhere; his × hides him until you show him again from the tray menu.", check("ovon", ov.enabled !== false, "Show Clawd while Claude Code runs"))}
         <div class="nsub" id="ovsub">
         ${field("Sessions", "With several sessions open: one Clawd for the session that needs you most (a number says how many are open), or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]]))}
-        ${field("Size", "Clawd's height on screen.", num("ovsize", ov.size ?? 64, "pixels", 24, 256))}
+        ${field("Size", "Clawd's height on screen. Applies as you let go, no Save needed. You can also scroll over Clawd (up makes him bigger), and right-click him to come back here.", `<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="${esc(ov.size ?? 64)}"><span class="unit" id="ovsizev">${esc(ov.size ?? 64)} px</span><span class="msg" id="ovsizemsg"></span></div>`)}
         ${field("Label", "The project and what Claude is doing, beside Clawd.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]]))}
         ${field("Smoothness", "Frames per second while he moves; asleep he uses half. Repeating moves are drawn once and reused.", num("ovfps", ov.fps ?? 30, "frames per second", 5, 60))}
         </div>
@@ -2431,6 +2433,18 @@
     };
     $("ovon").addEventListener("change", ovSync);
     ovSync();
+    // The size applies (and is saved) when the slider is let go, like a scroll over Clawd.
+    $("ovsize").addEventListener("input", () => ($("ovsizev").textContent = `${$("ovsize").value} px`));
+    $("ovsize").addEventListener("change", async () => {
+      $("ovsizemsg").dataset.kind = "";
+      try {
+        await send("POST", "/api/overlay", { action: "size", size: n("ovsize") });
+        $("ovsizemsg").textContent = "Saved.";
+      } catch (err) {
+        $("ovsizemsg").textContent = err.message;
+        $("ovsizemsg").dataset.kind = "error";
+      }
+    });
     const ovAct = async (action, done) => {
       $("ovmsg").dataset.kind = "";
       try {
@@ -2491,6 +2505,8 @@
     $("hkinstall").addEventListener("click", () => hooksAct("install"));
     $("hkremove").addEventListener("click", () => hooksAct("remove"));
     loadHooks();
+    // #/settings/<section> (the tray's and Clawd's "Claude overlay settings") opens at it.
+    if (section && SECTIONS.some(([id]) => id === section)) $(`s-${section}`)?.scrollIntoView({ block: "start" });
 
     // Parent folders and project folders are kept here until Save, like every other field.
     const pf = { folders: [...(c.projects.folders || [])], include: [...(c.projects.include || [])] };
@@ -3399,7 +3415,7 @@
       case "week":
         return pageWeek(date, gen);
       case "settings":
-        return pageSettings(gen);
+        return pageSettings(gen, arg);
       case "agent": {
         const n = valid(parts[2], AGENT_RANGES) || "1";
         let d = /^\d{4}-\d{2}-\d{2}$/.test(parts[3] || "") ? parts[3] : today();

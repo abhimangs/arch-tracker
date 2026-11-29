@@ -413,6 +413,7 @@ input[type="search"] { max-width: 18rem; }
 textarea { min-height: 6.5em; resize: vertical; line-height: 1.45; }
 textarea.code { font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace; font-size: var(--t-s); min-height: 9em; max-width: 40rem; }
 input[type="checkbox"] { width: auto; accent-color: var(--shu); }
+input[type="range"] { width: 16rem; max-width: 100%; accent-color: var(--shu); padding: 0; border: 0; background: none; }
 input[type="color"] { width: 42px; height: 36px; padding: 3px; }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--shu); outline-offset: 1px; }
 [aria-invalid="true"] { border-color: var(--bad, var(--shu)) !important; }

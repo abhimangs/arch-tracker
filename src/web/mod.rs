@@ -1243,19 +1243,29 @@ async fn api_claude_hooks_post(
 
 #[derive(Deserialize)]
 struct OverlayBody {
-    /// "show", "hide" or "reset".
+    /// "show", "hide", "reset" or "size".
     action: String,
+    /// Clawd's height in pixels, with "size".
+    #[serde(default)]
+    size: Option<u32>,
 }
 
 async fn api_overlay(State(ctx): State<Ctx>, JsonBody(b): JsonBody<OverlayBody>) -> Response {
-    if !matches!(b.action.as_str(), "show" | "hide" | "reset") {
+    if !matches!(b.action.as_str(), "show" | "hide" | "reset" | "size") {
         return err_field(
             StatusCode::BAD_REQUEST,
-            "Choose show, hide or reset.",
+            "Choose show, hide, reset or size.",
             "action",
         );
     }
-    control(&ctx, Request::Overlay { action: b.action }).await
+    control(
+        &ctx,
+        Request::Overlay {
+            action: b.action,
+            size: b.size,
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]

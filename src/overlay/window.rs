@@ -37,6 +37,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+/// Scroll distance (surface units) that counts as one wheel notch.
+const NOTCH: f64 = 10.0;
 /// A press that moves less than this (logical px) is a click, not a drag.
 const DRAG_SLOP: f64 = 4.0;
 
@@ -132,6 +135,10 @@ pub enum UiEvent {
     DragEnd,
     /// The surface was closed by the compositor (output gone): make a new one.
     Closed,
+    /// The wheel turned over the overlay: notches, negative = up.
+    Scroll(i32),
+    /// The right button was pressed on the overlay.
+    RightClick,
 }
 
 struct Buffer {
@@ -290,6 +297,8 @@ pub struct Wl {
     pointer_at: Option<(f64, f64)>,
     enter_serial: u32,
     press: Option<Press>,
+    /// Scrolling not yet worth a notch.
+    scrolled: f64,
     events: Vec<UiEvent>,
 }
 
@@ -332,6 +341,7 @@ impl Window {
             pointer_at: None,
             enter_serial: 0,
             press: None,
+            scrolled: 0.0,
             events: vec![],
         };
         let list = globals.contents().clone_list();
@@ -902,6 +912,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Wl {
                 }
                 _ => {}
             },
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } if button == BTN_RIGHT && st.pointer_at.is_some() => {
+                st.events.push(UiEvent::RightClick);
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } if st.pointer_at.is_some() && st.press.is_none() => {
+                st.scrolled += value;
+                let notches = (st.scrolled / NOTCH).trunc();
+                if notches != 0.0 {
+                    st.scrolled -= notches * NOTCH;
+                    st.events.push(UiEvent::Scroll(notches as i32));
+                }
+            }
             _ => {}
         }
     }

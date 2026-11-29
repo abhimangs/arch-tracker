@@ -12,8 +12,10 @@ All notable changes to this project are documented here. The format follows
   session is open. He sleeps between turns, builds while Claude works, blinks a beacon when it
   needs you (a permission, a question, a plan, an MCP form, an API error) and celebrates when it is
   done. Click him to jump to that exact session (kitty tab and split, tmux pane, Ghostty tab), drag
-  him anywhere, hide him with his × and bring him back from the tray menu. One Clawd for all
-  sessions or one each; his size, label and frame rate are in Settings.
+  him anywhere, scroll over him to resize him, right-click him for his settings, hide him with his ×
+  and bring him back from the tray menu. One Clawd for all sessions or one each; his size (a
+  slider), label and frame rate are in Settings → Claude overlay, linked from the tray menu and the
+  Claude Code page. A session without hooks sleeps instead of being guessed at.
 - Claude Code hooks, so the overlay and the notices learn what Claude does the moment it happens:
   `arch-tracker setup`, `arch-tracker hooks install` or Settings add them to Claude Code's
   settings.json and touch nothing else (an entry in place stays, a wrong one is replaced, duplicates

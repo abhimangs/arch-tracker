@@ -276,6 +276,7 @@ fn real_main() -> Result<()> {
             };
             let v = block_on(ipc::call(&ipc::Request::Overlay {
                 action: action.into(),
+                size: None,
             }))?;
             if let Some(e) = v["error"].as_str() {
                 bail!("{e}");
@@ -448,6 +449,8 @@ fn overlay_run() -> Result<()> {
             }
             overlay::Out::Status(st) => println!("status: {}", serde_json::to_string(&st)?),
             overlay::Out::Jump(pid) => println!("jump to {pid}"),
+            overlay::Out::Size(px) => println!("size {px}"),
+            overlay::Out::OpenSettings => println!("open settings"),
         }
     }
     Ok(())

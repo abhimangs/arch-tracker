@@ -168,7 +168,13 @@ async fn run_async() -> Result<()> {
         util::db_path(),
     );
     tray.set_enabled(cfg.dashboard.tray).await;
-    spawn_overlay(conn.clone(), shared.clone(), tray.clone(), &cfg);
+    spawn_overlay(
+        conn.clone(),
+        shared.clone(),
+        tray.clone(),
+        web.clone(),
+        &cfg,
+    );
     let alerts = crate::alerts::spawn(conn.clone(), shared.clone(), web.clone(), util::db_path());
     if let Ok(mut s) = shared.lock() {
         s.alerts = Some(alerts);
@@ -262,6 +268,7 @@ fn spawn_overlay(
     conn: zbus::Connection,
     shared: SharedRef,
     tray: std::sync::Arc<crate::tray::Tray>,
+    web: std::sync::Arc<crate::web::Web>,
     cfg: &Config,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -271,7 +278,22 @@ fn spawn_overlay(
     }
     tokio::spawn(async move {
         use crate::overlay::Out;
-        while let Some(msg) = rx.recv().await {
+        // A scroll is a burst of sizes: save the last one once the wheel rests.
+        let mut size: Option<(u32, tokio::time::Instant)> = None;
+        loop {
+            let save_at = size.map(|(_, at)| at);
+            let msg = tokio::select! {
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => return,
+                },
+                _ = sleep_until_opt(save_at) => {
+                    if let Some((px, _)) = size.take() {
+                        save_overlay_size(px).await;
+                    }
+                    continue;
+                }
+            };
             match msg {
                 Out::Jump(pid) => {
                     let conn = conn.clone();
@@ -280,6 +302,12 @@ fn spawn_overlay(
                             tracing::debug!("could not bring Claude's tab forward: {e:#}");
                         }
                     });
+                }
+                Out::OpenSettings => {
+                    crate::tray::open_dashboard(&conn, &web, "settings/overlay", None).await;
+                }
+                Out::Size(px) => {
+                    size = Some((px, tokio::time::Instant::now() + Duration::from_millis(700)));
                 }
                 Out::Sessions(list) => {
                     if let Ok(mut s) = shared.lock() {
@@ -305,6 +333,23 @@ fn spawn_overlay(
             }
         }
     });
+}
+
+/// Saves Clawd's height as overlay.size (config.toml keeps its comments); the config watcher
+/// then reloads it, so Settings shows the new size.
+async fn save_overlay_size(px: u32) {
+    let r = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut c = Config::load()?;
+        if c.overlay.size != px {
+            c.overlay.size = px;
+            c.save()?;
+        }
+        Ok(())
+    })
+    .await;
+    if let Ok(Err(e)) = r {
+        tracing::warn!("could not save the overlay's size: {e:#}");
+    }
 }
 
 fn overlay_settings(shared: &SharedRef, o: &crate::config::Overlay) {

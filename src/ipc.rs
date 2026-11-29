@@ -16,9 +16,11 @@ pub enum Request {
     },
     Resume,
     Reload,
-    /// The Claude overlay: "show", "hide", "reset" or "status".
+    /// The Claude overlay: "show", "hide", "reset", "size" (with size) or "status".
     Overlay {
         action: String,
+        #[serde(default)]
+        size: Option<u32>,
     },
 }
 

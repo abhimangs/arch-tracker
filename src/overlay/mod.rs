@@ -34,6 +34,10 @@ const ASK_SHELL_MS: u128 = 400;
 /// A turn that ends while you are looking at its tab celebrates this long, then sleeps.
 const SEEN_DONE: Duration = Duration::from_millis(2500);
 const READ_MAX: u64 = 4 << 20;
+/// Clawd's height limits and the change per wheel notch, in pixels.
+pub const SIZE_MIN: u32 = 24;
+pub const SIZE_MAX: u32 = 256;
+const SIZE_STEP: i32 = 4;
 /// How long a session that said it ended is not brought back from the process list.
 const ENDED_GRACE: Duration = Duration::from_secs(10);
 
@@ -73,6 +77,8 @@ pub enum Cmd {
     Looking(Option<u32>),
     /// Claude processes the tracker sees: (pid, busy, folder).
     Running(Vec<(u32, bool, String)>),
+    /// Clawd's height, set from Settings' slider (saved by the daemon).
+    Size(u32),
 }
 
 /// What the overlay tells the daemon.
@@ -82,6 +88,10 @@ pub enum Out {
     Jump(u32),
     Sessions(Vec<Session>),
     Status(Status),
+    /// Clawd's new height (scrolled or slid): the daemon saves it as overlay.size.
+    Size(u32),
+    /// Open the overlay's settings in the dashboard (a right click on Clawd).
+    OpenSettings,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -475,6 +485,10 @@ impl Runtime {
                     self.dirty = true;
                 }
             }
+            Cmd::Size(px) => {
+                self.resize(px);
+                let _ = self.out.send(Out::Size(self.settings.size));
+            }
             Cmd::ResetPlace => {
                 self.saved.place = Place::default();
                 store_saved(&self.saved);
@@ -493,14 +507,14 @@ impl Runtime {
             Cmd::Running(list) => {
                 let now = now_ms();
                 self.ended.retain(|_, t| t.elapsed() < ENDED_GRACE);
-                for (pid, busy, cwd) in list {
+                for (pid, _busy, cwd) in list {
                     if self.ended.contains_key(&pid) {
                         continue;
                     }
                     if !self.table.sessions.contains_key(&pid) && !interactive_claude(pid) {
                         continue;
                     }
-                    let a = self.table.seen_running(pid, &cwd, busy, now);
+                    let a = self.table.seen_running(pid, &cwd, now);
                     if a.created {
                         self.track(pid);
                     }
@@ -786,6 +800,19 @@ impl Runtime {
         }
     }
 
+    /// Changes Clawd's height at once (the daemon saves it).
+    fn resize(&mut self, px: u32) {
+        let px = px.clamp(SIZE_MIN, SIZE_MAX);
+        if px == self.settings.size {
+            return;
+        }
+        self.settings.size = px;
+        if let Some(a) = &mut self.art {
+            a.trim();
+        }
+        self.dirty = true;
+    }
+
     fn want_shown(&self) -> bool {
         self.settings.enabled && !self.saved.hidden && !self.table.sessions.is_empty()
     }
@@ -987,6 +1014,15 @@ impl Runtime {
                 UiEvent::Closed => {
                     self.geo = None;
                     self.dirty = true;
+                }
+                UiEvent::Scroll(notches) => {
+                    // Up makes him bigger, a few pixels a notch.
+                    let px = self.settings.size as i32 - notches * SIZE_STEP;
+                    self.resize(px.clamp(SIZE_MIN as i32, SIZE_MAX as i32) as u32);
+                    let _ = self.out.send(Out::Size(self.settings.size));
+                }
+                UiEvent::RightClick => {
+                    let _ = self.out.send(Out::OpenSettings);
                 }
             }
         }

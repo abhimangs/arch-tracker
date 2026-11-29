@@ -435,6 +435,7 @@ const M_PAUSE: i32 = 7;
 const M_RESUME: i32 = 8;
 const M_SETTINGS: i32 = 10;
 const M_OVERLAY: i32 = 12;
+const M_OVERLAY_SETTINGS: i32 = 13;
 
 type Props = HashMap<String, OwnedVariant>;
 type Node = (i32, Props, Vec<OwnedVariant>);
@@ -494,6 +495,10 @@ fn items(paused: bool, head: &str, overlay: Option<bool>) -> Vec<(i32, Props)> {
                 "view-visible",
                 overlay.is_some(),
             ),
+        ),
+        (
+            M_OVERLAY_SETTINGS,
+            item("Claude overlay settings…", "configure", overlay.is_some()),
         ),
         (9, sep()),
         (M_SETTINGS, item("Settings", "configure", true)),
@@ -632,6 +637,7 @@ async fn click(st: &Arc<State>, id: i32) {
     match id {
         M_OPEN | M_HEAD => st.open("today").await,
         M_SETTINGS => st.open("settings").await,
+        M_OVERLAY_SETTINGS => st.open("settings/overlay").await,
         M_PAUSE30 => st.pause(Some(30)).await,
         M_PAUSE60 => st.pause(Some(60)).await,
         M_PAUSE => st.pause(None).await,

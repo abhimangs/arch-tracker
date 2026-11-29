@@ -70,8 +70,9 @@ fullscreen ones too, and shows what Claude is doing:
 
 - Click him to jump straight to that session: the kitty tab and split, the tmux window and pane, or
   the Ghostty tab, with its window raised.
-- Drag him anywhere; he remembers the place and hangs from the nearest corner. His × hides him until
-  you pick **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
+- Drag him anywhere; he remembers the place and hangs from the nearest corner. Scroll over him to make
+  him bigger or smaller, and right-click him for his settings. His × hides him until you pick
+  **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
 - With several sessions open he shows the one that needs you most and how many are open. Settings →
   Claude overlay can give each session its own Clawd instead, and sets his size, the label (on hover
   by default) and the frame rate.
