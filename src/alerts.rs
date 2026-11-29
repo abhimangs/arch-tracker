@@ -243,7 +243,22 @@ async fn run(
                         let route = route.as_deref().unwrap_or("today");
                         let token = tokens.remove(&id);
                         // An agent's notice: its terminal, else its page in the dashboard.
-                        if let Some(pid) = route.strip_prefix("focus:").and_then(|p| p.parse().ok()) {
+                        if let Some(session) = route.strip_prefix("desktop:") {
+                            let session = session.to_string();
+                            let link = tokio::task::spawn_blocking(move || {
+                                crate::overlay::desktop::link(&session)
+                            })
+                            .await;
+                            if let Ok(link) = link {
+                                let _ = tokio::process::Command::new("xdg-open")
+                                    .arg(&link)
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status()
+                                    .await;
+                            }
+                        } else if let Some(pid) = route.strip_prefix("focus:").and_then(|p| p.parse().ok()) {
                             if let Err(e) = crate::focus::agent(&conn, pid).await {
                                 tracing::debug!("could not bring the agent forward: {e:#}");
                                 crate::tray::open_dashboard(&conn, &web, "agent/all/1", token).await;
@@ -713,7 +728,7 @@ async fn notify(conn: &Connection, n: &Note, replaces: u32, sound: bool) -> zbus
     let open = match n.route.as_str() {
         "" | "today" => "Open Today",
         r if r.starts_with("agent/") => "Open the agent",
-        r if r.starts_with("focus:") => "Go to it",
+        r if r.starts_with("focus:") || r.starts_with("desktop:") => "Go to it",
         r if r.starts_with("week") => "Open the week",
         _ => "Open",
     };

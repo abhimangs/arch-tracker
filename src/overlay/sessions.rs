@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 const RESUME_MS: i64 = 1000;
 
 /// What a session is doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// Open, between turns (Clawd sleeps).
@@ -71,8 +71,10 @@ pub struct Record {
     pub pid: u32,
     pub session_id: String,
     pub cwd: String,
-    /// "interactive" for a session in a terminal.
+    /// "interactive" for a session in a terminal (or the Claude app's Code tab).
     pub kind: Option<String>,
+    /// Where it runs: "cli", or "claude-desktop" for the Claude app.
+    pub entrypoint: Option<String>,
     pub status: Option<String>,
     pub waiting_for: Option<String>,
     /// When Claude Code last wrote the file (ms).
@@ -100,6 +102,12 @@ pub struct Session {
     pub live: bool,
     /// Its subagents at work (filled in when the sessions are sent out).
     pub agents: usize,
+    /// It runs in the Claude app, not in a terminal.
+    pub desktop: bool,
+    /// A Codex session (its terminal's process), not Claude Code's.
+    pub codex: bool,
+    /// Its last turn stopped on an error (Codex says so).
+    pub failed: bool,
     /// Claude Code's id for the conversation (a new one after /clear).
     #[serde(skip)]
     pub session_id: String,
@@ -124,6 +132,9 @@ impl Session {
             turn_since: None,
             live: false,
             agents: 0,
+            desktop: false,
+            codex: false,
+            failed: false,
             session_id: String::new(),
             status_at: None,
             resumable: None,
@@ -190,6 +201,10 @@ impl Table {
         });
         a.changed |= a.created || !s.live;
         s.live = true;
+        s.desktop = r
+            .entrypoint
+            .as_deref()
+            .is_some_and(super::desktop::is_desktop);
         if !r.cwd.is_empty() && s.cwd != r.cwd {
             s.cwd = r.cwd.clone();
             a.changed = true;
@@ -275,6 +290,57 @@ impl Table {
             .filter(|s| s.state == State::Limit)
             .filter_map(|s| s.limit_until)
             .min()
+    }
+
+    /// A Codex session (`pid`: its terminal's process), from what Codex's server says of its
+    /// conversation, else (no server) from whether the process works. Like Claude's: a turn that
+    /// ends is done until you look at it.
+    pub fn codex(
+        &mut self,
+        pid: u32,
+        cwd: &str,
+        status: Option<super::codex::Status>,
+        busy: bool,
+        now: i64,
+    ) -> Applied {
+        use super::codex::Status as S;
+        let mut a = Applied::default();
+        let s = self.sessions.entry(pid).or_insert_with(|| {
+            a.created = true;
+            Session::new(pid, now)
+        });
+        a.changed |= a.created || !s.live || !s.codex;
+        s.live = true;
+        s.codex = true;
+        if s.cwd != cwd {
+            s.cwd = cwd.to_string();
+            a.changed = true;
+        }
+        let (target, need) = match status {
+            Some(S::Working) => (Some(State::Working), None),
+            Some(S::Approval) => (Some(State::Waiting), Some(Need::Permission)),
+            Some(S::Answer) => (Some(State::Waiting), Some(Need::Answer)),
+            Some(S::Idle | S::Error) => (None, None),
+            None if busy => (Some(State::Working), None),
+            None => (None, None),
+        };
+        let failed = status == Some(S::Error);
+        a.changed |= match target {
+            Some(st) => {
+                if st == State::Working && s.state != State::Working && s.state != State::Waiting {
+                    s.turn_since = Some(now);
+                }
+                s.failed = false;
+                s.set(st, need, now)
+            }
+            // Its turn ended: done until looked at (an error said so).
+            None if matches!(s.state, State::Working | State::Waiting) => {
+                s.failed = failed;
+                s.set(State::Done, None, now)
+            }
+            None => false,
+        };
+        a
     }
 
     /// The session ended: its file went away, or its process did.
@@ -602,6 +668,36 @@ mod tests {
         assert!(!t.seen_running(10, "/p", 1).changed);
         assert_eq!(state(&t, 10), (State::Idle, None));
         assert!(!t.sessions[&10].live);
+    }
+
+    #[test]
+    fn codex_sessions_follow_their_conversation() {
+        use crate::overlay::codex::Status as C;
+        let mut t = Table::default();
+        let st = |t: &Table| (t.sessions[&40].state, t.sessions[&40].need);
+        assert!(t.codex(40, "/p/site", Some(C::Idle), false, 1).created);
+        assert_eq!(st(&t), (State::Idle, None));
+        t.codex(40, "/p/site", Some(C::Working), false, 2);
+        assert_eq!(st(&t), (State::Working, None));
+        t.codex(40, "/p/site", Some(C::Approval), false, 3);
+        assert_eq!(st(&t), (State::Waiting, Some(Need::Permission)));
+        t.codex(40, "/p/site", Some(C::Answer), false, 4);
+        assert_eq!(st(&t), (State::Waiting, Some(Need::Answer)));
+        // The turn ends: done until looked at, then asleep.
+        t.codex(40, "/p/site", Some(C::Idle), false, 5);
+        assert_eq!(st(&t), (State::Done, None));
+        assert!(t.looking_at(40, 6));
+        assert_eq!(st(&t), (State::Idle, None));
+        // An error ends a turn too, and says so.
+        t.codex(40, "/p/site", Some(C::Working), false, 7);
+        t.codex(40, "/p/site", Some(C::Error), false, 8);
+        assert_eq!(st(&t), (State::Done, None));
+        assert!(t.sessions[&40].failed && t.sessions[&40].codex);
+        // Without Codex's server: busy is working, quiet after it is done.
+        t.codex(41, "/p/api", None, true, 9);
+        assert_eq!(t.sessions[&41].state, State::Working);
+        t.codex(41, "/p/api", None, false, 10);
+        assert_eq!(t.sessions[&41].state, State::Done);
     }
 
     #[test]

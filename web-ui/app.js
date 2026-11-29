@@ -1781,7 +1781,7 @@
             field("Sessions", "With several sessions open: one Clawd for the session that wants you most, or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]])) +
             field("Size", "His height on screen.", '<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="' + esc(ov.size ?? 64) + '"><span class="unit" id="ovsizev">' + esc(ov.size ?? 64) + " px</span></div>") +
             field("Label", "The project and what Claude is doing, beside him.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]])) +
-            field("Smoothness", "Frames per second while he moves; asleep, or waiting for the usage limit, he uses a third.", num("ovfps", ov.fps ?? 30, "frames per second", 5, 60)) +
+            field("Smoothness", "Frames per second while he moves; asleep, or waiting for the usage limit, he uses a third.", num("ovfps", ov.fps ?? 15, "frames per second", 5, 60)) +
             "</div>" +
             field("Where he is", "He hangs from the corner nearest to him and stays exactly where you leave him.", '<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button></div>') +
             '<p class="msg" id="ovmsg" role="status"></p>',
@@ -1793,6 +1793,14 @@
             CLAWD_STATES.map(([k, label, hint]) => '<div class="field"><span class="flabel">' + esc(label) + '<span class="hint">' + esc(hint) + "</span></span><div>" + clawdButton(k, label, pic(k)) + "</div></div>").join("") +
             '</div><div class="cpanel" id="cpanel" popover></div>',
           { w: "w7", sub: names.length + " animations, each playing as it will on screen. Pick one for each state; Clawd changes at once." },
+        ) +
+        panel(
+          "Codex pet",
+          '<div class="pets" id="pets"><p class="empty">Loading…</p></div>' +
+            '<form class="petfind" id="petfind"><input type="search" id="petq" placeholder="Find a pet in the community gallery" aria-label="Find a pet in the community gallery" autocomplete="off"><button type="submit" class="btn">Search</button></form>' +
+            '<div class="pets" id="petres"></div>' +
+            '<p class="msg" id="petmsg" role="status"></p>',
+          { w: "w12", sub: "Codex sessions show a Codex pet: running while it works, waving when it needs you, jumping when it's done. Pick one you have, or find one in the gallery (petdex.dev, community-made; reached only when you search). Installed pets go to ~/.codex/pets, where Codex's own app finds them too." },
         ) +
         "</div>" +
         '<p class="foot">Clawd follows the status Claude Code itself keeps for each session (in ~/.claude/sessions) and for each subagent: nothing to install. Waiting for the usage limit comes from the end of the session\'s transcript, where Claude Code notes the limit and when it resets; nothing else there is read. Clawd is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).</p>',
@@ -1916,6 +1924,67 @@
         ov.pictures = { ...ov.pictures, [k]: name };
         view.querySelector('.cpick[data-pick="' + k + '"]').outerHTML = clawdButton(k, label, name);
         view.querySelector('.cpick[data-pick="' + k + '"]').focus();
+      }
+    });
+
+    // Codex pets: the ones you have (Clawd with Codex's mark first), and the gallery's.
+    const petSay = (text, kind = "") => {
+      $("petmsg").textContent = text;
+      $("petmsg").dataset.kind = kind;
+    };
+    const sheet = (src) => '<span class="pframe"><img alt="" loading="lazy" src="' + esc(src) + '"></span>';
+    const loadPets = async () => {
+      let r;
+      try {
+        r = await get("/api/codex/pets");
+      } catch (e) {
+        $("pets").innerHTML = '<p class="empty">' + esc(e.message) + "</p>";
+        return;
+      }
+      if (stale(gen)) return;
+      const chosen = r.chosen || "";
+      const tile = (name, shown, face) => '<button type="button" class="ptile" data-pet="' + esc(name) + '" aria-pressed="' + (name === chosen) + '">' + face + "<span>" + esc(shown) + "</span></button>";
+      $("pets").innerHTML =
+        tile("", "Clawd with Codex's mark", '<span class="pframe clawd">' + clawdImg(pic("working"), false) + "</span>") +
+        (r.pets || []).map((p) => tile(p.name, p.shown, sheet("/codex/pets/" + encodeURIComponent(p.name) + "/sheet"))).join("");
+    };
+    loadPets();
+    $("pets").addEventListener("click", async (e) => {
+      const t = e.target.closest(".ptile");
+      if (!t) return;
+      const name = t.dataset.pet;
+      if (await save((o) => (o.codex_pet = name), name ? "Codex sessions show " + t.textContent + "." : "Codex sessions show Clawd with Codex's mark.")) loadPets();
+    });
+    $("petfind").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const q = $("petq").value.trim();
+      petSay("Searching the gallery…");
+      let r;
+      try {
+        r = await get("/api/codex/petdex?q=" + encodeURIComponent(q));
+      } catch (err) {
+        return petSay(err.message, "error");
+      }
+      if (stale(gen)) return;
+      const hits = r.pets || [];
+      petSay(hits.length ? hits.length + " of the gallery's " + r.total + " pets" + (q ? ' for "' + q + '"' : "") + "." : "No pet by that name.");
+      $("petres").innerHTML = hits
+        .map((p) => '<div class="ptile">' + sheet(p.sprite) + "<span>" + esc(p.name) + (p.kind ? ' <i>' + esc(p.kind) + "</i>" : "") + '</span><button type="button" class="btn" data-install="' + esc(p.slug) + '">Install</button></div>')
+        .join("");
+    });
+    $("petres").addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-install]");
+      if (!b) return;
+      b.disabled = true;
+      petSay("Installing…");
+      try {
+        const r = await send("POST", "/api/codex/pets/install", { slug: b.dataset.install });
+        if (await save((o) => (o.codex_pet = r.name), "Installed: Codex sessions show it now.")) loadPets();
+        petSay("Installed: Codex sessions show it now.");
+      } catch (err) {
+        petSay(err.message, "error");
+      } finally {
+        b.disabled = false;
       }
     });
   }

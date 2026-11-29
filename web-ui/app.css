@@ -1195,6 +1195,26 @@ svg.bico.logo[data-agent="claude"] { color: #d97757; }
 .ctile[hidden], .csec[hidden] { display: none; }
 .cnone { color: var(--mist); font-size: var(--t-s); }
 
+/* Codex pets: a sprite sheet shows its first frame (8 frames across, a row 52 px high). */
+.pets { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
+.pets:empty { display: none; }
+.ptile {
+  display: grid; justify-items: center; align-content: start; gap: 5px; padding: 8px 4px; min-width: 0;
+  font: inherit; font-size: var(--t-xs); color: var(--mist); background: transparent;
+  border: 1px solid transparent; border-radius: var(--radius-s);
+}
+button.ptile { cursor: pointer; }
+.ptile > span:not(.pframe) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ptile i { font-style: normal; color: var(--mist); }
+.ptile .btn { padding: 2px 10px; font-size: var(--t-xs); }
+button.ptile:hover, button.ptile:focus-visible { color: var(--text); background: var(--raise); outline: none; }
+.ptile[aria-pressed="true"] { color: var(--text); background: var(--raise); border-color: var(--text); }
+.pframe { display: block; width: 48px; height: 52px; overflow: hidden; }
+.pframe img { display: block; width: 800%; height: auto; }
+.pframe.clawd img { width: 64px; height: 51px; margin-left: -8px; }
+.petfind { display: flex; gap: 8px; margin: 12px 0 8px; }
+.petfind input { flex: 1; max-width: none; }
+
 /* Dropdowns drawn in the theme, their open list too (where the browser can: Chromium 135+). */
 @supports (appearance: base-select) {
   select, ::picker(select) { appearance: base-select; }

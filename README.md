@@ -98,11 +98,26 @@ transcript, where Claude Code notes the limit and when it resets: only those two
 answer are read, when a turn ends. Sessions of a Claude Code too old to keep that status are shown
 asleep rather than guessed at.
 
+Sessions in the Claude app's Code tab show too (Claude Code keeps their status in the same place):
+while the Claude window is in front and you are there, its finished sessions count as seen, and a
+click on Clawd opens that very session in the app (`claude://code/continue`, from the app's own note
+naming its id for the session).
+
+Codex sessions join the same Clawd, ranking, numbers and list. Codex runs each terminal session
+inside its own background server, and the overlay listens on that server's local socket for what each
+conversation is doing (working, waiting for your approval or your answer, done, stopped on an error,
+or out of its plan's limit) and its folder; it never starts, resumes or answers one. A Codex session
+plays a Codex pet if you pick one on the Clawd tab: running while it works, waving when it needs you,
+jumping when done. Pick one of yours (`~/.codex/pets`) or find one in the community gallery
+(petdex.dev, reached only when you search it); installing puts it in `~/.codex/pets`, where Codex's
+own app finds it too. Without a pet, a Codex session is Clawd with Codex's mark.
+
 The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
 (MIT), played by a small built-in SVG animation player, checked frame by frame against Chromium's
-drawing of all 148. It sends the compositor only the part of a frame that changed, wakes once a frame,
-and stops while frames aren't shown (a locked screen).
+drawing of all 148. Each frame redraws only the pictures that moved, straight into the buffer the
+compositor reads; the label, the list and the badges are drawn once, again only when they change. A
+burst of pointer motion is read at once, and dragging moves him without drawing.
 
 ## How screen time is decided
 
@@ -313,6 +328,10 @@ are picked up live. You can change:
   `.meta.json` (read-only; only what each session shows is kept, to survive a restart), never what
   a session or an agent says. To jump to a
   Ghostty tab, Ghostty's surface id is read from Claude's environment at the click and forgotten.
+- For Codex sessions the overlay asks Codex's local server only which conversations are open, their
+  folders and their states; nothing they say is read. For a Claude app session, the app's own note
+  is read at a click for two ids. The pet gallery (petdex.dev) is reached only when you search or
+  install from it on the Clawd tab: its list, at most once a day, and the pet's two files.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 
@@ -324,9 +343,18 @@ about 0.1 % of one core (16 seconds of CPU in those three hours). The dashboard 
 same process at no measurable cost, and the tray icon uses the existing D-Bus connection. The
 systemd unit caps memory at 64 MB.
 
-The Claude overlay costs nothing while no Claude session is open. On screen it uses about 0.3 % of
-one core while Clawd sleeps (10 frames a second), and under 1 % while he builds (30, from frames
-drawn once and reused) or blinks his beacon (20), plus about 2 MB of memory.
+The whole app stays under half a percent of one core in every state, and idles at about 0.01 %:
+nothing runs on a timer while nothing changes. While the screen is locked or you are away (no keyboard
+or mouse for the idle threshold), the tracker looks at its windows and terminals not at all and at
+running programs once a minute instead of every 10 seconds; media players, the tray and the readers of
+Claude Code's, Codex's, opencode's and Hermes' records act only when something changes.
+
+The Claude overlay costs nothing while no session is open, holds still at no cost while the screen is
+locked or you are away, and hides while a fullscreen window is in front. On screen it uses about
+0.1 % of one core while Clawd builds at 15 frames a second (0.14 % at 136 px), 0.1 % asleep and
+0.2 % with his beacon; with the list of sessions open about 0.3 %. A governor holds its thread
+near 0.2 % whatever happens (more sessions, a bigger Clawd, a higher frame rate) by spacing the frames
+out, plus 1 to 3 MB of memory.
 
 ## How it works
 

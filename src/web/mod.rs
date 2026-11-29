@@ -5,6 +5,7 @@
 //! needs the per-run CSRF token.
 
 pub mod auth;
+mod pets;
 
 use crate::config::{self, Config};
 use crate::daemon::{Event, SharedRef};
@@ -165,6 +166,10 @@ fn router(ctx: Ctx) -> Router {
         .route("/api/overlay", post(api_overlay))
         .route("/api/clawd", get(api_clawd))
         .route("/clawd/{file}", get(clawd_picture))
+        .route("/api/codex/pets", get(pets::installed))
+        .route("/api/codex/pets/install", post(pets::install))
+        .route("/api/codex/petdex", get(pets::search))
+        .route("/codex/pets/{name}/sheet", get(pets::sheet))
         .route("/api/folders", get(api_folders))
         .route("/api/resume", post(api_resume))
         .route("/api/export", get(api_export))
@@ -264,7 +269,7 @@ async fn guard(State(ctx): State<Ctx>, req: HttpRequest, next: Next) -> Response
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://assets.petdex.dev; \
              font-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );

@@ -260,32 +260,43 @@ fn live_note(s: &crate::overlay::sessions::Session) -> Note {
     } else {
         String::new()
     };
+    let who = if s.codex { "Codex" } else { "Claude Code" };
     let (summary, body) = match (s.state, s.need) {
+        (State::Done, _) if s.failed => (
+            format!("{who} stopped on an error"),
+            format!("In {project}{worked}."),
+        ),
         (State::Done, _) => (
-            "Claude Code finished".to_string(),
+            format!("{who} finished"),
             format!("In {project}{worked}. It waits for your next message."),
         ),
         (_, Some(Need::Permission)) => (
-            "Claude Code needs your permission".into(),
+            format!("{who} needs your permission"),
             format!("In {project}. It waits for you to allow or deny a tool."),
         ),
         (_, Some(Need::Answer)) => (
-            "Claude Code needs your answer".into(),
+            format!("{who} needs your answer"),
             format!("In {project}. It asked you something and waits."),
         ),
         (_, Some(Need::Dialog)) => (
-            "Claude Code is waiting for you".into(),
+            format!("{who} is waiting for you"),
             format!("In {project}. A dialog is open in it."),
         ),
         _ => (
-            "Claude Code is waiting for you".into(),
+            format!("{who} is waiting for you"),
             format!("In {project}. It needs your answer to go on."),
         ),
+    };
+    // A session of the Claude app opens there; the others, their terminal.
+    let route = if s.desktop && !s.session_id.is_empty() {
+        format!("desktop:{}", s.session_id)
+    } else {
+        format!("focus:{}", s.pid)
     };
     Note {
         key: format!("agent:{}", s.pid),
         family: format!("agent:{}", s.pid),
-        route: format!("focus:{}", s.pid),
+        route,
         summary,
         body,
     }

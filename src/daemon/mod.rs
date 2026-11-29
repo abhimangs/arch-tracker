@@ -311,6 +311,26 @@ fn spawn_overlay(
                         }
                     });
                 }
+                Out::OpenDesktop(session) => {
+                    // The app's own note names its id for the session (a file read on a click).
+                    tokio::spawn(async move {
+                        let link = tokio::task::spawn_blocking(move || {
+                            crate::overlay::desktop::link(&session)
+                        })
+                        .await;
+                        if let Ok(link) = link
+                            && let Err(e) = tokio::process::Command::new("xdg-open")
+                                .arg(&link)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .await
+                        {
+                            tracing::debug!("could not open the Claude app: {e:#}");
+                        }
+                    });
+                }
                 Out::OpenSettings => {
                     crate::tray::open_dashboard(&conn, &web, "agent/claude/clawd", None).await;
                 }

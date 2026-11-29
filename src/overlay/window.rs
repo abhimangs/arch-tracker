@@ -2,6 +2,7 @@
 //! fullscreen ones too), never focused, drawn into shared memory. Clicks only land on Clawd:
 //! the rest of the surface lets them through.
 
+use super::draw::{Rect, clip, union};
 use anyhow::{Context, Result, bail};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -161,6 +162,8 @@ struct Buffer {
     w: u32,
     h: u32,
     busy: Arc<AtomicBool>,
+    /// What this buffer still lacks of the frame as composed (it held an older one meanwhile).
+    pending: Option<Rect>,
 }
 
 impl Drop for Buffer {
@@ -224,6 +227,7 @@ impl Buffer {
             w,
             h,
             busy,
+            pending: Some((0, 0, w as i32, h as i32)),
         })
     }
 
@@ -247,10 +251,6 @@ struct Surf {
     buffers: Vec<Buffer>,
     frame_pending: bool,
     output: Option<wl_output::WlOutput>,
-    /// The last frame sent, as sent, and the buffer size, logical size and scale it was drawn
-    /// for: the next frame tells the compositor only what changed, or isn't sent at all.
-    last: Vec<u8>,
-    last_key: (u32, u32, u32, u32, u32),
     /// Where the surface should hang, and where it hangs as committed. A new size or corner
     /// changes together with the first frame drawn for it (so what is on screen never jumps
     /// in between); a new distance from the same corner applies at once.
@@ -258,6 +258,8 @@ struct Surf {
     placed: Option<Place>,
     /// The size last asked of the compositor.
     sized: (u32, u32),
+    /// The logical size of the frame on screen.
+    drawn: (u32, u32),
 }
 
 impl Surf {
@@ -281,8 +283,7 @@ impl Surf {
     /// Whether the frame on screen was drawn for this size and corner, so that `p` can apply
     /// before the next frame.
     fn fits_shown(&self, p: Place) -> bool {
-        self.placed.is_some_and(|q| q.corner == p.corner)
-            && (self.last_key.2, self.last_key.3) == self.size
+        self.placed.is_some_and(|q| q.corner == p.corner) && self.drawn == self.size
     }
 }
 
@@ -505,8 +506,7 @@ impl Window {
                 buffers: vec![],
                 frame_pending: false,
                 output: None,
-                last: vec![],
-                last_key: (0, 0, 0, 0, 0),
+                drawn: (0, 0),
                 want: None,
                 placed: None,
                 sized: (0, 0),
@@ -572,19 +572,34 @@ impl Window {
             .is_some_and(|s| s.configured && !s.frame_pending && s.size.0 > 0)
     }
 
-    /// Draws a frame: `paint` fills a premultiplied RGBA pixmap of the surface's size in
-    /// device pixels (cleared), told the scale.
-    pub fn draw(&mut self, paint: impl FnOnce(&mut tiny_skia::PixmapMut, f32)) -> Result<bool> {
-        let wl = &mut self.wl;
-        let Some(s) = wl.surf.as_mut() else {
-            return Ok(false);
-        };
+    /// The buffer size (device px) and scale of the next frame, once the compositor is ready
+    /// for one.
+    pub fn canvas(&self) -> Option<(u32, u32, f32)> {
+        let s = self.wl.surf.as_ref()?;
         if !s.configured || s.frame_pending || s.size.0 == 0 {
-            return Ok(false);
+            return None;
         }
         let scale = s.scale120 as f32 / 120.0;
         let bw = ((s.size.0 as f32 * scale).round() as u32).max(1);
         let bh = ((s.size.1 as f32 * scale).round() as u32).max(1);
+        Some((bw, bh, scale))
+    }
+
+    /// Shows `back`, the whole frame (premultiplied RGBA at canvas() size), telling the
+    /// compositor that only `dirty` changed since the frame before. A buffer that held an older
+    /// frame meanwhile gets what it missed as well; nothing else is copied.
+    pub fn present(&mut self, back: &[u8], (bw, bh): (u32, u32), dirty: Rect) -> Result<bool> {
+        let wl = &mut self.wl;
+        let Some(s) = wl.surf.as_mut() else {
+            return Ok(false);
+        };
+        if !s.configured || s.frame_pending || s.size.0 == 0 || back.len() != (bw * bh * 4) as usize
+        {
+            return Ok(false);
+        }
+        let Some(dirty) = clip(dirty, bw, bh) else {
+            return Ok(false);
+        };
         s.buffers
             .retain(|b| b.busy.load(Ordering::Acquire) || (b.w == bw && b.h == bh));
         let idx = match s
@@ -607,49 +622,26 @@ impl Window {
         };
         let abgr = wl.abgr;
         let buf = &mut s.buffers[idx];
-        let bytes = buf.bytes();
-        bytes.fill(0);
-        {
-            let mut pm = tiny_skia::PixmapMut::from_bytes(bytes, bw, bh)
-                .context("pixmap over the buffer")?;
-            paint(&mut pm, scale);
-        }
-        if !abgr {
-            // ARGB8888 is B, G, R, A in memory.
-            for px in buf.bytes().as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-        }
-        // Only what changed since the last frame goes to the compositor; a frame that changes
-        // nothing isn't sent (no commit, no frame callback, no work for the compositor).
-        let key = (bw, bh, s.size.0, s.size.1, s.scale120);
-        let damage = if s.last_key == key {
-            changed(&s.last, buf.bytes(), bw as usize)
-        } else {
-            Some((0, 0, bw as i32, bh as i32))
-        };
-        let Some((dx, dy, dw, dh)) = damage else {
-            // Nothing new to show; a place waiting for this frame applies anyway.
-            if s.placed != s.want {
-                s.apply_place();
-                s.wl.commit();
-            }
-            return Ok(false);
-        };
-        s.last.clear();
-        s.last.extend_from_slice(buf.bytes());
-        s.last_key = key;
+        let region = buf.pending.map_or(dirty, |p| union(p, dirty));
+        copy_region(back, buf.bytes(), bw, region, abgr);
+        buf.pending = None;
         buf.busy.store(true, Ordering::Release);
         let wl_buf = buf.wl.clone();
+        for (i, b) in s.buffers.iter_mut().enumerate() {
+            if i != idx {
+                b.pending = Some(b.pending.map_or(dirty, |p| union(p, dirty)));
+            }
+        }
         // Size and place change with the frame drawn for them, in one commit: never an old
         // frame at a new size or place.
         if s.sized != s.size {
             s.layer.set_size(s.size.0, s.size.1);
             s.sized = s.size;
         }
+        s.drawn = s.size;
         s.apply_place();
         s.wl.attach(Some(&wl_buf), 0, 0);
-        s.wl.damage_buffer(dx, dy, dw, dh);
+        s.wl.damage_buffer(dirty.0, dirty.1, dirty.2, dirty.3);
         match &s.viewport {
             Some(v) => v.set_destination(s.size.0 as i32, s.size.1 as i32),
             None => s.wl.set_buffer_scale((s.scale120 / 120).max(1) as i32),
@@ -658,6 +650,20 @@ impl Window {
         s.frame_pending = true;
         s.wl.commit();
         Ok(true)
+    }
+
+    /// A place still waiting for a frame applies when there is nothing new to draw (the size
+    /// it was asked with must not change without one).
+    pub fn commit_place(&mut self) {
+        if let Some(s) = self.wl.surf.as_mut()
+            && s.configured
+            && s.placed != s.want
+            && s.sized == s.size
+            && s.drawn == s.size
+        {
+            s.apply_place();
+            s.wl.commit();
+        }
     }
 
     pub fn set_cursor(&self, grabbing: bool) {
@@ -741,34 +747,27 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for Wl {
     }
 }
 
-/// The box around every pixel that differs between two frames of the same size (x, y, w, h in
-/// pixels), None when they are the same.
-fn changed(old: &[u8], new: &[u8], width: usize) -> Option<(i32, i32, i32, i32)> {
-    let stride = width * 4;
-    if old.len() != new.len() || stride == 0 {
-        return Some((0, 0, width as i32, (new.len() / stride.max(1)) as i32));
-    }
-    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
-    for (y, (a, b)) in old
-        .chunks_exact(stride)
-        .zip(new.chunks_exact(stride))
-        .enumerate()
-    {
-        if a == b {
-            continue;
+/// Copies `r` of a premultiplied RGBA frame into a buffer of the same size: as it is for
+/// ABGR8888 (R, G, B, A in memory), swapping red and blue for ARGB8888 (B, G, R, A).
+fn copy_region(src: &[u8], dst: &mut [u8], width: u32, r: Rect, abgr: bool) {
+    let stride = width as usize * 4;
+    let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
+    for row in y..y + h {
+        let at = row * stride + x * 4;
+        let (from, to) = (&src[at..at + w * 4], &mut dst[at..at + w * 4]);
+        if abgr {
+            to.copy_from_slice(from);
+        } else {
+            for (d, s) in to
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(from.as_chunks::<4>().0)
+            {
+                *d = [s[2], s[1], s[0], s[3]];
+            }
         }
-        let px = |i: usize| (&a[i * 4..i * 4 + 4], &b[i * 4..i * 4 + 4]);
-        let first = (0..width).find(|&i| px(i).0 != px(i).1).unwrap_or(0);
-        let last = (first..width)
-            .rev()
-            .find(|&i| px(i).0 != px(i).1)
-            .unwrap_or(first);
-        x0 = x0.min(first);
-        x1 = x1.max(last + 1);
-        y0 = y0.min(y);
-        y1 = y + 1;
     }
-    (y0 != usize::MAX).then(|| (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
 }
 
 impl Dispatch<wl_callback::WlCallback, ()> for Wl {
@@ -1077,19 +1076,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frames_send_only_what_changed() {
-        let w = 5;
-        let a = vec![0u8; w * 4 * 3];
-        let mut b = a.clone();
-        assert_eq!(changed(&a, &b, w), None);
-        b[(w + 2) * 4 + 3] = 255; // the pixel at (2, 1)
-        assert_eq!(changed(&a, &b, w), Some((2, 1, 1, 1)));
-        b[(2 * w + 4) * 4] = 9; // (4, 2)
-        assert_eq!(changed(&a, &b, w), Some((2, 1, 3, 2)));
-        b[0] = 1; // (0, 0)
-        assert_eq!(changed(&a, &b, w), Some((0, 0, 5, 3)));
-        // Another size: all of it.
-        assert_eq!(changed(&a[..w * 4], &b, w), Some((0, 0, 5, 3)));
+    fn frames_copy_only_what_changed() {
+        let (w, h) = (4u32, 3u32);
+        let src: Vec<u8> = (0..w * h * 4).map(|i| i as u8).collect();
+        let mut dst = vec![0u8; src.len()];
+        copy_region(&src, &mut dst, w, (1, 1, 2, 1), true);
+        for (i, (a, b)) in src.iter().zip(&dst).enumerate() {
+            let (x, y) = ((i / 4) as u32 % w, (i / 4) as u32 / w);
+            let inside = y == 1 && (1..3).contains(&x);
+            assert_eq!(*b, if inside { *a } else { 0 }, "byte {i}");
+        }
+        // ARGB8888: red and blue trade places.
+        let mut argb = vec![0u8; src.len()];
+        copy_region(&src, &mut argb, w, (0, 0, 1, 1), false);
+        assert_eq!(&argb[..4], &[src[2], src[1], src[0], src[3]]);
+        assert_eq!(union((0, 0, 2, 2), (3, 1, 1, 4)), (0, 0, 4, 5));
+        assert_eq!(clip((-2, 1, 4, 9), w, h), Some((0, 1, 2, 2)));
+        assert_eq!(clip((5, 0, 2, 2), w, h), None);
     }
 
     #[test]

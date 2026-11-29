@@ -6,7 +6,36 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
+  The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
+  draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
+  frames a second, and a governor spaces its frames out when its thread would use more than 0.2 % of
+  a core. The tracker does nothing on a timer while nothing changes: while the screen is locked or
+  you are away it skips windows and terminals and looks at programs once a minute; media is polled
+  every 2 minutes instead of 15 seconds (players announce their changes), the tray's total every 5
+  minutes, the agent check every 15 seconds when no agent runs, the readers of Claude Code's,
+  Codex's, opencode's and Hermes' records only when their files change, and the notices' report not
+  at all while you are away.
+
+### Fixed
+
+- Clawd kept animating behind the lock screen (KWin goes on asking for frames): he now holds still
+  while the screen is locked or you are away, and hides while a fullscreen window is in front.
+
 ### Added
+
+- Codex sessions on the overlay, with the same ranking, numbers, list and notices as Claude's: from
+  what Codex's own background server says of each conversation (working, waiting for your approval
+  or answer, done, stopped on an error, out of its plan's limit), over its local socket, read-only.
+- Codex pets: a Codex session plays a pet (running while it works, waving when it needs you, jumping
+  when done, sorry on an error). Pick one you have or find one in the community gallery (petdex.dev)
+  on the Clawd tab; installing puts it in ~/.codex/pets for Codex's app too. Without one, Clawd
+  wears Codex's mark.
+- Claude app sessions: sessions in the Claude app's Code tab count as seen while the app is in front
+  (they stayed done until clicked), and a click on Clawd (or their notice) opens that very session
+  in the app.
 
 - The Claude overlay: Clawd, the Claude Code mascot, on top of every window while a Claude Code
   session is open. He sleeps between turns, builds while Claude works, blinks a beacon when it

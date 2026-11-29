@@ -16,14 +16,17 @@
 
 pub mod agents;
 pub mod anim;
+pub mod codex;
+pub mod desktop;
 pub mod draw;
 pub mod font;
 mod limit;
+pub mod pets;
 pub mod pictures;
 pub mod sessions;
 pub mod window;
 
-use draw::{Art, Cell, Geometry, Labels, Part};
+use draw::{Art, Cell, Composer, Geometry, Labels, Part};
 use serde::{Deserialize, Serialize};
 use sessions::{Record, Remembered, Session, State, Table};
 use std::collections::HashMap;
@@ -41,6 +44,14 @@ const SEEN_DONE: Duration = Duration::from_millis(2500);
 const BATCH_MAX: Duration = Duration::from_millis(250);
 /// The list of sessions stays this long after the pointer leaves it (a move across a gap).
 const LIST_LINGER: Duration = Duration::from_millis(350);
+/// While the pointer is on the overlay, its events are read at most this often: a burst of
+/// motion costs one wake-up, not one per event.
+const POINTER_BATCH: Duration = Duration::from_millis(30);
+/// The share of one core the overlay's thread may use (a fifth of a percent): beyond it, frames
+/// come less often until it is back under. With the tracker, the app stays under half a percent.
+const BUDGET: f64 = 0.002;
+/// How often the governor looks at what the thread used.
+const BUDGET_WINDOW: Duration = Duration::from_secs(2);
 /// A turn's end is looked at again this long after, for the usage limit's note.
 const LIMIT_RECHECK: Duration = Duration::from_millis(600);
 /// Clawd's height limits and the change per wheel notch, in pixels.
@@ -61,6 +72,8 @@ pub struct Settings {
     pub labels: Labels,
     pub fps: u32,
     pub pictures: crate::config::Pictures,
+    /// The Codex pet played for Codex sessions (its folder; empty: Clawd with Codex's mark).
+    pub codex_pet: String,
 }
 
 impl Settings {
@@ -76,6 +89,7 @@ impl Settings {
             },
             fps: c.fps,
             pictures: c.pictures.clone(),
+            codex_pet: c.codex_pet.clone(),
         }
     }
 }
@@ -93,6 +107,17 @@ pub enum Cmd {
     Running(Vec<(u32, bool, String)>),
     /// Clawd's height, set from Settings' slider (saved by the daemon).
     Size(u32),
+    /// What the tracker knows of you and the screen: Clawd holds still while the screen is
+    /// locked or you are away (`freeze`), and hides while a fullscreen window is in front.
+    Quiet {
+        freeze: bool,
+        hide: bool,
+    },
+    /// The Claude app is the window in front (and you are there): its finished sessions have
+    /// been seen.
+    DesktopFront(bool),
+    /// Codex processes the tracker sees: (pid, busy).
+    Codex(Vec<(u32, bool)>),
 }
 
 /// What the overlay tells the daemon.
@@ -100,6 +125,8 @@ pub enum Cmd {
 pub enum Out {
     /// Bring this session's tab forward.
     Jump(u32),
+    /// Open this session (Claude Code's id for it) in the Claude app.
+    OpenDesktop(String),
     Sessions(Vec<Session>),
     Status(Status),
     /// Clawd's new height (scrolled or slid): the daemon saves it as overlay.size.
@@ -252,8 +279,71 @@ struct Runtime {
     /// the pointer has left.
     rows: Vec<Cell>,
     list_close_at: Option<Instant>,
+    /// The frame on screen, redrawn only where pictures move.
+    comp: Composer,
+    /// Held still (locked, away) or hidden (a fullscreen window in front).
+    frozen: bool,
+    quiet_hide: bool,
+    /// The Claude app is in front (its sessions count as looked at).
+    desktop_front: bool,
+    /// Codex's server (what its conversations do) and its terminal processes.
+    codex: codex::Server,
+    codex_procs: Vec<(u32, bool)>,
+    gov: Governor,
+    /// When pointer events were last handled (the next burst waits POINTER_BATCH).
+    pointer_seen: Option<Instant>,
     out: UnboundedSender<Out>,
     dirty: bool,
+}
+
+/// Keeps the overlay's thread under BUDGET of one core: when a stretch costs more, frames come
+/// less often (as rarely as one every few seconds); with room to spare, the rate comes back.
+struct Governor {
+    since: Instant,
+    cpu: Duration,
+    /// The share of the frame rate allowed now (1: all of it).
+    factor: f32,
+}
+
+impl Governor {
+    fn new() -> Governor {
+        Governor {
+            since: Instant::now(),
+            cpu: thread_cpu(),
+            factor: 1.0,
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let wall = now.saturating_duration_since(self.since);
+        if wall < BUDGET_WINDOW {
+            return;
+        }
+        let cpu = thread_cpu();
+        let used = cpu.saturating_sub(self.cpu).as_secs_f64() / wall.as_secs_f64();
+        if used > BUDGET {
+            self.factor = (self.factor * (BUDGET / used) as f32 * 0.9).max(0.03);
+        } else if used < BUDGET * 0.5 && self.factor < 1.0 {
+            self.factor = (self.factor * 1.25).min(1.0);
+        }
+        self.since = now;
+        self.cpu = cpu;
+    }
+}
+
+/// The CPU time this thread has used.
+fn thread_cpu() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: fills a timespec; the clock always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(
+        ts.tv_sec.max(0) as u64,
+        ts.tv_nsec.clamp(0, 999_999_999) as u32,
+    )
 }
 
 fn now_ms() -> i64 {
@@ -285,6 +375,24 @@ fn interactive_claude(pid: u32) -> bool {
     !args
         .split(|b| *b == 0)
         .any(|a| a == b"-p" || a == b"--print")
+}
+
+/// A Codex process in a terminal: its interface, not its server or a one-off run. The arguments
+/// are only looked at, never kept.
+fn interactive_codex(pid: u32) -> bool {
+    let tty: i64 = stat_fields(pid)
+        .and_then(|f| f.get(4)?.parse().ok())
+        .unwrap_or(0);
+    if tty == 0 {
+        return false;
+    }
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    !args.split(|b| *b == 0).any(|a| {
+        matches!(
+            a,
+            b"app-server" | b"exec" | b"e" | b"mcp-server" | b"login" | b"logout" | b"proto"
+        )
+    })
 }
 
 /// Whether the process the record names is alive and is the one that wrote it (a pid can be
@@ -407,6 +515,14 @@ impl Runtime {
             limit_checks: HashMap::new(),
             rows: vec![],
             list_close_at: None,
+            comp: Composer::default(),
+            frozen: false,
+            quiet_hide: false,
+            desktop_front: false,
+            codex: codex::Server::new(),
+            codex_procs: vec![],
+            gov: Governor::new(),
+            pointer_seen: None,
             out,
             dirty: true,
         };
@@ -432,12 +548,12 @@ impl Runtime {
             {
                 self.window_failed(format!("{e:#}"));
             }
-            // While Clawd moves and the pointer is elsewhere, what the compositor says about a
-            // frame (its buffer is free, it was shown) is read with the next frame instead of
-            // each waking the thread: one wake-up a frame instead of three. A frame that is due
+            // While Clawd moves, what the compositor says about a frame (its buffer is free, it
+            // was shown) is read with the next frame instead of each waking the thread, and a
+            // burst of pointer motion is read at once (see read_after). A frame that is due
             // while the last one isn't shown yet (a locked screen) waits for the compositor
             // alone, with no timer at all.
-            let batch = self.batching();
+            let batch = self.read_after(Instant::now()).is_some();
             let mut fds: Vec<libc::pollfd> = vec![pollfd(wake)];
             fds.push(pollfd(self.inotify.as_ref().map_or(-1, |f| f.as_raw_fd())));
             fds.push(pollfd(match &self.win {
@@ -445,6 +561,12 @@ impl Runtime {
                 _ => -1,
             }));
             fds.push(pollfd(self.agents.fd()));
+            let (cfd, cwrite) = self.codex.fd();
+            let mut cpoll = pollfd(cfd);
+            if cwrite {
+                cpoll.events |= libc::POLLOUT;
+            }
+            fds.push(cpoll);
             let pids: Vec<u32> = self.pidfds.keys().copied().collect();
             for p in &pids {
                 fds.push(pollfd(self.pidfds[p].as_raw_fd()));
@@ -475,8 +597,15 @@ impl Runtime {
             if ready(3) && self.agents.events(now_ms()) {
                 self.dirty = true;
             }
+            // Codex's server: what it said, or the next try to reach it.
+            let codex_due = self.codex.retry_at().is_some_and(|t| Instant::now() >= t);
+            if (ready(4) || fds[4].revents & libc::POLLOUT != 0 || codex_due)
+                && self.codex.poll(Instant::now())
+            {
+                self.sync_codex();
+            }
             for (i, p) in pids.iter().enumerate() {
-                if ready(4 + i) {
+                if ready(5 + i) {
                     self.end(*p);
                 }
             }
@@ -496,6 +625,7 @@ impl Runtime {
             }
             self.ui_events();
             self.check_seen();
+            self.gov.tick();
             if self.dirty {
                 self.dirty = false;
                 let sessions: Vec<Session> = self
@@ -539,6 +669,8 @@ impl Runtime {
             .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 3_600_000) as u64));
         for d in [
             frame,
+            self.read_after(now),
+            self.codex.retry_at(),
             self.list_close_at,
             limit_end,
             self.limit_checks.values().min().copied(),
@@ -594,14 +726,20 @@ impl Runtime {
         self.next_frame.is_some_and(|t| t <= now) && self.win.as_ref().is_some_and(|w| !w.ready())
     }
 
-    /// Whether the compositor's events wait for the next frame (see run).
-    fn batching(&self) -> bool {
-        let now = Instant::now();
-        self.win.is_some()
-            && self.hover.is_none()
-            && self.drag.is_none()
-            && !self.stalled(now)
-            && self.next_frame.is_some_and(|t| t <= now + BATCH_MAX)
+    /// Until when the compositor's events may wait unread (see run): for the next frame while
+    /// Clawd moves and the pointer is elsewhere; after a burst of pointer events, POINTER_BATCH.
+    fn read_after(&self, now: Instant) -> Option<Instant> {
+        self.win.as_ref()?;
+        if self.stalled(now) {
+            return None;
+        }
+        if self.hover.is_some() || self.drag.is_some() {
+            return self
+                .pointer_seen
+                .map(|t| t + POINTER_BATCH)
+                .filter(|t| *t > now);
+        }
+        self.next_frame.filter(|t| *t <= now + BATCH_MAX)
     }
 
     fn command(&mut self, cmd: Cmd) {
@@ -615,6 +753,7 @@ impl Runtime {
                     }
                     if let Some(a) = &mut self.art {
                         a.set_pictures(&s.pictures);
+                        a.set_pet(&s.codex_pet);
                     }
                     self.settings = s;
                     self.status.enabled = self.settings.enabled;
@@ -652,6 +791,39 @@ impl Runtime {
                     {
                         self.dirty = true;
                     }
+                }
+            }
+            Cmd::Quiet { freeze, hide } => {
+                if freeze != self.frozen {
+                    self.frozen = freeze;
+                    // Moving again: from now on.
+                    if !freeze {
+                        self.next_frame = Some(Instant::now());
+                    }
+                }
+                if hide != self.quiet_hide {
+                    self.quiet_hide = hide;
+                    self.dirty = true;
+                }
+            }
+            Cmd::DesktopFront(front) => {
+                if front != self.desktop_front {
+                    self.desktop_front = front;
+                    // Its finished sessions: a moment to see them, then they sleep.
+                    if front {
+                        let due = Instant::now() + SEEN_DONE;
+                        for s in self.table.sessions.values() {
+                            if s.desktop && s.state == State::Done {
+                                self.seen_at.insert(s.pid, due);
+                            }
+                        }
+                    }
+                }
+            }
+            Cmd::Codex(list) => {
+                if list != self.codex_procs {
+                    self.codex_procs = list;
+                    self.sync_codex();
                 }
             }
             Cmd::Running(list) => {
@@ -791,7 +963,7 @@ impl Runtime {
             // Finished while you look at it: a short celebration, then sleep.
             if let Some(s) = self.table.sessions.get(&r.pid)
                 && s.state == State::Done
-                && self.looking == Some(r.pid)
+                && self.in_front(s)
             {
                 self.seen_at.insert(r.pid, Instant::now() + SEEN_DONE);
             }
@@ -848,9 +1020,76 @@ impl Runtime {
             .collect();
         for pid in due {
             self.seen_at.remove(&pid);
-            if self.looking == Some(pid) && self.table.looking_at(pid, now_ms()) {
+            let front = self
+                .table
+                .sessions
+                .get(&pid)
+                .is_some_and(|s| self.in_front(s));
+            if front && self.table.looking_at(pid, now_ms()) {
                 self.dirty = true;
             }
+        }
+    }
+
+    /// Codex sessions: each Codex terminal process, its conversation's state from Codex's server
+    /// (the open conversation in the same folder), else whether the process is busy.
+    fn sync_codex(&mut self) {
+        let now = now_ms();
+        let procs: Vec<(u32, bool)> = self
+            .codex_procs
+            .iter()
+            .copied()
+            .filter(|(pid, _)| interactive_codex(*pid))
+            .collect();
+        let gone: Vec<u32> = self
+            .table
+            .sessions
+            .values()
+            .filter(|s| s.codex && !procs.iter().any(|(p, _)| *p == s.pid))
+            .map(|s| s.pid)
+            .collect();
+        for pid in gone {
+            self.end(pid);
+        }
+        for (pid, busy) in procs {
+            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let thread = self
+                .codex
+                .threads
+                .values()
+                .find(|t| !cwd.is_empty() && t.cwd == cwd);
+            let status = thread.map(|t| t.status);
+            let limit = thread.and_then(|t| t.limit);
+            let a = self.table.codex(pid, &cwd, status, busy, now);
+            if a.created {
+                self.track(pid);
+            }
+            self.dirty |= a.changed;
+            if let Some(Some(until)) = limit {
+                self.dirty |= self.table.limited(pid, until, now);
+            }
+        }
+    }
+
+    /// Whether you are looking at a session: its terminal tab is in front, or (a session of
+    /// the Claude app) the app is.
+    fn in_front(&self, s: &Session) -> bool {
+        self.looking == Some(s.pid) || (s.desktop && self.desktop_front)
+    }
+
+    /// Brings a session forward (its tab, or the Claude app at that session): it has been seen.
+    fn open(&mut self, pid: u32) {
+        let out = match self.table.sessions.get(&pid) {
+            Some(s) if s.desktop && !s.session_id.is_empty() => {
+                Out::OpenDesktop(s.session_id.clone())
+            }
+            _ => Out::Jump(pid),
+        };
+        let _ = self.out.send(out);
+        if self.table.looking_at(pid, now_ms()) {
+            self.dirty = true;
         }
     }
 
@@ -868,7 +1107,10 @@ impl Runtime {
     }
 
     fn want_shown(&self) -> bool {
-        self.settings.enabled && !self.saved.hidden && !self.table.sessions.is_empty()
+        self.settings.enabled
+            && !self.saved.hidden
+            && !self.quiet_hide
+            && !self.table.sessions.is_empty()
     }
 
     fn ensure_window(&mut self) {
@@ -880,6 +1122,7 @@ impl Runtime {
                 self.status.shown = false;
                 self.next_frame = None;
                 self.hover = None;
+                self.comp.clear();
                 if let Some(a) = &mut self.art {
                     a.trim();
                 }
@@ -914,6 +1157,7 @@ impl Runtime {
         self.win = None;
         self.geo = None;
         self.next_frame = None;
+        self.comp.clear();
         self.retry_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
     }
@@ -967,6 +1211,8 @@ impl Runtime {
                 .map(|c| c.shown())
                 .unwrap_or_default(),
             limit_until: s.limit_until,
+            codex: s.codex,
+            failed: s.failed,
         }
     }
 
@@ -1057,14 +1303,40 @@ impl Runtime {
 
     fn ui_events(&mut self) {
         let Some(w) = &mut self.win else { return };
-        let events = w.events();
+        let mut events = w.events();
         if events.is_empty() {
             return;
         }
+        // A burst of motion counts once: only the last place the pointer reached, and the drag's
+        // moves added up (one placing, not one per event).
+        let last_hover = events
+            .iter()
+            .rposition(|e| matches!(e, UiEvent::Hover(Some(_))));
+        let mut k = 0;
+        events.retain(|e| {
+            k += 1;
+            !matches!(e, UiEvent::Hover(Some(_))) || Some(k - 1) == last_hover
+        });
+        let mut merged: Vec<UiEvent> = Vec::with_capacity(events.len());
         for ev in events {
+            match (merged.last_mut(), ev) {
+                (Some(UiEvent::DragBy(x, y)), UiEvent::DragBy(dx, dy)) => {
+                    *x += dx;
+                    *y += dy;
+                }
+                (_, ev) => merged.push(ev),
+            }
+        }
+        self.pointer_seen = Some(Instant::now());
+        for ev in merged {
             match ev {
                 UiEvent::Hover(at) => {
                     let was = self.hover.is_some();
+                    let hit = |p: Option<(f64, f64)>| {
+                        let g = self.geo.as_ref()?;
+                        p.and_then(|(x, y)| g.hit(x, y))
+                    };
+                    let (before, after) = (hit(self.hover), hit(at));
                     self.hover = at;
                     // The list goes a moment after the pointer leaves (it may be crossing a gap).
                     if at.is_some() {
@@ -1076,7 +1348,10 @@ impl Runtime {
                     if was != at.is_some() && (self.settings.labels == Labels::Hover || listed) {
                         self.dirty = true; // the label area (or the list) comes or goes
                     }
-                    self.next_frame = Some(Instant::now());
+                    // Only a new part under the pointer (a row lit, the ×) draws a frame.
+                    if before != after {
+                        self.next_frame = Some(Instant::now());
+                    }
                 }
                 UiEvent::Click(x, y) => {
                     let Some((i, part)) = self.geo.as_ref().and_then(|g| g.hit(x, y)) else {
@@ -1086,10 +1361,7 @@ impl Runtime {
                     if let Part::Row(k) = part {
                         // A session in the list: its tab comes forward.
                         if let Some(pid) = self.rows.get(k).map(|c| c.pid) {
-                            let _ = self.out.send(Out::Jump(pid));
-                            if self.table.looking_at(pid, now_ms()) {
-                                self.dirty = true;
-                            }
+                            self.open(pid);
                         }
                         continue;
                     }
@@ -1101,11 +1373,8 @@ impl Runtime {
                         self.status.hidden = true;
                         store_saved(&self.saved);
                         self.dirty = true;
-                    } else if let Some(c) = self.cells.get(i) {
-                        let _ = self.out.send(Out::Jump(c.pid));
-                        if self.table.looking_at(c.pid, now_ms()) {
-                            self.dirty = true;
-                        }
+                    } else if let Some(pid) = self.cells.get(i).map(|c| c.pid) {
+                        self.open(pid);
                     }
                 }
                 UiEvent::DragStart => {
@@ -1190,13 +1459,18 @@ impl Runtime {
         let (Some(w), Some(geo)) = (&mut self.win, &self.geo) else {
             return;
         };
-        if !w.ready() {
-            // The compositor hasn't shown the last frame (or the surface isn't configured):
-            // drawn as soon as it has (see stalled).
+        // The compositor hasn't shown the last frame (or the surface isn't configured): drawn
+        // as soon as it has (see stalled).
+        let Some((bw, bh, scale)) = w.canvas() else {
             return;
-        }
+        };
         let pictures = &self.settings.pictures;
-        let art = self.art.get_or_insert_with(|| Art::new(pictures));
+        let pet = &self.settings.codex_pet;
+        let art = self.art.get_or_insert_with(|| {
+            let mut a = Art::new(pictures);
+            a.set_pet(pet);
+            a
+        });
         let hover = if self.drag.is_some() {
             None
         } else {
@@ -1207,10 +1481,32 @@ impl Runtime {
         let now = now_ms();
         let cells = &self.cells;
         let rows: &[Cell] = if geo.list > 0 { &self.rows } else { &[] };
-        let drawn =
-            w.draw(|pm, scale| art.paint(pm, scale, geo, cells, rows, hover, labels, fps, now));
-        if let Err(e) = drawn {
+        let dirty = art.compose(
+            &mut self.comp,
+            (bw, bh),
+            scale,
+            geo,
+            cells,
+            rows,
+            hover,
+            labels,
+            fps,
+            now,
+        );
+        let shown = match dirty {
+            Some(d) => w.present(self.comp.bytes(), (bw, bh), d),
+            None => {
+                w.commit_place();
+                Ok(false)
+            }
+        };
+        if let Err(e) = shown {
             self.window_failed(format!("{e:#}"));
+            return;
+        }
+        // Held still (screen locked, you away) or carried: no more frames until that ends.
+        if self.frozen || self.drag.is_some() {
+            self.next_frame = None;
             return;
         }
         // Agents (coming, building, celebrating, going) move at the full rate.
@@ -1233,7 +1529,9 @@ impl Runtime {
             .max()
             .unwrap_or(fps)
             .max(1);
-        self.next_frame = Some(Instant::now() + Duration::from_micros(1_000_000 / fastest as u64));
+        // The governor stretches the wait when the thread has used more than its share.
+        let wait = 1.0 / (fastest as f32 * self.gov.factor).max(0.2);
+        self.next_frame = Some(Instant::now() + Duration::from_secs_f32(wait));
     }
 
     fn publish_status(&mut self) {

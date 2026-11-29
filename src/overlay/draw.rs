@@ -4,6 +4,7 @@
 use super::agents::{Agent, CELEBRATE_MS, End, FADE_MS};
 use super::anim::{Area, Doc, Scratch};
 use super::font::Font;
+use super::pets::{Mood, Pet};
 use super::sessions::{Need, State};
 use crate::config::Pictures;
 use std::collections::HashMap;
@@ -67,11 +68,200 @@ const LIST_PAD: u32 = 6;
 pub const LIST_MAX: usize = 8;
 
 /// Where labels go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Labels {
     Hover,
     Always,
     Never,
+}
+
+/// A rectangle in device pixels: x, y, w, h.
+pub type Rect = (i32, i32, i32, i32);
+
+/// The smallest rectangle holding both (an empty one adds nothing).
+pub fn union(a: Rect, b: Rect) -> Rect {
+    if a.2 <= 0 || a.3 <= 0 {
+        return b;
+    }
+    if b.2 <= 0 || b.3 <= 0 {
+        return a;
+    }
+    let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+    let (x1, y1) = ((a.0 + a.2).max(b.0 + b.2), (a.1 + a.3).max(b.1 + b.3));
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The part of `r` on a w × h surface (None: nothing of it).
+pub fn clip(r: Rect, w: u32, h: u32) -> Option<Rect> {
+    let (x0, y0) = (r.0.max(0), r.1.max(0));
+    let (x1, y1) = ((r.0 + r.2).min(w as i32), (r.1 + r.3).min(h as i32));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// A picture drawn this frame.
+struct Job {
+    /// Where, in device px (its sprite's size).
+    rect: Rect,
+    role: Role,
+    since: i64,
+    /// A subagent coming out of Clawd or fading: drawn with this opacity, and transform.
+    alpha: f32,
+    grow: Option<Transform>,
+    /// A Codex pet's animation, instead of a picture of Clawd.
+    pet: Option<Mood>,
+}
+
+impl Job {
+    /// Moving or fading: the whole frame is drawn again while it does.
+    fn passing(&self) -> bool {
+        self.grow.is_some() || self.alpha < 1.0
+    }
+}
+
+/// Which frame of its picture a sprite shows.
+#[derive(Debug, Clone, Copy)]
+enum Moment {
+    /// Frame n of a loop drawn at f frames a second (kept once drawn).
+    Loop(u32, u32),
+    /// The moment (ms into the picture) of a picture drawn live.
+    Live(f64),
+}
+
+/// The frame on screen, kept so that the next one redraws only the pictures that moved: what
+/// lies under them (the list's panel) and over them (badges, labels, the list's words) is drawn
+/// once, and again only when it changes.
+#[derive(Default)]
+pub struct Composer {
+    back: Option<Pixmap>,
+    under: Option<Pixmap>,
+    over: Option<Pixmap>,
+    key: u64,
+    /// The pictures drawn: where, and which of their frames.
+    slots: Vec<(Rect, u64)>,
+}
+
+impl Composer {
+    /// The frame as composed: premultiplied RGBA.
+    pub fn bytes(&self) -> &[u8] {
+        self.back.as_ref().map_or(&[], |b| b.data())
+    }
+
+    /// Forgets the frame (the overlay hid): the next one is drawn whole.
+    pub fn clear(&mut self) {
+        *self = Composer::default();
+    }
+}
+
+/// The list's panel: its left edge and width (logical px), clear of the column by a gap.
+fn list_box(geo: &Geometry) -> Option<(f32, f32)> {
+    let (lx, _, lw, _) = geo.list_rect()?;
+    let gap = 6.0;
+    let bx = if geo.labels_left {
+        lx as f32
+    } else {
+        lx as f32 + gap
+    };
+    Some((bx, lw as f32 - gap))
+}
+
+/// The pet animation for a state: at work it runs, wanting you it waves, done it jumps (or, on an
+/// error, looks sorry), waiting for the usage limit it waits, asleep it idles.
+fn mood_of(state: State, failed: bool) -> Mood {
+    match state {
+        State::Working => Mood::Running,
+        State::Waiting => Mood::Waving,
+        State::Done if failed => Mood::Failed,
+        State::Done => Mood::Jumping,
+        State::Limit => Mood::Waiting,
+        State::Idle => Mood::Idle,
+    }
+}
+
+/// "4 open · 2 want you"
+fn list_head(rows: &[Cell]) -> String {
+    let want = rows
+        .iter()
+        .filter(|c| matches!(c.state, State::Waiting | State::Done))
+        .count();
+    match want {
+        0 => format!("{} open", rows.len()),
+        n => format!("{} open · {n} want you", rows.len()),
+    }
+}
+
+fn agents_at_work(c: &Cell) -> usize {
+    c.minis.iter().filter(|a| a.end.is_none()).count()
+}
+
+/// Whether a cell shows its label (the list of sessions takes its place).
+fn shows_label(geo: &Geometry, labels: Labels, part: Option<Part>) -> bool {
+    geo.list == 0
+        && (labels == Labels::Always
+            || (labels == Labels::Hover && matches!(part, Some(Part::Clawd | Part::Close))))
+}
+
+/// Copies a sprite's pixels to (x, y) as they are (what was there goes).
+fn copy_pixmap(pm: &mut PixmapMut, sp: &Pixmap, x: i32, y: i32) {
+    let (pw, ph) = (pm.width(), pm.height());
+    let Some((cx, cy, cw, ch)) = clip((x, y, sp.width() as i32, sp.height() as i32), pw, ph) else {
+        return;
+    };
+    let (ds, ss) = (pw as usize * 4, sp.width() as usize * 4);
+    let (src, dst) = (sp.data(), pm.data_mut());
+    let n = cw as usize * 4;
+    for row in 0..ch {
+        let d = (cy + row) as usize * ds + cx as usize * 4;
+        let s = (cy + row - y) as usize * ss + (cx - x) as usize * 4;
+        dst[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
+}
+
+/// Copies `r` of `src` into `dst` (the same size).
+fn copy_rect(dst: &mut Pixmap, src: &Pixmap, r: Rect) {
+    let stride = dst.width() as usize * 4;
+    let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
+    let (s, d) = (src.data(), dst.data_mut());
+    for row in y..y + h {
+        let at = row * stride + x * 4;
+        d[at..at + w * 4].copy_from_slice(&s[at..at + w * 4]);
+    }
+}
+
+fn clear_rect(dst: &mut Pixmap, r: Rect) {
+    let stride = dst.width() as usize * 4;
+    let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
+    let d = dst.data_mut();
+    for row in y..y + h {
+        let at = row * stride + x * 4;
+        d[at..at + w * 4].fill(0);
+    }
+}
+
+/// Puts `r` of `src` over `dst` (premultiplied, the same size).
+fn blend_rect(dst: &mut Pixmap, src: &Pixmap, r: Rect) {
+    let stride = dst.width() as usize * 4;
+    let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
+    let (s, d) = (src.data(), dst.data_mut());
+    for row in y..y + h {
+        let at = row * stride + x * 4;
+        for (dp, sp) in d[at..at + w * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(s[at..at + w * 4].as_chunks::<4>().0)
+        {
+            match sp[3] {
+                0 => {}
+                255 => *dp = *sp,
+                a => {
+                    let k = 255 - a as u32;
+                    for c in 0..4 {
+                        dp[c] = (sp[c] as u32 + (dp[c] as u32 * k + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What one cell shows.
@@ -94,10 +284,14 @@ pub struct Cell {
     pub minis: Vec<Agent>,
     /// When the usage limit it waits for resets (ms).
     pub limit_until: Option<i64>,
+    /// A Codex session: its pet plays (else Clawd, with Codex's mark).
+    pub codex: bool,
+    /// Its turn stopped on an error (Codex).
+    pub failed: bool,
 }
 
 /// What is under the pointer in a cell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Part {
     Clawd,
     Close,
@@ -110,7 +304,7 @@ pub enum Part {
 
 /// The layout, in logical px: a column of cells (a Clawd, and under him a row of places for his
 /// subagents), with the label area beside it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub struct Geometry {
     pub cell: (u32, u32),
     pub mini: (u32, u32),
@@ -376,6 +570,9 @@ pub fn label(c: &Cell, now: i64) -> String {
     if !c.project.is_empty() {
         parts.push(c.project.clone());
     }
+    if c.codex {
+        parts.push("Codex".into());
+    }
     parts.push(what(c, now));
     match c.minis.iter().filter(|a| a.end.is_none()).count() {
         0 => {}
@@ -400,6 +597,7 @@ pub fn what(c: &Cell, now: i64) -> String {
             Some(u) => format!("usage limit · resets in {}", ago(u - now)),
             None => "usage limit".into(),
         },
+        (State::Done, _) if c.failed => format!("stopped on an error {}", ago(now - c.since)),
         (State::Done, _) => format!("done {}", ago(now - c.since)),
         (State::Working, _) => format!("working {}", ago(now - c.turn_since.unwrap_or(c.since))),
         (State::Waiting, Some(Need::Permission)) => "needs your permission".into(),
@@ -444,11 +642,16 @@ pub struct Art {
     index: HashMap<String, usize>,
     pictures: Pictures,
     /// (picture, width, height, frame) -> pixels, for pictures that loop within a second or two.
-    cache: HashMap<(usize, u32, u32, u32), Pixmap>,
+    cache: HashMap<(usize, u32, u32, u32, u32), Pixmap>,
     cache_bytes: usize,
     scratch: Scratch,
     sprite: Option<Pixmap>,
     font: Option<Option<Font>>,
+    /// The Codex pet to play (its folder name; empty: none), as loaded, and the load that
+    /// failed (not tried again until something changes).
+    pet_name: String,
+    pet: Option<Pet>,
+    pet_failed: Option<(String, Vec<u32>)>,
 }
 
 const CACHE_MAX: usize = 4 << 20;
@@ -464,7 +667,61 @@ impl Art {
             scratch: Scratch::default(),
             sprite: None,
             font: None,
+            pet_name: String::new(),
+            pet: None,
+            pet_failed: None,
         }
+    }
+
+    /// Plays this Codex pet from now on (empty: Clawd with Codex's mark).
+    pub fn set_pet(&mut self, name: &str) {
+        if name != self.pet_name {
+            self.pet_name = name.to_string();
+            self.pet = None;
+            self.pet_failed = None;
+        }
+    }
+
+    /// Whether the pet can play at these heights: loaded (once) when first needed.
+    fn ready_pet(&mut self, heights: &[u32]) -> bool {
+        if self.pet_name.is_empty() {
+            return false;
+        }
+        if self
+            .pet
+            .as_ref()
+            .is_some_and(|p| heights.iter().all(|h| p.has(*h)))
+        {
+            return true;
+        }
+        let key = (self.pet_name.clone(), heights.to_vec());
+        if self.pet_failed.as_ref() == Some(&key) {
+            return false;
+        }
+        match Pet::load(&self.pet_name, heights) {
+            Ok(p) => {
+                self.pet = Some(p);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("codex pet {}: {e:#}", self.pet_name);
+                self.pet = None;
+                self.pet_failed = Some(key);
+                false
+            }
+        }
+    }
+
+    /// The heights pets are shown at (Clawd's, the list's), when a Codex session is on screen.
+    fn pet_ok(&mut self, scale: f32, geo: &Geometry, cells: &[Cell], rows: &[Cell]) -> bool {
+        let shown = cells.iter().take(geo.n()).any(|c| c.codex)
+            || rows.iter().take(geo.list).any(|c| c.codex);
+        if !shown {
+            return false;
+        }
+        let main = (geo.cell.1 as f32 * scale).round() as u32;
+        let small = ((LIST_ROW as f32 - 4.0) * scale).round() as u32;
+        self.ready_pet(&[main, small])
     }
 
     /// Plays these pictures from now on.
@@ -510,7 +767,8 @@ impl Art {
         }
     }
 
-    /// Draws a whole frame.
+    /// Draws a whole frame (into a cleared pixmap): what compose() keeps up to date by parts.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -524,60 +782,415 @@ impl Art {
         fps: u32,
         now: i64,
     ) {
-        if geo.list > 0 {
-            let lit = match hover {
-                Some((_, Part::Row(k))) => Some(k),
-                _ => None,
+        let pet = self.pet_ok(scale, geo, cells, rows);
+        self.paint_under(pm, scale, geo, hover);
+        for j in &self.jobs(scale, geo, cells, rows, pet, now) {
+            self.draw_job(pm, j, fps, now, false);
+        }
+        self.paint_over(pm, scale, geo, cells, rows, hover, labels, pet, now);
+    }
+
+    /// Draws the next frame into `comp`, redrawing only the pictures whose frame changed (with
+    /// what lies under and over them); everything is drawn again only when something besides
+    /// the pictures changed. Returns what changed (None: nothing did).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose(
+        &mut self,
+        comp: &mut Composer,
+        (bw, bh): (u32, u32),
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        rows: &[Cell],
+        hover: Option<(usize, Part)>,
+        labels: Labels,
+        fps: u32,
+        now: i64,
+    ) -> Option<Rect> {
+        let pet = self.pet_ok(scale, geo, cells, rows);
+        let jobs = self.jobs(scale, geo, cells, rows, pet, now);
+        let ids: Vec<u64> = jobs.iter().map(|j| self.frame_id(j, fps, now)).collect();
+        let key = self.static_key((bw, bh), scale, geo, cells, rows, hover, labels, pet, now);
+        let whole = comp
+            .back
+            .as_ref()
+            .is_none_or(|b| (b.width(), b.height()) != (bw, bh))
+            || comp.key != key
+            || jobs.iter().any(Job::passing)
+            || comp.slots.len() != jobs.len()
+            || comp.slots.iter().zip(&jobs).any(|(s, j)| s.0 != j.rect);
+        if whole {
+            let mut back = match comp.back.take() {
+                Some(mut b) if (b.width(), b.height()) == (bw, bh) => {
+                    b.fill(tiny_skia::Color::TRANSPARENT);
+                    b
+                }
+                _ => Pixmap::new(bw, bh)?,
             };
-            self.list(pm, scale, geo, rows, lit, fps, now);
+            comp.under = None;
+            comp.over = None;
+            if geo.list > 0 {
+                let mut u = Pixmap::new(bw, bh)?;
+                self.paint_under(&mut u.as_mut(), scale, geo, hover);
+                back.data_mut().copy_from_slice(u.data());
+                comp.under = Some(u);
+            }
+            for j in &jobs {
+                self.draw_job(&mut back.as_mut(), j, fps, now, false);
+            }
+            let mut o = Pixmap::new(bw, bh)?;
+            if self.paint_over(
+                &mut o.as_mut(),
+                scale,
+                geo,
+                cells,
+                rows,
+                hover,
+                labels,
+                pet,
+                now,
+            ) {
+                blend_rect(&mut back, &o, (0, 0, bw as i32, bh as i32));
+                comp.over = Some(o);
+            }
+            comp.back = Some(back);
+            comp.key = key;
+            comp.slots = jobs.iter().zip(ids).map(|(j, id)| (j.rect, id)).collect();
+            return Some((0, 0, bw as i32, bh as i32));
+        }
+        let back = comp.back.as_mut()?;
+        let mut dirty: Option<Rect> = None;
+        for (k, j) in jobs.iter().enumerate() {
+            if comp.slots[k].1 == ids[k] {
+                continue;
+            }
+            comp.slots[k].1 = ids[k];
+            let Some(r) = clip(j.rect, bw, bh) else {
+                continue;
+            };
+            match &comp.under {
+                Some(u) => copy_rect(back, u, r),
+                None => clear_rect(back, r),
+            }
+            // Nothing under him: his frame's pixels go in as they are.
+            self.draw_job(&mut back.as_mut(), j, fps, now, comp.under.is_none());
+            if let Some(o) = &comp.over {
+                blend_rect(back, o, r);
+            }
+            dirty = Some(dirty.map_or(r, |d| union(d, r)));
+        }
+        dirty
+    }
+
+    /// The pictures a frame shows: each row of the list's small Clawd, each Clawd, and his
+    /// subagents (coming out of him, at work, celebrating, fading).
+    fn jobs(
+        &self,
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        rows: &[Cell],
+        pet: bool,
+        now: i64,
+    ) -> Vec<Job> {
+        let s = |v: f32| v * scale;
+        // A Codex pet's frame in a place h high: its own width, centred in `w`.
+        let pet_rect = |(x, y, w, h): Rect| {
+            let pw = (h as f32 * 192.0 / 208.0).round() as i32;
+            (x + (w - pw).max(0) / 2, y, pw, h)
+        };
+        let mut v = vec![];
+        if let Some((bx, _)) = list_box(geo) {
+            for (k, c) in rows.iter().take(geo.list).enumerate() {
+                let (_, ry, _, rh) = geo.row_rect(k);
+                // His picture for that state, at the row's height.
+                let sh = rh as f32 - 4.0;
+                let sw = sh * AREA.w / AREA.h;
+                let rect = (
+                    s(bx + 8.0).round() as i32,
+                    s(ry as f32 + 2.0).round() as i32,
+                    s(sw).round() as i32,
+                    s(sh).round() as i32,
+                );
+                let pet = (pet && c.codex).then(|| mood_of(c.state, c.failed));
+                v.push(Job {
+                    rect: if pet.is_some() { pet_rect(rect) } else { rect },
+                    role: Role::Session(c.state),
+                    since: c.since,
+                    alpha: 1.0,
+                    grow: None,
+                    pet,
+                });
+            }
+        }
+        for (i, c) in cells.iter().enumerate().take(geo.n()) {
+            let (cx, cy, cw, ch) = geo.cell_rect(i);
+            let rect = (
+                s(cx as f32).round() as i32,
+                s(cy as f32).round() as i32,
+                s(cw as f32).round() as i32,
+                s(ch as f32).round() as i32,
+            );
+            let pet = (pet && c.codex).then(|| mood_of(c.state, c.failed));
+            v.push(Job {
+                rect: if pet.is_some() { pet_rect(rect) } else { rect },
+                role: Role::Session(c.state),
+                since: c.since,
+                alpha: 1.0,
+                grow: None,
+                pet,
+            });
+            // Each subagent comes out of Clawd and drops to its place, builds while it works,
+            // celebrates when done and fades away (a stopped one only fades).
+            for j in 0..geo.rows[i] {
+                let (sx, sy, sw, sh) = geo.mini_rect(i, j);
+                let Some(a) = shown_agent(c, j) else {
+                    continue; // the "+n" place: drawn with what goes over the pictures
+                };
+                let t = ((now - a.since) as f32 / SPAWN_MS as f32).clamp(0.0, 1.0);
+                let e = 1.0 - (1.0 - t).powi(3);
+                let from = (
+                    cx as f32 + (cw - sw) as f32 / 2.0,
+                    cy as f32 + (ch - sh) as f32 / 2.0,
+                );
+                let grow = 0.35 + 0.65 * e;
+                let x = from.0 + (sx as f32 - from.0) * e + sw as f32 * (1.0 - grow) / 2.0;
+                let y = from.1 + (sy as f32 - from.1) * e + sh as f32 * (1.0 - grow) / 2.0;
+                let fade = |ms: i64| 1.0 - (ms as f32 / FADE_MS as f32).clamp(0.0, 1.0);
+                let (role, since, alpha) = match a.end {
+                    Some((End::Finished, at)) => {
+                        (Role::AgentDone, at, fade(now - at - CELEBRATE_MS))
+                    }
+                    Some((End::Stopped, at)) => (Role::Agent, a.since, fade(now - at)),
+                    None => (Role::Agent, a.since, 1.0),
+                };
+                let alpha = alpha * (0.2 + 0.8 * e);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let (tx, ty) = ((x * scale).round(), (y * scale).round());
+                v.push(Job {
+                    rect: (
+                        tx as i32,
+                        ty as i32,
+                        s(sw as f32).round() as i32,
+                        s(sh as f32).round() as i32,
+                    ),
+                    role,
+                    since,
+                    alpha,
+                    grow: (e < 1.0).then(|| Transform::from_row(grow, 0.0, 0.0, grow, tx, ty)),
+                    pet: None,
+                });
+            }
+        }
+        v
+    }
+
+    /// Draws one picture: copied as it is when `copy` (nothing under it), else over what is there.
+    fn draw_job(&mut self, pm: &mut PixmapMut, j: &Job, fps: u32, now: i64, copy: bool) {
+        let (x, y, w, h) = j.rect;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let paint = PixmapPaint {
+            opacity: j.alpha,
+            quality: FilterQuality::Nearest,
+            ..Default::default()
+        };
+        if let Some(mood) = j.pet {
+            let k = mood.frame_at(now - j.since);
+            if let Some(sp) = self.pet.as_ref().and_then(|p| p.frame(mood, k, h as u32)) {
+                if copy {
+                    copy_pixmap(pm, sp, x, y);
+                } else {
+                    pm.draw_pixmap(x, y, sp.as_ref(), &paint, Transform::identity(), None);
+                }
+            }
+            return;
+        }
+        self.sprite(
+            j.role,
+            j.since,
+            w as u32,
+            h as u32,
+            fps,
+            now,
+            |sp| match j.grow {
+                Some(at) => pm.draw_pixmap(0, 0, sp.as_ref(), &paint, at, None),
+                None if copy && j.alpha >= 1.0 => copy_pixmap(pm, sp, x, y),
+                None => pm.draw_pixmap(x, y, sp.as_ref(), &paint, Transform::identity(), None),
+            },
+        );
+    }
+
+    /// Which frame a picture shows now (equal ids: the same pixels).
+    fn frame_id(&mut self, j: &Job, fps: u32, now: i64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (w, ht) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
+        if let Some(mood) = j.pet {
+            (3u8, mood, mood.frame_at(now - j.since), w, ht).hash(&mut h);
+            return h.finish();
+        }
+        match self.moment(j.role, j.since, w, ht, fps, now) {
+            Some((pic, Moment::Loop(frame, f))) => (pic, 0u8, frame, f).hash(&mut h),
+            Some((pic, Moment::Live(t))) => (pic, 1u8, t.to_bits()).hash(&mut h),
+            None => 2u8.hash(&mut h),
+        }
+        (w, ht, j.alpha.to_bits()).hash(&mut h);
+        h.finish()
+    }
+
+    /// What everything besides the pictures depends on: when it changes, all is drawn again.
+    #[allow(clippy::too_many_arguments)]
+    fn static_key(
+        &self,
+        size: (u32, u32),
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        rows: &[Cell],
+        hover: Option<(usize, Part)>,
+        labels: Labels,
+        pet: bool,
+        now: i64,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (size, scale.to_bits(), geo, hover, labels, pet).hash(&mut h);
+        if geo.list > 0 {
+            list_head(rows).hash(&mut h);
+            for c in rows.iter().take(geo.list) {
+                (
+                    &c.project,
+                    what(c, now),
+                    c.state,
+                    agents_at_work(c),
+                    c.codex,
+                )
+                    .hash(&mut h);
+            }
+        }
+        for (i, c) in cells.iter().enumerate().take(geo.n()) {
+            let part = hover.filter(|(hi, _)| *hi == i).map(|(_, p)| p);
+            (c.count, c.wanting, part, c.codex).hash(&mut h);
+            if shows_label(geo, labels, part) {
+                label(c, now).hash(&mut h);
+            }
+            if labels != Labels::Never
+                && let Some(Part::Agent(j)) = part
+                && let Some(a) = shown_agent(c, j)
+            {
+                agent_label(a, now).hash(&mut h);
+            }
+            if c.minis.len() > MINIS_MAX {
+                c.minis.len().hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// What lies under the pictures: the list's panel and the row under the pointer.
+    fn paint_under(
+        &mut self,
+        pm: &mut PixmapMut,
+        scale: f32,
+        geo: &Geometry,
+        hover: Option<(usize, Part)>,
+    ) {
+        let Some((bx, bw)) = list_box(geo) else {
+            return;
+        };
+        let Some((_, ly, _, lh)) = geo.list_rect() else {
+            return;
+        };
+        let s = |v: f32| v * scale;
+        pill(
+            pm,
+            s(bx),
+            s(ly as f32),
+            s(bw),
+            s(lh as f32),
+            s(11.0),
+            [11, 11, 11, 240],
+            [44, 44, 44, 255],
+            scale,
+        );
+        if let Some((_, Part::Row(k))) = hover
+            && k < geo.list
+        {
+            let (_, ry, _, rh) = geo.row_rect(k);
+            pill(
+                pm,
+                s(bx + 4.0),
+                s(ry as f32 + 1.0),
+                s(bw - 8.0),
+                s(rh as f32 - 2.0),
+                s(8.0),
+                [32, 32, 32, 255],
+                [32, 32, 32, 255],
+                scale,
+            );
+        }
+    }
+
+    /// What goes over the pictures: the list's words, the badges, the ×, labels and "+n".
+    /// Returns whether there was anything.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_over(
+        &mut self,
+        pm: &mut PixmapMut,
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        rows: &[Cell],
+        hover: Option<(usize, Part)>,
+        labels: Labels,
+        pet: bool,
+        now: i64,
+    ) -> bool {
+        let mut any = false;
+        if geo.list > 0 {
+            any = true;
+            self.list_words(pm, scale, geo, rows, now);
         }
         for (i, c) in cells.iter().enumerate().take(geo.n()) {
             let (x, y, w, h) = geo.cell_rect(i);
-            let (pw, ph) = (
-                ((w as f32) * scale).round() as u32,
-                ((h as f32) * scale).round() as u32,
-            );
-            let px = (x as f32 * scale).round() as i32;
-            let py = (y as f32 * scale).round() as i32;
-            self.sprite(
-                Role::Session(c.state),
-                c.since,
-                pw,
-                ph,
-                fps,
-                now,
-                |sprite| {
-                    pm.draw_pixmap(
-                        px,
-                        py,
-                        sprite.as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        None,
-                    );
-                },
-            );
-            self.minis(pm, scale, geo, i, c, fps, now);
+            // A Codex session without a pet: Clawd, with Codex's mark at his foot.
+            if c.codex && !pet {
+                any = true;
+                self.codex_mark(pm, scale, (x, y, w, h));
+            }
+            if c.minis.len() > MINIS_MAX {
+                any = true;
+                let more = c.minis.len() + 1 - MINIS_MAX;
+                self.more(pm, scale, geo.mini_rect(i, MINIS_MAX - 1), more);
+            }
             let part = hover.filter(|(hi, _)| *hi == i).map(|(_, p)| p);
             let on_him = matches!(part, Some(Part::Clawd | Part::Close));
             // Grey: sessions open. Orange: those that want you (the × takes its place on hover).
             if c.count > 1 {
+                any = true;
                 self.badge(pm, scale, (x, y, w, h), c.count, false);
                 if c.wanting > 0 && !on_him {
                     self.badge(pm, scale, (x, y, w, h), c.wanting, true);
                 }
             }
             if on_him {
+                any = true;
                 draw_close(pm, scale, geo.close_rect(i), part == Some(Part::Close));
             }
             // The list of sessions takes the label's place.
-            if geo.list == 0 && (labels == Labels::Always || (labels == Labels::Hover && on_him)) {
+            if shows_label(geo, labels, part) {
+                any = true;
                 self.label(pm, scale, geo, (x, y, w, h), &label(c, now));
             }
             if labels != Labels::Never
                 && let Some(Part::Agent(j)) = part
                 && let Some(a) = shown_agent(c, j)
             {
+                any = true;
                 let (_, my, _, mh) = geo.mini_rect(i, j);
                 self.label(
                     pm,
@@ -588,70 +1201,7 @@ impl Art {
                 );
             }
         }
-    }
-
-    /// Cell i's subagents: each comes out of Clawd and drops to its place, builds while it
-    /// works, celebrates when done and fades away (a stopped one only fades).
-    #[allow(clippy::too_many_arguments)]
-    fn minis(
-        &mut self,
-        pm: &mut PixmapMut,
-        scale: f32,
-        geo: &Geometry,
-        i: usize,
-        c: &Cell,
-        fps: u32,
-        now: i64,
-    ) {
-        let (cx, cy, cw, ch) = geo.cell_rect(i);
-        for j in 0..geo.rows[i] {
-            let (sx, sy, sw, sh) = geo.mini_rect(i, j);
-            let Some(a) = shown_agent(c, j) else {
-                // More than fit: the last place counts the rest.
-                let more = c.minis.len() + 1 - MINIS_MAX;
-                self.more(pm, scale, (sx, sy, sw, sh), more);
-                continue;
-            };
-            let t = ((now - a.since) as f32 / SPAWN_MS as f32).clamp(0.0, 1.0);
-            let e = 1.0 - (1.0 - t).powi(3);
-            let from = (
-                cx as f32 + (cw - sw) as f32 / 2.0,
-                cy as f32 + (ch - sh) as f32 / 2.0,
-            );
-            let grow = 0.35 + 0.65 * e;
-            let x = from.0 + (sx as f32 - from.0) * e + sw as f32 * (1.0 - grow) / 2.0;
-            let y = from.1 + (sy as f32 - from.1) * e + sh as f32 * (1.0 - grow) / 2.0;
-            let fade = |ms: i64| 1.0 - (ms as f32 / FADE_MS as f32).clamp(0.0, 1.0);
-            let (role, since, alpha) = match a.end {
-                Some((End::Finished, at)) => (Role::AgentDone, at, fade(now - at - CELEBRATE_MS)),
-                Some((End::Stopped, at)) => (Role::Agent, a.since, fade(now - at)),
-                None => (Role::Agent, a.since, 1.0),
-            };
-            let alpha = alpha * (0.2 + 0.8 * e);
-            if alpha <= 0.0 {
-                continue;
-            }
-            let (pw, ph) = (
-                ((sw as f32) * scale).round() as u32,
-                ((sh as f32) * scale).round() as u32,
-            );
-            let paint = PixmapPaint {
-                opacity: alpha,
-                quality: FilterQuality::Nearest,
-                ..Default::default()
-            };
-            let (tx, ty) = ((x * scale).round(), (y * scale).round());
-            self.sprite(role, since, pw, ph, fps, now, |sprite| {
-                if e < 1.0 {
-                    let at = Transform::from_row(grow, 0.0, 0.0, grow, tx, ty);
-                    pm.draw_pixmap(0, 0, sprite.as_ref(), &paint, at, None);
-                } else {
-                    // In its place: a plain copy, like Clawd's own.
-                    let at = Transform::identity();
-                    pm.draw_pixmap(tx as i32, ty as i32, sprite.as_ref(), &paint, at, None);
-                }
-            });
-        }
+        any
     }
 
     /// "+n" in the last place, for subagents that don't fit (the badge alone without a font).
@@ -697,6 +1247,33 @@ impl Art {
         }
     }
 
+    /// The frame of a role's picture at `now`: a frame of its loop (kept once drawn) when the
+    /// whole loop fits in half the cache, else the moment, quantised to the frame rate.
+    fn moment(
+        &mut self,
+        role: Role,
+        since: i64,
+        w: u32,
+        h: u32,
+        fps: u32,
+        now: i64,
+    ) -> Option<(usize, Moment)> {
+        let pic = self.doc(role)?;
+        let doc = &self.docs[pic];
+        let t = (now - since).max(0) as f64 + doc.warmup_ms() as f64;
+        let fps = Art::fps(role.pace(), fps).max(1);
+        if let Some(period) = doc.period_ms(2000) {
+            let frames = (period * fps as u64 / 1000).max(1);
+            if frames as usize * (w as usize * h as usize * 4) <= CACHE_MAX / 2 {
+                let frame = ((t as u64 % period) * fps as u64 / 1000) as u32 % frames as u32;
+                return Some((pic, Moment::Loop(frame, fps)));
+            }
+        }
+        // Live: quantised to the frame rate so equal moments look equal.
+        let step = 1000.0 / fps as f64;
+        Some((pic, Moment::Live((t / step).floor() * step)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sprite(
         &mut self,
@@ -708,50 +1285,45 @@ impl Art {
         now: i64,
         use_it: impl FnOnce(&Pixmap),
     ) {
-        let Some(pic) = self.doc(role) else {
+        let Some((pic, moment)) = self.moment(role, since, w, h, fps, now) else {
             return;
         };
-        let state = role.pace();
         let doc = &self.docs[pic];
-        let t = (now - since).max(0) as f64 + doc.warmup_ms() as f64;
-        let fps = Art::fps(state, fps).max(1);
-        if let Some(period) = doc.period_ms(2000) {
-            let frames = (period * fps as u64 / 1000).max(1);
-            let frame = ((t as u64 % period) * fps as u64 / 1000) as u32 % frames as u32;
-            let key = (pic, w, h, frame);
-            if let Some(p) = self.cache.get(&key) {
-                use_it(p);
-                return;
+        match moment {
+            Moment::Loop(frame, fps) => {
+                let key = (pic, w, h, frame, fps);
+                if let Some(p) = self.cache.get(&key) {
+                    use_it(p);
+                    return;
+                }
+                let Some(mut p) = Pixmap::new(w, h) else {
+                    return;
+                };
+                let ft = doc.warmup_ms() as f64 + frame as f64 * 1000.0 / fps as f64;
+                doc.draw(ft, &mut p.as_mut(), AREA, 1.0, true, &mut self.scratch);
+                use_it(&p);
+                if self.cache_bytes + p.data().len() > CACHE_MAX {
+                    self.cache.clear();
+                    self.cache_bytes = 0;
+                }
+                self.cache_bytes += p.data().len();
+                self.cache.insert(key, p);
             }
-            let Some(mut p) = Pixmap::new(w, h) else {
-                return;
-            };
-            let ft = doc.warmup_ms() as f64 + frame as f64 * 1000.0 / fps as f64;
-            doc.draw(ft, &mut p.as_mut(), AREA, 1.0, true, &mut self.scratch);
-            use_it(&p);
-            if self.cache_bytes + p.data().len() > CACHE_MAX {
-                self.cache.clear();
-                self.cache_bytes = 0;
+            Moment::Live(t) => {
+                let sprite = match &mut self.sprite {
+                    Some(p) if p.width() == w && p.height() == h => {
+                        p.fill(tiny_skia::Color::TRANSPARENT);
+                        p
+                    }
+                    slot => match Pixmap::new(w, h) {
+                        Some(p) => slot.insert(p),
+                        None => return,
+                    },
+                };
+                doc.draw(t, &mut sprite.as_mut(), AREA, 1.0, true, &mut self.scratch);
+                use_it(sprite);
             }
-            self.cache_bytes += p.data().len();
-            self.cache.insert(key, p);
-            return;
         }
-        let sprite = match &mut self.sprite {
-            Some(p) if p.width() == w && p.height() == h => {
-                p.fill(tiny_skia::Color::TRANSPARENT);
-                p
-            }
-            slot => match Pixmap::new(w, h) {
-                Some(p) => slot.insert(p),
-                None => return,
-            },
-        };
-        // Live: quantised to the frame rate so equal moments look equal.
-        let step = 1000.0 / fps as f64;
-        let t = (t / step).floor() * step;
-        doc.draw(t, &mut sprite.as_mut(), AREA, 1.0, true, &mut self.scratch);
-        use_it(sprite);
     }
 
     /// Frees cached frames (the overlay hid, or its size changed).
@@ -761,50 +1333,21 @@ impl Art {
         self.sprite = None;
     }
 
-    /// The list of sessions on hover: a small Clawd in each one's state, its project and what it
-    /// does, the one that wants you most first; the row under the pointer lit.
-    #[allow(clippy::too_many_arguments)]
-    fn list(
+    /// The list's words: its head ("4 open · 2 want you"), and per row the project and what it
+    /// does, the ones that want you in orange.
+    fn list_words(
         &mut self,
         pm: &mut PixmapMut,
         scale: f32,
         geo: &Geometry,
         rows: &[Cell],
-        lit: Option<usize>,
-        fps: u32,
         now: i64,
     ) {
-        let Some((lx, ly, lw, lh)) = geo.list_rect() else {
+        let (Some((bx, bw)), Some((_, ly, _, _))) = (list_box(geo), geo.list_rect()) else {
             return;
         };
         let s = |v: f32| v * scale;
-        // Kept clear of the column by the label's gap.
-        let gap = 6.0;
-        let bx = if geo.labels_left {
-            lx as f32
-        } else {
-            lx as f32 + gap
-        };
-        let bw = lw as f32 - gap;
-        pill(
-            pm,
-            s(bx),
-            s(ly as f32),
-            s(bw),
-            s(lh as f32),
-            s(11.0),
-            [11, 11, 11, 240],
-            [44, 44, 44, 255],
-            scale,
-        );
-        let want = rows
-            .iter()
-            .filter(|c| matches!(c.state, State::Waiting | State::Done))
-            .count();
-        let head = match want {
-            0 => format!("{} open", rows.len()),
-            n => format!("{} open · {n} want you", rows.len()),
-        };
+        let head = list_head(rows);
         let px = s(11.5);
         if let Some(f) = self.font() {
             let y = s(ly as f32 + LIST_PAD as f32 + 17.0);
@@ -812,43 +1355,18 @@ impl Art {
         }
         for (k, c) in rows.iter().take(geo.list).enumerate() {
             let (_, ry, _, rh) = geo.row_rect(k);
-            if lit == Some(k) {
-                pill(
-                    pm,
-                    s(bx + 4.0),
-                    s(ry as f32 + 1.0),
-                    s(bw - 8.0),
-                    s(rh as f32 - 2.0),
-                    s(8.0),
-                    [32, 32, 32, 255],
-                    [32, 32, 32, 255],
-                    scale,
-                );
-            }
-            // His picture for that state, at the row's height.
             let sh = rh as f32 - 4.0;
             let sw = sh * AREA.w / AREA.h;
-            let (pw, ph) = (s(sw).round() as u32, s(sh).round() as u32);
-            let (px0, py0) = (
-                s(bx + 8.0).round() as i32,
-                s(ry as f32 + 2.0).round() as i32,
-            );
-            self.sprite(Role::Session(c.state), c.since, pw, ph, fps, now, |sp| {
-                pm.draw_pixmap(
-                    px0,
-                    py0,
-                    sp.as_ref(),
-                    &PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
-            });
             let tx = bx + 8.0 + sw + 8.0;
             let max = s(bx + bw - 10.0 - tx);
             let base = s(ry as f32 + rh as f32 / 2.0 + 4.5);
             let px = s(12.5);
-            let agents = c.minis.iter().filter(|a| a.end.is_none()).count();
-            let mut doing = what(c, now);
+            let agents = agents_at_work(c);
+            let mut doing = if c.codex {
+                format!("Codex · {}", what(c, now))
+            } else {
+                what(c, now)
+            };
             if agents > 0 {
                 doing += &format!(" · {agents} agent{}", if agents == 1 { "" } else { "s" });
             }
@@ -869,6 +1387,37 @@ impl Art {
                 [150, 150, 150, 255]
             };
             f.draw(pm, &rest, s(tx) + nw, base, px, tone);
+        }
+    }
+
+    /// Codex's mark on a cell's bottom corner: ">_" in a dark dot.
+    fn codex_mark(&mut self, pm: &mut PixmapMut, scale: f32, (x, y, w, h): (i32, i32, i32, i32)) {
+        let r = (h as f32 / 7.0).clamp(7.0, 12.0) * scale;
+        let cx = (x + w) as f32 * scale - r - 1.0;
+        let cy = (y + h) as f32 * scale - r - 1.0;
+        pill(
+            pm,
+            cx - r,
+            cy - r,
+            r * 2.0,
+            r * 2.0,
+            r,
+            [16, 16, 16, 240],
+            [96, 96, 96, 255],
+            scale,
+        );
+        let px = r * 0.95;
+        if let Some(f) = self.font() {
+            let tw = f.width(">_", px);
+            let asc = f.ascent(px);
+            f.draw(
+                pm,
+                ">_",
+                cx - tw / 2.0,
+                cy + asc * 0.36,
+                px,
+                [236, 236, 236, 255],
+            );
         }
     }
 
@@ -1048,6 +1597,8 @@ mod tests {
             wanting: 0,
             minis: vec![],
             limit_until: None,
+            codex: false,
+            failed: false,
         }
     }
 
@@ -1059,6 +1610,146 @@ mod tests {
             depth: 1,
             since,
             end,
+        }
+    }
+
+    /// The largest difference between two frames, byte by byte.
+    fn diff(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn composing_by_parts_draws_what_painting_whole_does() {
+        let mut art = Art::new(&Pictures::default());
+        let mut whole = Art::new(&Pictures::default());
+        let mut c = cell(State::Working);
+        c.count = 3;
+        c.wanting = 1;
+        let cells = std::slice::from_ref(&c);
+        let g = Geometry::new(64, &[0], Labels::Hover, false, false);
+        let (w, h) = g.size();
+        let mut comp = Composer::default();
+        let full = (0, 0, w as i32, h as i32);
+        let at = |art: &mut Art, comp: &mut Composer, t: i64| {
+            art.compose(
+                comp,
+                (w, h),
+                1.0,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Hover,
+                15,
+                t,
+            )
+        };
+        // The first frame is drawn whole; the same moment again changes nothing.
+        assert_eq!(at(&mut art, &mut comp, 1000), Some(full));
+        assert_eq!(at(&mut art, &mut comp, 1001), None);
+        let (cx, cy, cw, ch) = g.cell_rect(0);
+        for t in [1100, 1200, 1400, 2900, 7050] {
+            let d = at(&mut art, &mut comp, t).expect("he moved");
+            // Only his square changed...
+            assert!(d.0 >= cx && d.1 >= cy && d.0 + d.2 <= cx + cw && d.1 + d.3 <= cy + ch);
+            // ...and the frame is the one painting it whole gives (rounding aside).
+            let mut p = Pixmap::new(w, h).unwrap();
+            whole.paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Hover,
+                15,
+                t,
+            );
+            assert!(diff(comp.bytes(), p.data()) <= 2, "at {t}");
+        }
+        // The pointer onto him: the × and the label come, so all of it is drawn again.
+        let hover = Some((0, Part::Clawd));
+        let g2 = Geometry::new(64, &[0], Labels::Hover, false, false);
+        let d = art.compose(
+            &mut comp,
+            (w, h),
+            1.0,
+            &g2,
+            cells,
+            &[],
+            hover,
+            Labels::Hover,
+            15,
+            7120,
+        );
+        assert_eq!(d, Some(full));
+    }
+
+    #[test]
+    fn the_list_redraws_only_its_small_clawds() {
+        let mut art = Art::new(&Pictures::default());
+        let mut whole = Art::new(&Pictures::default());
+        let mut top = cell(State::Waiting);
+        top.count = 3;
+        top.wanting = 2;
+        let rows = vec![
+            cell(State::Waiting),
+            cell(State::Done),
+            cell(State::Working),
+        ];
+        let g = Geometry::new(64, &[0], Labels::Hover, false, false).with_list(rows.len());
+        let (w, h) = g.size();
+        let cells = std::slice::from_ref(&top);
+        let hover = Some((0, Part::Row(1)));
+        let mut comp = Composer::default();
+        let first = art.compose(
+            &mut comp,
+            (w, h),
+            1.0,
+            &g,
+            cells,
+            &rows,
+            hover,
+            Labels::Hover,
+            15,
+            500,
+        );
+        assert_eq!(first, Some((0, 0, w as i32, h as i32)));
+        // Within the same second: "done 0s" and the like stay as they are.
+        for t in [567, 640, 933] {
+            if let Some(d) = art.compose(
+                &mut comp,
+                (w, h),
+                1.0,
+                &g,
+                cells,
+                &rows,
+                hover,
+                Labels::Hover,
+                15,
+                t,
+            ) {
+                // Never the whole list: only pictures (his square, the rows' small Clawds).
+                assert!(d.2 * d.3 < (w * h) as i32, "at {t}: {d:?}");
+            }
+            let mut p = Pixmap::new(w, h).unwrap();
+            whole.paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                cells,
+                &rows,
+                hover,
+                Labels::Hover,
+                15,
+                t,
+            );
+            assert!(diff(comp.bytes(), p.data()) <= 3, "at {t}");
         }
     }
 

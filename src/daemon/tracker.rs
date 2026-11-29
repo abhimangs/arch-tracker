@@ -19,7 +19,17 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 /// What the Claude overlay is told: (the pid in front of you, Claude processes: pid, busy, folder).
-type OverlayFeed = (Option<u32>, Vec<(u32, bool, String)>);
+/// What the overlay was last told: the session in front, the Claude processes, whether Clawd
+/// holds still (locked, away) or hides (a fullscreen window in front), and whether the Claude app
+/// is in front.
+type OverlayFeed = (
+    Option<u32>,
+    Vec<(u32, bool, String)>,
+    bool,
+    bool,
+    bool,
+    Vec<(u32, bool)>,
+);
 
 /// What kind of app a window belongs to decides how it is enriched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1634,15 +1644,44 @@ impl Tracker {
             .filter(|a| a.subject.program == "claude")
             .map(|a| (a.pid, a.busy, a.subject.project.clone()))
             .collect();
-        if self.overlay_fed.as_ref() == Some(&(looking, running.clone())) {
+        // Nobody sees him move while the screen is locked or you are away; a fullscreen window
+        // in front (a film, a game) hides him.
+        let freeze = self.locked() || self.suspended || self.input_idle;
+        let front = self.kwin.as_ref().and_then(|k| k.focused());
+        let hide = !freeze && front.is_some_and(|w| w.fs);
+        // The Claude app in front: its Code sessions count as looked at.
+        let desktop = !freeze
+            && front.is_some_and(|w| {
+                w.df.eq_ignore_ascii_case("com.anthropic.Claude")
+                    || w.cls.eq_ignore_ascii_case("claude")
+            });
+        // Codex's terminal processes: the overlay asks Codex's server what each one does.
+        let codex: Vec<(u32, bool)> = self
+            .agents
+            .iter()
+            .filter(|a| a.subject.program == "codex")
+            .map(|a| (a.pid, a.busy))
+            .collect();
+        let fed = (
+            looking,
+            running.clone(),
+            freeze,
+            hide,
+            desktop,
+            codex.clone(),
+        );
+        if self.overlay_fed.as_ref() == Some(&fed) {
             return;
         }
         let handle = self.shared.lock().ok().and_then(|s| s.overlay.clone());
         if let Some(h) = handle {
             h.send(crate::overlay::Cmd::Looking(looking));
-            h.send(crate::overlay::Cmd::Running(running.clone()));
+            h.send(crate::overlay::Cmd::Running(running));
+            h.send(crate::overlay::Cmd::Quiet { freeze, hide });
+            h.send(crate::overlay::Cmd::DesktopFront(desktop));
+            h.send(crate::overlay::Cmd::Codex(codex));
         }
-        self.overlay_fed = Some((looking, running));
+        self.overlay_fed = Some(fed);
     }
 
     /// Rebuilds the status for the dashboard; returns it.

@@ -166,6 +166,9 @@ pub struct Overlay {
     pub fps: u32,
     /// The picture each state plays.
     pub pictures: Pictures,
+    /// The Codex pet played for Codex sessions: its folder in ~/.codex/pets (empty: Clawd with
+    /// Codex's mark).
+    pub codex_pet: String,
 }
 
 impl Default for Overlay {
@@ -175,8 +178,9 @@ impl Default for Overlay {
             layout: "single".into(),
             size: 64,
             labels: "hover".into(),
-            fps: 30,
+            fps: 15,
             pictures: Pictures::default(),
+            codex_pet: String::new(),
         }
     }
 }
@@ -1071,6 +1075,11 @@ impl Config {
                 *v = d.clone();
             }
         }
+        if !self.overlay.codex_pet.is_empty()
+            && !crate::overlay::pets::valid_name(&self.overlay.codex_pet)
+        {
+            self.overlay.codex_pet.clear();
+        }
         if self.dashboard.port < 1024 {
             self.dashboard.port = 7600;
         }
@@ -1229,6 +1238,12 @@ impl Config {
             }
         }
         whole("overlay.fps", o.fps as u64, 5, 60, "Frames per second")?;
+        if !o.codex_pet.is_empty() && !crate::overlay::pets::valid_name(&o.codex_pet) {
+            return Err(invalid(
+                "overlay.codex_pet",
+                "Choose one of the pets in ~/.codex/pets.",
+            ));
+        }
         whole(
             "general.keep_days",
             self.general.keep_days,
