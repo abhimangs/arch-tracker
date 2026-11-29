@@ -11,39 +11,6 @@ All notable changes to this project are documented here. The format follows
 - niri: windows come from niri's IPC event stream, so the tracker sees each change at once, and a click on an
   agent brings its window forward. The socket is found from `NIRI_SOCKET` or the one niri left in the runtime
   folder, and `doctor` shows the `spawn-at-startup` line to add to niri's config.
-
-### Changed
-
-- CI runs the tracker under a headless Hyprland as well as Sway and GNOME: it opens two terminals,
-  focuses one through Hyprland's own dispatch, and checks that the tracker follows each change.
-- The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
-  The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
-  draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
-  frames a second, and a governor spaces its frames out when its thread would use more than 0.2 % of
-  a core. The tracker does nothing on a timer while nothing changes: while the screen is locked or
-  you are away it skips windows and terminals and looks at programs once a minute; media is polled
-  every 2 minutes instead of 15 seconds (players announce their changes), the tray's total every 5
-  minutes, the agent check every 15 seconds when no agent runs, the readers of Claude Code's,
-  Codex's, opencode's and Hermes' records only when their files change, and the notices' report not
-  at all while you are away.
-
-### Fixed
-
-- Clicking an agent's notice on Hyprland did not bring its window forward on Hyprland 0.57 and later,
-  which read only a Lua config and refuse the old focus command. The Lua form is asked first now,
-  and the old one still covers the versions before it.
-- Clawd could vanish until the daemon restarted: when he changed size while the compositor still
-  held a frame of the old size, copying the next frame ran past that buffer and stopped his thread.
-  Such a buffer is now filled whole, and if the overlay ever fails it starts over by itself.
-- A folder under "Not projects" still showed up: a git repository counted anyway when you were in a
-  folder inside it, an editor's title named it, and the agents' pages, the Apps page and the live
-  view listed its folder. Now it is left out everywhere, with everything inside it; home and the
-  folders holding your projects leave out only themselves.
-- Clawd kept animating behind the lock screen (KWin goes on asking for frames): he now holds still
-  while the screen is locked or you are away, and hides while a fullscreen window is in front.
-
-### Added
-
 - A locked screen on Hyprland, Sway and other desktops whose lock screens tell nobody (hyprlock,
   swaylock, gtklock, waylock): a running one now counts as locked, not idle, and the unlock is
   noticed the moment it ends.
@@ -101,6 +68,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- CI runs the tracker under a headless Hyprland as well as Sway and GNOME: it opens two terminals,
+  focuses one through Hyprland's own dispatch, and checks that the tracker follows each change.
+- The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
+  The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
+  draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
+  frames a second, and a governor spaces its frames out when its thread would use more than 0.2 % of
+  a core. The tracker does nothing on a timer while nothing changes: while the screen is locked or
+  you are away it skips windows and terminals and looks at programs once a minute; media is polled
+  every 2 minutes instead of 15 seconds (players announce their changes), the tray's total every 5
+  minutes, the agent check every 15 seconds when no agent runs, the readers of Claude Code's,
+  Codex's, opencode's and Hermes' records only when their files change, and the notices' report not
+  at all while you are away.
 - Clawd sleeps only once you have looked at the finished session: a wait that ends while you are
   elsewhere is "done" too, a "done" survives a restart of the daemon, and a tab in front of you
   counts only while you are at the computer. The tab in front is noticed within two seconds even
@@ -122,6 +101,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Clicking an agent's notice on Hyprland did not bring its window forward on Hyprland 0.57 and later,
+  which read only a Lua config and refuse the old focus command. The Lua form is asked first now,
+  and the old one still covers the versions before it.
+- Clawd could vanish until the daemon restarted: when he changed size while the compositor still
+  held a frame of the old size, copying the next frame ran past that buffer and stopped his thread.
+  Such a buffer is now filled whole, and if the overlay ever fails it starts over by itself.
+- A folder under "Not projects" still showed up: a git repository counted anyway when you were in a
+  folder inside it, an editor's title named it, and the agents' pages, the Apps page and the live
+  view listed its folder. Now it is left out everywhere, with everything inside it; home and the
+  folders holding your projects leave out only themselves.
+- Clawd kept animating behind the lock screen (KWin goes on asking for frames): he now holds still
+  while the screen is locked or you are away, and hides while a fullscreen window is in front.
 - Clawd stays exactly where you drop him: he hangs from the corner nearest to him (not to his label
   area), can be dragged right up to every screen edge, and no longer jumps by the width of his label
   when he changes sides of the screen or when a session changes during the drag.
