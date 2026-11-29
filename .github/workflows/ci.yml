@@ -95,6 +95,23 @@ jobs:
       - name: GNOME
         run: scripts/desktop-smoke.sh gnome
 
+  nix:
+    name: Nix flake
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Build the package
+        run: nix build --print-build-logs
+      - name: Check the flake
+        run: nix flake check --print-build-logs
+
   aur:
     name: AUR packages
     runs-on: ubuntu-latest
