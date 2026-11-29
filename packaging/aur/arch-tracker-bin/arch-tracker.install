@@ -2,7 +2,7 @@ post_install() {
   cat <<'EOF'
 arch-tracker installed. As your user (not root):
   systemctl --user enable --now arch-tracker
-  arch-tracker setup        # registers the browser bridge, prints extension steps
+  arch-tracker setup        # registers the browser bridge, adds Claude Code's hooks, prints extension steps
   arch-tracker doctor       # checks everything
   arch-tracker open         # opens the dashboard (also: the tray icon)
 The dashboard is http://arch-tracker.localhost:7600/ (the port is in Settings).
@@ -11,6 +11,14 @@ EOF
 
 post_upgrade() {
   echo "arch-tracker upgraded. Restart it: systemctl --user restart arch-tracker"
+  echo "For the Claude overlay, add Claude Code's hooks once: arch-tracker hooks install"
+}
+
+pre_remove() {
+  cat <<'EOF'
+Removing arch-tracker: if you added Claude Code's hooks, take them out first (as your user):
+  arch-tracker hooks remove
+EOF
 }
 
 post_remove() {
@@ -19,5 +27,6 @@ arch-tracker removed. Per-user leftovers, if you want them gone:
   systemctl --user disable arch-tracker
   ~/.local/share/arch-tracker and ~/.config/arch-tracker (your data and settings)
   NativeMessagingHosts/dev.archtracker.native.json in each browser's profile folder
+  the hooks that run "arch-tracker hook" in ~/.claude/settings.json, if still there
 EOF
 }

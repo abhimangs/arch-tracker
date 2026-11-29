@@ -37,8 +37,8 @@ struct State {
     /// XDG activation token from the tray host, so the browser may take focus on Wayland.
     token: Mutex<Option<String>>,
     revision: AtomicU32,
-    /// What the menu and icon last showed: (paused, label).
-    shown: Mutex<(bool, String)>,
+    /// What the menu and icon last showed: (paused, label, overlay hidden when it is on).
+    shown: Mutex<(bool, String, Option<bool>)>,
 }
 
 impl State {
@@ -434,6 +434,7 @@ const M_PAUSE60: i32 = 6;
 const M_PAUSE: i32 = 7;
 const M_RESUME: i32 = 8;
 const M_SETTINGS: i32 = 10;
+const M_OVERLAY: i32 = 12;
 
 type Props = HashMap<String, OwnedVariant>;
 type Node = (i32, Props, Vec<OwnedVariant>);
@@ -443,7 +444,7 @@ fn ov<'a>(v: impl Into<Variant<'a>>) -> OwnedVariant {
 }
 
 /// The menu items: (id, properties) in display order.
-fn items(paused: bool, head: &str) -> Vec<(i32, Props)> {
+fn items(paused: bool, head: &str, overlay: Option<bool>) -> Vec<(i32, Props)> {
     let item = |label: &str, icon: &str, visible: bool| -> Props {
         let mut p = Props::new();
         p.insert("label".into(), ov(label.to_string()));
@@ -481,6 +482,19 @@ fn items(paused: bool, head: &str) -> Vec<(i32, Props)> {
             M_RESUME,
             item("Resume tracking", "media-playback-start", paused),
         ),
+        (11, sep()),
+        (
+            M_OVERLAY,
+            item(
+                if overlay == Some(true) {
+                    "Show Claude overlay"
+                } else {
+                    "Hide Claude overlay"
+                },
+                "view-visible",
+                overlay.is_some(),
+            ),
+        ),
         (9, sep()),
         (M_SETTINGS, item("Settings", "configure", true)),
     ]
@@ -502,13 +516,13 @@ struct Menu {
 
 impl Menu {
     fn current(&self) -> Vec<(i32, Props)> {
-        let (paused, head) = self
+        let (paused, head, overlay) = self
             .st
             .shown
             .lock()
-            .map(|s| (s.0, s.1.clone()))
+            .map(|s| (s.0, s.1.clone(), s.2))
             .unwrap_or_default();
-        items(paused, &head)
+        items(paused, &head, overlay)
     }
 }
 
@@ -622,6 +636,24 @@ async fn click(st: &Arc<State>, id: i32) {
         M_PAUSE60 => st.pause(Some(60)).await,
         M_PAUSE => st.pause(None).await,
         M_RESUME => st.control(Request::Resume).await,
+        M_OVERLAY => {
+            let (handle, hidden) = st
+                .shared
+                .lock()
+                .map(|s| (s.overlay.clone(), s.overlay_status.hidden))
+                .unwrap_or((None, false));
+            if let Some(h) = handle {
+                h.send(if hidden {
+                    crate::overlay::Cmd::Show
+                } else {
+                    crate::overlay::Cmd::Hide
+                });
+                // Show the new state at once; the overlay confirms it a moment later.
+                if let Ok(mut s) = st.shared.lock() {
+                    s.overlay_status.hidden = !hidden;
+                }
+            }
+        }
         _ => return,
     }
     refresh(st, true).await;
@@ -632,11 +664,16 @@ async fn click(st: &Arc<State>, id: i32) {
 async fn refresh(st: &Arc<State>, tooltip: bool) -> bool {
     let paused = st.paused().0;
     let head = st.headline().await;
+    let overlay = st
+        .shared
+        .lock()
+        .ok()
+        .and_then(|s| s.config.overlay.enabled.then_some(s.overlay_status.hidden));
     let (menu_changed, icon_changed) = match st.shown.lock() {
         Ok(mut s) => {
             let icon = s.0 != paused;
-            let menu = icon || s.1 != head;
-            *s = (paused, head);
+            let menu = icon || s.1 != head || s.2 != overlay;
+            *s = (paused, head, overlay);
             (menu, icon)
         }
         Err(_) => (false, false),
@@ -684,7 +721,7 @@ impl Tray {
             today: Mutex::new((0, None)),
             token: Mutex::new(None),
             revision: AtomicU32::new(1),
-            shown: Mutex::new((false, "arch-tracker".into())),
+            shown: Mutex::new((false, "arch-tracker".into(), None)),
         });
         let tray = Arc::new(Tray {
             st,
@@ -693,6 +730,17 @@ impl Tray {
         });
         tokio::spawn(watch(tray.clone()));
         tray
+    }
+
+    /// Re-reads what the menu shows (the overlay was hidden or shown) and tells the tray host.
+    pub fn refresh_menu(&self) {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let st = self.st.clone();
+        tokio::spawn(async move {
+            refresh(&st, false).await;
+        });
     }
 
     /// Shows or hides the icon (the [dashboard] tray setting).
@@ -845,7 +893,7 @@ mod tests {
     #[test]
     fn menu_shows_pause_or_resume() {
         let vis = |paused, id| {
-            items(paused, "x")
+            items(paused, "x", None)
                 .into_iter()
                 .find(|(i, _)| *i == id)
                 .map(|(_, p)| bool::try_from(&*p["visible"]).unwrap())
@@ -855,5 +903,27 @@ mod tests {
         assert!(!vis(false, M_RESUME));
         assert!(vis(true, M_RESUME));
         assert!(!vis(true, M_PAUSE30));
+    }
+
+    #[test]
+    fn menu_offers_the_overlay_only_when_it_is_on() {
+        let label = |overlay| {
+            items(false, "x", overlay)
+                .into_iter()
+                .find(|(i, _)| *i == M_OVERLAY)
+                .map(|(_, p)| {
+                    (
+                        String::try_from(p["label"].clone()).unwrap(),
+                        bool::try_from(&*p["visible"]).unwrap(),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(label(Some(true)), ("Show Claude overlay".to_string(), true));
+        assert_eq!(
+            label(Some(false)),
+            ("Hide Claude overlay".to_string(), true)
+        );
+        assert!(!label(None).1);
     }
 }

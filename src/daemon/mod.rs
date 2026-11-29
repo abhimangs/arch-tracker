@@ -60,6 +60,13 @@ pub struct Shared {
     /// Today's screen time as the notifier last counted it: (when, date, seconds). The tray's
     /// tooltip reuses it instead of building the same day report again.
     pub today_screen: Option<(i64, String, i64)>,
+    /// The Claude overlay's thread (None without a daemon).
+    pub overlay: Option<crate::overlay::Handle>,
+    pub overlay_status: crate::overlay::Status,
+    /// Claude Code sessions as their hooks (or activity) last said.
+    pub claude_sessions: Vec<crate::overlay::sessions::Session>,
+    /// Bumped whenever claude_sessions changes: the notices wait on it.
+    pub claude_live: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for Shared {
@@ -71,6 +78,10 @@ impl Default for Shared {
             alerts: None,
             claude_scan: None,
             today_screen: None,
+            overlay: None,
+            overlay_status: Default::default(),
+            claude_sessions: vec![],
+            claude_live: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -157,6 +168,7 @@ async fn run_async() -> Result<()> {
         util::db_path(),
     );
     tray.set_enabled(cfg.dashboard.tray).await;
+    spawn_overlay(conn.clone(), shared.clone(), tray.clone(), &cfg);
     let alerts = crate::alerts::spawn(conn.clone(), shared.clone(), web.clone(), util::db_path());
     if let Ok(mut s) = shared.lock() {
         s.alerts = Some(alerts);
@@ -199,14 +211,17 @@ async fn run_async() -> Result<()> {
         tokio::select! {
             Some(ev) = rx.recv() => {
                 let dash = match &ev {
-                    Event::ConfigChanged(c) => Some((c.dashboard.port, c.dashboard.tray)),
+                    Event::ConfigChanged(c) => Some((c.dashboard.port, c.dashboard.tray, c.overlay.clone())),
                     _ => None,
                 };
                 tracker.handle(ev).await;
-                // The port and the tray apply however the config changed (dashboard or file).
-                if let Some((port, show_tray)) = dash {
+                // The port, the tray and the overlay apply however the config changed
+                // (dashboard or file).
+                if let Some((port, show_tray, overlay)) = dash {
                     serve_dashboard(&web, port).await;
                     tray.set_enabled(show_tray).await;
+                    overlay_settings(&shared, &overlay);
+                    tray.refresh_menu();
                 }
             }
             _ = tick.tick() => tracker.tick().await,
@@ -214,10 +229,12 @@ async fn run_async() -> Result<()> {
             _ = hup.recv() => {
                 match Config::load() {
                     Ok(c) => {
-                        let (port, show_tray) = (c.dashboard.port, c.dashboard.tray);
+                        let (port, show_tray, overlay) = (c.dashboard.port, c.dashboard.tray, c.overlay.clone());
                         tracker.handle(Event::ConfigChanged(Box::new(c))).await;
                         serve_dashboard(&web, port).await;
                         tray.set_enabled(show_tray).await;
+                        overlay_settings(&shared, &overlay);
+                        tray.refresh_menu();
                     }
                     Err(e) => {
                         tracing::warn!("config reload failed: {e:#}");
@@ -236,6 +253,67 @@ async fn run_async() -> Result<()> {
     }
     tracing::info!("arch-tracker daemon stopped");
     Ok(())
+}
+
+/// Starts the Claude overlay's thread and the task that carries its messages: a click brings
+/// the session's tab forward, session changes reach the status and the notices, and hiding or
+/// showing it updates the tray menu.
+fn spawn_overlay(
+    conn: zbus::Connection,
+    shared: SharedRef,
+    tray: std::sync::Arc<crate::tray::Tray>,
+    cfg: &Config,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = crate::overlay::spawn(crate::overlay::Settings::from_config(&cfg.overlay), tx);
+    if let Ok(mut s) = shared.lock() {
+        s.overlay = Some(handle);
+    }
+    tokio::spawn(async move {
+        use crate::overlay::Out;
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                Out::Jump(pid) => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::focus::agent(&conn, pid).await {
+                            tracing::debug!("could not bring Claude's tab forward: {e:#}");
+                        }
+                    });
+                }
+                Out::Sessions(list) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.claude_sessions = list;
+                        s.claude_live.send_modify(|v| *v = v.wrapping_add(1));
+                        s.live.send_modify(|v| *v = v.wrapping_add(1));
+                    }
+                }
+                Out::Status(st) => {
+                    let hidden_changed = shared
+                        .lock()
+                        .map(|mut s| {
+                            let changed = s.overlay_status.hidden != st.hidden
+                                || s.overlay_status.enabled != st.enabled;
+                            s.overlay_status = st;
+                            changed
+                        })
+                        .unwrap_or(false);
+                    if hidden_changed {
+                        tray.refresh_menu();
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn overlay_settings(shared: &SharedRef, o: &crate::config::Overlay) {
+    let handle = shared.lock().ok().and_then(|s| s.overlay.clone());
+    if let Some(h) = handle {
+        h.send(crate::overlay::Cmd::Settings(
+            crate::overlay::Settings::from_config(o),
+        ));
+    }
 }
 
 /// Serves the dashboard on port (a no-op if it already does); a busy port is reported in the

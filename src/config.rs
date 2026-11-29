@@ -19,6 +19,7 @@ pub struct Config {
     pub insights: Insights,
     pub notifications: Notifications,
     pub browsers: Browsers,
+    pub overlay: Overlay,
     pub categories: Vec<Category>,
 }
 
@@ -147,6 +148,34 @@ pub struct Notifications {
     pub agents: bool,
     /// ...or, for an agent whose records don't say, has been quiet this long after working.
     pub agent_quiet_secs: u64,
+}
+
+/// The Claude overlay: Clawd on top of everything while Claude Code sessions are open.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Overlay {
+    /// Show it (hiding it with its × is remembered separately, until you show it again).
+    pub enabled: bool,
+    /// "single": one Clawd, the most urgent session; "stack": one Clawd per session.
+    pub layout: String,
+    /// Clawd's height in logical pixels.
+    pub size: u32,
+    /// The label with the project and what it does: "hover", "always" or "never".
+    pub labels: String,
+    /// Frames per second while animating (a sleeping Clawd uses half).
+    pub fps: u32,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Overlay {
+            enabled: true,
+            layout: "single".into(),
+            size: 64,
+            labels: "hover".into(),
+            fps: 30,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -875,6 +904,7 @@ impl Default for Config {
             insights: Insights::default(),
             notifications: Notifications::default(),
             browsers: Browsers::default(),
+            overlay: Overlay::default(),
             categories: default_categories(),
         }
     }
@@ -1122,6 +1152,15 @@ impl Config {
         if !matches!(self.privacy.exclude_mode.as_str(), "hide" | "drop") {
             return Err(invalid("privacy.exclude_mode", "Choose hide or drop."));
         }
+        let o = &self.overlay;
+        if !matches!(o.layout.as_str(), "single" | "stack") {
+            return Err(invalid("overlay.layout", "Choose single or stack."));
+        }
+        if !matches!(o.labels.as_str(), "hover" | "always" | "never") {
+            return Err(invalid("overlay.labels", "Choose hover, always or never."));
+        }
+        whole("overlay.size", o.size as u64, 24, 256, "Clawd's size (px)")?;
+        whole("overlay.fps", o.fps as u64, 5, 60, "Frames per second")?;
         whole(
             "general.keep_days",
             self.general.keep_days,

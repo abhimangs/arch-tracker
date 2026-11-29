@@ -16,6 +16,9 @@ pub struct TermInfo {
     pub project: String,
     /// "kitty" (exact) or "proc" (best guess).
     pub source: &'static str,
+    /// The program's process: which agent session is in front of you. Live only, never stored.
+    #[serde(skip)]
+    pub pid: u32,
 }
 
 /// Picks the main process among a pane's foreground processes: an AI tool if present, else the
@@ -82,7 +85,7 @@ async fn through_tmux(
     pid: u32,
     tools: &[Tool],
     projects: &mut Projects,
-) -> Option<(String, String)> {
+) -> Option<(String, String, u32)> {
     if program != "tmux" {
         return None;
     }
@@ -110,8 +113,13 @@ async fn through_tmux(
     let fg = procfs::stat(shell)
         .map(|s| if s.tpgid > 0 { s.tpgid as u32 } else { shell })
         .unwrap_or(shell);
-    let (prog, proj, _) = describe(fg, procfs::cmdline(fg), String::new(), tools, projects);
-    Some((prog, proj))
+    Some(describe(
+        fg,
+        procfs::cmdline(fg),
+        String::new(),
+        tools,
+        projects,
+    ))
 }
 
 /// Inspects a terminal window. kitty is exact; other terminals use /proc and pick the pty
@@ -138,15 +146,17 @@ pub async fn inspect(
                     .collect();
                 let i = primary(&fg, tools)?;
                 let (p, cmd, cwd) = fg[i].clone();
-                let (mut program, mut project, ppid) = describe(p, cmd, cwd, tools, projects);
-                if let Some((tp, tj)) = through_tmux(&program, ppid, tools, projects).await {
+                let (mut program, mut project, mut pid) = describe(p, cmd, cwd, tools, projects);
+                if let Some((tp, tj, tpid)) = through_tmux(&program, pid, tools, projects).await {
                     program = tp;
                     project = tj;
+                    pid = tpid;
                 }
                 return Some(TermInfo {
                     program,
                     project,
                     source: "kitty",
+                    pid,
                 });
             }
             Err(e) => tracing::debug!("kitty remote control failed: {e:#}"),
@@ -190,16 +200,18 @@ async fn inspect_proc(
         }
     }
     let (_, fg) = best?;
-    let (mut program, mut project, pid) =
+    let (mut program, mut project, mut pid) =
         describe(fg, procfs::cmdline(fg), String::new(), tools, projects);
-    if let Some((tp, tj)) = through_tmux(&program, pid, tools, projects).await {
+    if let Some((tp, tj, tpid)) = through_tmux(&program, pid, tools, projects).await {
         program = tp;
         project = tj;
+        pid = tpid;
     }
     Some(TermInfo {
         program,
         project,
         source: "proc",
+        pid,
     })
 }
 

@@ -16,6 +16,10 @@ pub enum Request {
     },
     Resume,
     Reload,
+    /// The Claude overlay: "show", "hide", "reset" or "status".
+    Overlay {
+        action: String,
+    },
 }
 
 pub async fn call<T: Serialize>(req: &T) -> Result<serde_json::Value> {

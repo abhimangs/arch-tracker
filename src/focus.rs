@@ -1,6 +1,6 @@
-//! Brings an AI agent's terminal forward (a click on its notice): the tmux pane it runs in, the
-//! kitty tab and pane, and the desktop window that shows them (through KWin, Hyprland, Sway or
-//! the GNOME extension).
+//! Brings an AI agent's terminal forward (a click on its notice or on the Claude overlay): the
+//! tmux pane it runs in, the kitty tab and pane or the Ghostty tab, and the desktop window that
+//! shows them (through KWin, Hyprland, Sway or the GNOME extension).
 
 use crate::sources::terminal::{kitty, procfs, tmux};
 use anyhow::{Result, bail};
@@ -43,6 +43,14 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
         }
         break;
     }
+    // Ghostty: its own action switches to the exact tab (and split).
+    if caption.is_none() {
+        for p in &chain {
+            if ghostty_present(conn, *p).await.is_some() {
+                break;
+            }
+        }
+    }
     use crate::sources::wm::Wm;
     match crate::sources::wm::detect() {
         Wm::Kwin => crate::sources::kwin::activate(conn, &chain, caption.as_deref()).await,
@@ -52,6 +60,43 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
         Wm::Sway(sock) => crate::sources::sway::focus(&sock, &chain, caption.as_deref()).await,
         Wm::Gnome => crate::sources::gnome::activate(conn, &chain, caption.as_deref()).await,
     }
+}
+
+const GHOSTTY: &str = "com.mitchellh.ghostty";
+
+/// Ghostty's id for the surface (tab or split) `pid` runs in, from its environment: read and
+/// forgotten, never stored.
+fn ghostty_surface(pid: u32) -> Option<u64> {
+    let v = crate::overlay::env_of(pid, "GHOSTTY_SURFACE_ID")?;
+    let id = u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()?;
+    (id != 0).then_some(id)
+}
+
+/// Asks a running Ghostty to show the surface `pid` runs in (its "present-surface" action,
+/// the one its own notifications use). Never starts Ghostty.
+async fn ghostty_present(conn: &Connection, pid: u32) -> Option<()> {
+    let id = ghostty_surface(pid)?;
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let name = zbus::names::BusName::try_from(GHOSTTY).ok()?;
+    if !dbus.name_has_owner(name).await.ok()? {
+        return None;
+    }
+    let platform: std::collections::HashMap<&str, zbus::wire::Variant> =
+        std::collections::HashMap::new();
+    conn.call_method(
+        Some(GHOSTTY),
+        "/com/mitchellh/ghostty",
+        Some("org.gtk.Actions"),
+        "Activate",
+        &(
+            "present-surface",
+            vec![zbus::wire::Variant::from(id)],
+            platform,
+        ),
+    )
+    .await
+    .ok()?;
+    Some(())
 }
 
 /// A process and its parents, nearest first.

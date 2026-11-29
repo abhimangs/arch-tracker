@@ -36,6 +36,106 @@ impl Report {
     }
 }
 
+/// Claude Code's hooks (the overlay and agent notices) and the overlay itself.
+fn claude_checks(r: &mut Report, s: &serde_json::Value) {
+    let st = crate::claude_hooks::status();
+    let file = util::abbreviate_home(&st.path);
+    let claude_found =
+        st.exists || sh("sh", &["-c", "command -v claude"]).is_some_and(|p| !p.is_empty());
+    if !claude_found {
+        r.note(
+            "Claude Code",
+            "not found (no claude command, no ~/.claude/settings.json): no hooks needed",
+        );
+        return;
+    }
+    if let Some(e) = &st.error {
+        r.line(
+            false,
+            &format!("Claude Code hooks: {file} can't be changed ({e})"),
+            "Fix the file, then run: arch-tracker hooks install",
+        );
+    } else if st.complete() {
+        r.line(
+            true,
+            &format!("Claude Code hooks in {file} ({} events)", st.events.len()),
+            "",
+        );
+    } else {
+        let off: Vec<String> = st
+            .events
+            .iter()
+            .filter(|e| e.1 != crate::claude_hooks::EntryState::Ok)
+            .map(|e| format!("{} ({:?})", e.0, e.1).to_lowercase())
+            .collect();
+        let what = if st.absent() {
+            "not installed".to_string()
+        } else {
+            off.join(", ")
+        };
+        r.line(
+            false,
+            &format!("Claude Code hooks in {file}: {what}"),
+            "Run: arch-tracker hooks install (only arch-tracker's entries change; see arch-tracker hooks status)",
+        );
+    }
+    if st.all_disabled {
+        r.line(
+            false,
+            &format!("Claude Code runs hooks (\"disableAllHooks\" is true in {file})"),
+            "Remove \"disableAllHooks\": true from that file, or the overlay can't follow Claude",
+        );
+    }
+    if !st.absent() {
+        let on_path = sh("sh", &["-c", "command -v arch-tracker"]).is_some_and(|p| !p.is_empty());
+        r.line(
+            on_path,
+            "arch-tracker is on PATH (the hooks run it by name)",
+            "Install the package, or put the arch-tracker binary in a folder on PATH",
+        );
+    }
+    let o = &s["overlay"];
+    if o.is_null() {
+        return;
+    }
+    let events = o["events"].as_u64().unwrap_or(0);
+    if events > 0 {
+        let lat = o["latency_us"].as_u64().unwrap_or(0) as f64 / 1000.0;
+        r.note(
+            "Claude hook events",
+            &format!(
+                "{events} received since the daemon started; the last took {lat:.1} ms to arrive"
+            ),
+        );
+    }
+    if let Some(e) = o["hook_error"].as_str() {
+        r.line(
+            false,
+            &format!("hook events can't be received: {e}"),
+            "systemctl --user restart arch-tracker",
+        );
+    }
+    if !o["enabled"].as_bool().unwrap_or(false) {
+        r.note(
+            "Claude overlay",
+            "switched off in Settings (overlay.enabled)",
+        );
+    } else if o["hidden"].as_bool().unwrap_or(false) {
+        r.note(
+            "Claude overlay",
+            "hidden with its ×: show it from the tray menu or with: arch-tracker overlay show",
+        );
+    } else if let Some(e) = o["error"].as_str() {
+        r.line(false, &format!("Claude overlay can't show: {e}"), "It needs a compositor with the layer shell (KDE Plasma, Hyprland, Sway); GNOME has none.");
+    } else {
+        r.line(
+            true,
+            "Claude overlay ready (it shows while a Claude session is open)",
+            "",
+        );
+    }
+}
+
 /// Native-messaging bridge per detected browser, sandboxed browsers, and live connections.
 fn browser_checks(r: &mut Report, connected: &[String]) {
     let chromium = setup::chromium_browsers();
@@ -349,6 +449,7 @@ pub async fn run() -> anyhow::Result<()> {
             "Memory is higher than expected; please report it.",
         );
     }
+    claude_checks(&mut r, &s);
     println!("\n{} ok, {} to fix", r.ok, r.bad);
     Ok(())
 }

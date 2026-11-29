@@ -2235,6 +2235,7 @@
     ["rules", "When time counts"],
     ["goals", "Goals and sessions"],
     ["notify", "Notifications"],
+    ["overlay", "Claude overlay"],
     ["projects", "Projects"],
     ["tracking", "Tracking"],
     ["agents", "AI agents"],
@@ -2257,6 +2258,7 @@
     const c = s.config;
     const d = c.dashboard;
     const nt = c.notifications || s.defaults.notifications;
+    const ov = c.overlay || {};
     let cats = c.categories.map((x) => ({ ...x }));
     // The deep-work checklist is drawn from the categories as loaded: this finds each edited
     // category's row there, so a category renamed in this form keeps its tick.
@@ -2308,6 +2310,17 @@
         </div>
         ${field("Try it", "Shows a sample notice now, so you can see that they reach your desktop.", `<div class="inline"><button type="button" class="btn" id="ntest">Send a test notification</button><span class="msg" id="nmsg"></span></div>`)}
       `, "Plasma's Do Not Disturb holds these too. Each notice comes once a day; a Codex limit notice once per limit.")}
+      ${sec("overlay", "Claude overlay", `
+        ${field("Overlay", "Clawd stays on top of every window, fullscreen ones too, while a Claude Code session is open: asleep between turns, building while it works, a beacon when it needs you, celebrating when it is done. Click him to jump to that session's tab; drag him anywhere; his × hides him until you show him again from the tray menu.", check("ovon", ov.enabled !== false, "Show Clawd while Claude Code runs"))}
+        <div class="nsub" id="ovsub">
+        ${field("Sessions", "With several sessions open: one Clawd for the session that needs you most (a number says how many are open), or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]]))}
+        ${field("Size", "Clawd's height on screen.", num("ovsize", ov.size ?? 64, "pixels", 24, 256))}
+        ${field("Label", "The project and what Claude is doing, beside Clawd.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]]))}
+        ${field("Smoothness", "Frames per second while he moves; asleep he uses half. Repeating moves are drawn once and reused.", num("ovfps", ov.fps ?? 30, "frames per second", 5, 60))}
+        </div>
+        ${field("Where he is", "He hangs from the corner he is nearest to and remembers where you leave him.", `<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button><span class="msg" id="ovmsg"></span></div>`)}
+        ${field("Claude Code hooks", "How Claude tells the overlay and the agent notices what it is doing, the moment it happens. They live in Claude Code's settings.json; each runs \"arch-tracker hook\" in the background, so Claude never waits. Only arch-tracker's own entries are ever added, fixed or removed: nothing else in the file changes, and a copy of it is kept as it was.", `<div class="hooks" id="ovhooks"><p class="hint">Checking…</p></div><div class="inline"><button type="button" class="btn" id="hkinstall">Install or fix the hooks</button><button type="button" class="btn" id="hkremove">Remove them</button><span class="msg" id="hkmsg"></span></div>`)}
+      `, "Clawd is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).")}
       ${sec("projects", "Projects", `
         ${field("Code editors", "Apps whose window titles name the open project. One per line, by app id or name.", `<textarea id="editors">${esc(lines(c.projects.editors))}</textarea>`)}
         ${field("Rename or merge", "One per line as old=new. Old can be a folder (~/code/site) or a name.", `<textarea id="aliases" spellcheck="false">${esc(lines(c.projects.aliases))}</textarea>`)}
@@ -2409,6 +2422,75 @@
         btn.disabled = !$("nall").checked;
       }
     });
+
+    // Claude overlay: its switch greys out the rest; the buttons act at once (not on Save).
+    const ovSync = () => {
+      const on = $("ovon").checked;
+      $("ovsub").dataset.off = String(!on);
+      $("ovsub").querySelectorAll("input, select").forEach((x) => (x.disabled = !on));
+    };
+    $("ovon").addEventListener("change", ovSync);
+    ovSync();
+    const ovAct = async (action, done) => {
+      $("ovmsg").dataset.kind = "";
+      try {
+        await send("POST", "/api/overlay", { action });
+        $("ovmsg").textContent = done;
+      } catch (err) {
+        $("ovmsg").textContent = err.message;
+        $("ovmsg").dataset.kind = "error";
+      }
+      loadHooks();
+    };
+    $("ovshow").addEventListener("click", () => ovAct("show", "Shown (he appears while a Claude session is open)."));
+    $("ovreset").addEventListener("click", () => ovAct("reset", "Back in the top-right corner."));
+    const HOOK_STATE = { ok: "in place", missing: "missing", outdated: "differs", duplicated: "twice", unreadable: "can't read" };
+    const renderHooks = (r) => {
+      const h = r.hooks;
+      const o = r.overlay || {};
+      const okN = h.events.filter((e) => e[1] === "ok").length;
+      let head;
+      if (h.error) head = `${esc(h.path)} can't be changed: ${esc(h.error)}.`;
+      else if (okN === h.events.length && !h.strays) head = `All ${okN} in place in ${esc(h.path)}.`;
+      else if (!okN && !h.strays) head = `Not installed in ${esc(h.path)}.`;
+      else head = `${okN} of ${h.events.length} in place in ${esc(h.path)}; “Install or fix” repairs only arch-tracker's entries.`;
+      const warn = h.all_disabled ? `<p class="hint">"disableAllHooks" is true in that file: Claude Code runs no hooks at all.</p>` : "";
+      const live = o.events
+        ? `<p class="hint">${o.events} events since the daemon started; the last took ${(o.latency_us / 1000).toFixed(1)} ms to arrive.${o.hidden ? " The overlay is hidden (Show him again)." : ""}${o.error ? " It can't show: " + esc(o.error) : ""}</p>`
+        : `<p class="hint">No events yet${o.hidden ? "; the overlay is hidden (Show him again)" : ""}.</p>`;
+      $("ovhooks").innerHTML = `<p>${head}</p>${warn}<ul class="hooklist">${h.events
+        .map((e) => `<li data-state="${e[1]}"><span class="hk">${esc(e[0])}</span><span class="hs">${HOOK_STATE[e[1]] || e[1]}</span><span class="hint">${esc(e[2])}</span></li>`)
+        .join("")}</ul>${live}`;
+      $("ovshow").disabled = !o.hidden;
+    };
+    async function loadHooks() {
+      try {
+        renderHooks(await get("/api/claude-hooks"));
+      } catch (err) {
+        $("ovhooks").innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+      }
+    }
+    const hooksAct = async (action) => {
+      $("hkmsg").dataset.kind = "";
+      $("hkmsg").textContent = action === "install" ? "Installing…" : "Removing…";
+      try {
+        const r = await send("POST", "/api/claude-hooks", { action });
+        const out = r.outcome;
+        const did = [
+          out.added.length && `added ${out.added.length}`,
+          out.replaced.length && `fixed ${out.replaced.join(", ")}`,
+          out.removed.length && `removed ${out.removed.length}`,
+        ].filter(Boolean);
+        $("hkmsg").textContent = did.length ? `Done: ${did.join(", ")}. Running Claude sessions pick them up by themselves.` : "Nothing to change.";
+        renderHooks({ ...r, overlay: (await get("/api/claude-hooks").catch(() => ({}))).overlay });
+      } catch (err) {
+        $("hkmsg").textContent = err.message;
+        $("hkmsg").dataset.kind = "error";
+      }
+    };
+    $("hkinstall").addEventListener("click", () => hooksAct("install"));
+    $("hkremove").addEventListener("click", () => hooksAct("remove"));
+    loadHooks();
 
     // Parent folders and project folders are kept here until Save, like every other field.
     const pf = { folders: [...(c.projects.folders || [])], include: [...(c.projects.include || [])] };
@@ -2556,6 +2638,13 @@
         agents: $("nagents").checked,
         agent_quiet_secs: n("nagentq"),
       };
+      next.overlay = {
+        enabled: $("ovon").checked,
+        layout: $("ovlayout").value,
+        size: n("ovsize"),
+        labels: $("ovlabels").value,
+        fps: n("ovfps"),
+      };
       next.categories = cats.filter((x) => x.name);
       // Browsers not listed here (no longer seen) keep what they had.
       const listed = new Set([...view.querySelectorAll("[data-bname]")].map((x) => x.dataset.bname));
@@ -2622,6 +2711,10 @@
     "notifications.limit_5h_percent": "n5h",
     "notifications.limit_week_percent": "nweek",
     "notifications.agent_quiet_secs": "nagentq",
+    "overlay.layout": "ovlayout",
+    "overlay.labels": "ovlabels",
+    "overlay.size": "ovsize",
+    "overlay.fps": "ovfps",
     "projects.aliases": "aliases",
     "projects.folders": "pfolders",
     "projects.include": "pinclude",

@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The Claude overlay: Clawd, the Claude Code mascot, on top of every window while a Claude Code
+  session is open. He sleeps between turns, builds while Claude works, blinks a beacon when it
+  needs you (a permission, a question, a plan, an MCP form, an API error) and celebrates when it is
+  done. Click him to jump to that exact session (kitty tab and split, tmux pane, Ghostty tab), drag
+  him anywhere, hide him with his × and bring him back from the tray menu. One Clawd for all
+  sessions or one each; his size, label and frame rate are in Settings.
+- Claude Code hooks, so the overlay and the notices learn what Claude does the moment it happens:
+  `arch-tracker setup`, `arch-tracker hooks install` or Settings add them to Claude Code's
+  settings.json and touch nothing else (an entry in place stays, a wrong one is replaced, duplicates
+  go, a backup is kept); `arch-tracker hooks remove` takes them out; `hooks status` and `doctor`
+  show what is in place.
+- `arch-tracker overlay show|hide|reset|status`.
+
 ### Fixed
 
 - Time away from the desk after a clock jump (an NTP correction, a missed suspend) no longer counts

@@ -48,7 +48,35 @@ is one of today, apps, agents, trends or settings.
 .TP
 .B setup
 Unpack the browser extensions and register the native-messaging bridge for every
-installed Chromium- and Firefox-based browser.
+installed Chromium- and Firefox-based browser, and add Claude Code's hooks (see
+.BR hooks ).
+.TP
+.BR hooks " [" install | remove | status ]
+Claude Code's hooks, which tell the Claude overlay and the agent notices what Claude is doing
+the moment it happens.
+.B install
+adds one entry per event to Claude Code's
+.I settings.json
+(each runs
+.B arch-tracker hook
+in the background); an entry already in place is left alone, a wrong one is replaced, duplicates
+are removed, nothing else in the file changes, and the file as it was is kept as
+.IR settings.json.arch-tracker.bak .
+.B remove
+takes every arch-tracker entry out again;
+.B status
+(the default) lists what is in place.
+.TP
+.BR overlay " [" show | hide | reset | status ]
+The Claude overlay: Clawd on top of every window while a Claude Code session is open.
+.B show
+brings it back after its \(mu hid it,
+.B hide
+hides it,
+.B reset
+moves it back to the top-right corner, and
+.B status
+(the default) says whether it is on screen and how fast hook events arrive.
 .TP
 .B doctor
 Check every data source and explain how to fix problems.
@@ -77,6 +105,16 @@ Extra CSS loaded by the dashboard.
 .TP
 .I ~/.local/share/arch-tracker/tracker.db
 The recorded intervals.
+.TP
+.I ~/.local/share/arch-tracker/overlay.json
+Where the Claude overlay was left, and whether its \(mu hid it.
+.TP
+.I ~/.claude/settings.json
+Claude Code's settings, where
+.B arch-tracker hooks install
+adds its hooks (or
+.I $CLAUDE_CONFIG_DIR/settings.json
+when that is set).
 .TP
 .I ~/.local/share/arch-tracker/dashboard.key
 The dashboard's sign-in key (mode 0600). Delete it and restart the daemon to sign

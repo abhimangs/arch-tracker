@@ -1146,3 +1146,14 @@ svg.bico.logo[data-agent="claude"] { color: #d97757; }
     animation-delay: 0ms !important;
   }
 }
+
+/* Settings → Claude overlay: the hooks, one row per event. */
+.hooks p { margin: 0 0 6px; }
+.hooklist { list-style: none; margin: 0 0 6px; padding: 0; display: grid; gap: 2px; }
+.hooklist li { display: grid; grid-template-columns: 11rem 5.5rem 1fr; gap: 10px; align-items: baseline; padding: 3px 0; border-bottom: 1px solid var(--hair); }
+.hooklist .hk { font-family: ui-monospace, monospace; font-size: var(--t-s); }
+.hooklist .hs { font-size: var(--t-s); }
+.hooklist li[data-state="ok"] .hs, .hooklist li[data-state="missing"] .hs { color: var(--mist); }
+.hooklist li[data-state="outdated"] .hs, .hooklist li[data-state="duplicated"] .hs, .hooklist li[data-state="unreadable"] .hs { color: var(--bad); }
+.hooklist .hint { display: inline; margin: 0; }
+@media (max-width: 720px) { .hooklist li { grid-template-columns: 1fr 5rem; } .hooklist li .hint { grid-column: 1 / -1; } }

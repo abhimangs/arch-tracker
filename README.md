@@ -56,6 +56,40 @@ work, then shows it all in a local dashboard with a tray icon. It runs as a smal
   aren't looking at finishes or waits for your answer, with a click that takes you back to its
   terminal tab.
 
+## The Claude overlay
+
+While a Claude Code session is open, Clawd (the Claude Code mascot) sits on top of every window,
+fullscreen ones too, and shows what Claude is doing:
+
+| Clawd | Claude Code |
+| --- | --- |
+| Asleep | The session is open, between turns |
+| Building, hammer in hand | Working on your prompt |
+| Blinking a beacon | Needs you: a permission prompt, a question, a plan to approve, an MCP form, or an API error |
+| Celebrating | Finished, until you look at that session |
+
+- Click him to jump straight to that session: the kitty tab and split, the tmux window and pane, or
+  the Ghostty tab, with its window raised.
+- Drag him anywhere; he remembers the place and hangs from the nearest corner. His × hides him until
+  you pick **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
+- With several sessions open he shows the one that needs you most and how many are open. Settings →
+  Claude overlay can give each session its own Clawd instead, and sets his size, the label (on hover
+  by default) and the frame rate.
+
+Claude Code tells the overlay what it is doing through its hooks, the moment it happens.
+`arch-tracker setup` adds them to `~/.claude/settings.json` (so do `arch-tracker hooks install`
+and the button in Settings). Each runs `arch-tracker hook` in the background, so Claude never
+waits for it, and an event reaches the overlay in under a millisecond. Installing is surgical: an
+entry already in place is left alone, a wrong one is replaced on its own, duplicates are removed,
+nothing else in the file changes, and the file as it was is kept as `settings.json.arch-tracker.bak`.
+`arch-tracker hooks remove` takes them out again. Sessions that started before the hooks were in
+place are shown from their activity until their first event. An Esc that stops a turn fires no hook:
+the overlay notices it in the session's transcript.
+
+The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
+pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
+(MIT), played by a small built-in SVG animation player.
+
 ## How screen time is decided
 
 arch-tracker stores raw facts (focus, no-input gaps, media, microphone, lock, suspend) and decides
@@ -209,7 +243,9 @@ listen_on unix:/tmp/kitty.sock
 | `arch-tracker doctor` | Check every source, with fixes |
 | `arch-tracker export --from 2026-11-01 --to 2026-11-22 --format csv` | Every recorded interval, as CSV or JSON |
 | `arch-tracker serve --db copy.db` | A read-only dashboard for any database, without tracking |
-| `arch-tracker setup` | Unpack the extensions and register the bridge in every installed browser |
+| `arch-tracker setup` | Unpack the extensions and register the bridge in every installed browser, and add Claude Code's hooks |
+| `arch-tracker hooks [install\|remove\|status]` | Claude Code's hooks for the overlay and the agent notices: add them, take them out, or see what is in place |
+| `arch-tracker overlay [show\|hide\|reset\|status]` | The Claude overlay: show it again after its ×, hide it, move it back to the top right, or see its state |
 
 ## Configuration
 
@@ -234,6 +270,8 @@ are picked up live. You can change:
   (every folder inside one is a project) and single project folders, git repository or not, picked
   from a folder browser that also suggests the folders you worked in; and folders that aren't
   projects
+- the Claude overlay: on or off, one Clawd for all sessions or one each, his size, the label and
+  the frame rate (`[overlay]`)
 - how many days of history to keep, and recomputing past days after changes the cache can't notice
 - the look: OLED (true black, the default, with a Paper light mode), Catppuccin (Mocha, Macchiato,
   Frappé, Latte), Rosé Pine (Main, Moon, Dawn) or the original Aizome, any of their accents, following the system or fixed dark or light. Category
@@ -257,6 +295,10 @@ are picked up live. You can change:
   counts and its folder are kept; prompts, replies and file contents are never stored. Claude Code
   deletes transcripts after 30 days by default (`cleanupPeriodDays`); arch-tracker keeps the
   counts. Switch it off under Settings → AI agents.
+- Claude Code's hooks send the daemon only the event's kind, its session id, Claude's process id,
+  its folder and the transcript's path: never a prompt, a tool's input or output, or a message, and
+  none of it is stored. To jump to a Ghostty tab, Ghostty's surface id is read from Claude's
+  environment at the click and forgotten.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 
@@ -267,6 +309,10 @@ memory (the rest is the executable and the system libraries it maps, shared with
 about 0.1 % of one core (16 seconds of CPU in those three hours). The dashboard server idles inside the
 same process at no measurable cost, and the tray icon uses the existing D-Bus connection. The
 systemd unit caps memory at 64 MB.
+
+The Claude overlay costs nothing while no Claude session is open. On screen it uses about 0.3 % of
+one core while Clawd sleeps (10 frames a second), and under 1 % while he builds (30, from frames
+drawn once and reused) or blinks his beacon (20), plus about 2 MB of memory.
 
 ## How it works
 

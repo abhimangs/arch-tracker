@@ -20,12 +20,15 @@ libc = "0.2.191"
 notify = { version = "9.0.0", default-features = false }
 psl = "2"
 regex-lite = "0.1.9"
+roxmltree = "0.21.2"
 rusqlite = "0.43.0"
 rust-embed = "8.14.0"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 sd-notify = "0.5.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "signal", "time", "sync", "io-util", "fs", "process"] }
 toml = "1.2.2"
 toml_edit = "0.25.20"
@@ -34,7 +37,8 @@ tracing-journald = "0.3.2"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter"] }
 url = "2.5.9"
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 zbus = { version = "6.5.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [profile.release]

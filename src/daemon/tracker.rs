@@ -18,6 +18,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Instant;
 
+/// What the Claude overlay is told: (the pid in front of you, Claude processes: pid, busy, folder).
+type OverlayFeed = (Option<u32>, Vec<(u32, bool, String)>);
+
 /// What kind of app a window belongs to decides how it is enriched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppKind {
@@ -341,6 +344,8 @@ pub struct Tracker {
     projects: Projects,
     agent_scanner: agents::Scanner,
     agents: Vec<agents::AgentState>,
+    /// What the Claude overlay was last told: (pid in front of you, Claude processes).
+    overlay_fed: Option<OverlayFeed>,
     running: Vec<Subject>,
     /// When running apps were last scanned (they change slowly; see RUNNING_EVERY).
     running_at: Option<Instant>,
@@ -424,6 +429,7 @@ impl Tracker {
             projects: Projects::default(),
             agent_scanner: agents::Scanner::default(),
             agents: vec![],
+            overlay_fed: None,
             running: vec![],
             running_at: None,
             ext: HashMap::new(),
@@ -890,6 +896,37 @@ impl Tracker {
                 self.set_paused(None);
                 tracing::info!("resumed");
                 json!({"ok": true})
+            }
+            Request::Overlay { action } => {
+                let (handle, mut status, sessions) = self
+                    .shared
+                    .lock()
+                    .map(|s| {
+                        (
+                            s.overlay.clone(),
+                            s.overlay_status.clone(),
+                            s.claude_sessions.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let Some(h) = handle else {
+                    return json!({"error": "the overlay doesn't run in this daemon"});
+                };
+                use crate::overlay::Cmd;
+                match action.as_str() {
+                    "show" => {
+                        h.send(Cmd::Show);
+                        status.hidden = false;
+                    }
+                    "hide" => {
+                        h.send(Cmd::Hide);
+                        status.hidden = true;
+                    }
+                    "reset" => h.send(Cmd::ResetPlace),
+                    "status" => {}
+                    other => return json!({"error": format!("unknown overlay action {other:?}")}),
+                }
+                json!({"ok": true, "overlay": status, "sessions": sessions})
             }
             Request::Reload => match crate::config::Config::load() {
                 Ok(c) => {
@@ -1526,6 +1563,36 @@ impl Tracker {
         self.status_at.is_none_or(|t| t.elapsed() >= STATUS_EVERY)
     }
 
+    /// The process of the program in the focused terminal tab (pane), if one is in front.
+    fn focused_pid(&self) -> Option<u32> {
+        let id = self.kwin.as_ref()?.active.as_ref()?;
+        self.term_cache
+            .get(id)
+            .map(|(_, _, i)| i.pid)
+            .filter(|p| *p > 0)
+    }
+
+    /// Tells the Claude overlay which session is in front of you and which Claude processes
+    /// run (it already knows those that send hooks), when that changed.
+    fn feed_overlay(&mut self) {
+        let looking = self.focused_pid();
+        let running: Vec<(u32, bool, String)> = self
+            .agents
+            .iter()
+            .filter(|a| a.subject.program == "claude")
+            .map(|a| (a.pid, a.busy, a.subject.project.clone()))
+            .collect();
+        if self.overlay_fed.as_ref() == Some(&(looking, running.clone())) {
+            return;
+        }
+        let handle = self.shared.lock().ok().and_then(|s| s.overlay.clone());
+        if let Some(h) = handle {
+            h.send(crate::overlay::Cmd::Looking(looking));
+            h.send(crate::overlay::Cmd::Running(running.clone()));
+        }
+        self.overlay_fed = Some((looking, running));
+    }
+
     /// Rebuilds the status for the dashboard; returns it.
     fn publish_status(&mut self, now: i64) -> serde_json::Value {
         let status = self.status_json(now);
@@ -1533,13 +1600,26 @@ impl Tracker {
             s.status = status.clone();
             s.live.send_modify(|v| *v = v.wrapping_add(1));
         }
+        self.feed_overlay();
         self.status_at = Some(Instant::now());
         self.status_dirty = false;
         status
     }
 
     fn status_json(&self, now: i64) -> serde_json::Value {
+        let (overlay, claude_sessions) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    serde_json::to_value(&s.overlay_status).unwrap_or_default(),
+                    serde_json::to_value(&s.claude_sessions).unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
         json!({
+            "overlay": overlay,
+            "claude_sessions": claude_sessions,
             "version": env!("CARGO_PKG_VERSION"),
             "now_ms": now,
             "started_ms": self.started_ms,
@@ -1548,6 +1628,7 @@ impl Tracker {
             "paused": self.paused.is_some(),
             "paused_until_ms": self.paused.flatten(),
             "focus": self.focus,
+            "focus_pid": self.focused_pid(),
             "focus_since_ms": self.focus_since,
             "app_since_ms": self.app_since,
             "idle_since_ms": self.idle_since,
