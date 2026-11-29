@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A folder under "Not projects" still showed up: a git repository counted anyway when you were in a
+  folder inside it, an editor's title named it, and the agents' pages, the Apps page and the live
+  view listed its folder. Now it is left out everywhere, with everything inside it; home and the
+  folders holding your projects leave out only themselves.
 - Clawd kept animating behind the lock screen (KWin goes on asking for frames): he now holds still
   while the screen is locked or you are away, and hides while a fullscreen window is in front.
 

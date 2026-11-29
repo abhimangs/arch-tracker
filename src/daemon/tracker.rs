@@ -1698,6 +1698,33 @@ impl Tracker {
     }
 
     fn status_json(&self, now: i64) -> serde_json::Value {
+        let mut v = self.status_json_all(now);
+        // A folder left out of projects isn't named in the live view either.
+        let left_out = |p: &serde_json::Value| {
+            p.as_str()
+                .is_some_and(|p| crate::report::left_out(&self.cfg.projects, p))
+        };
+        let scrub = |v: Option<&mut serde_json::Value>, key: &str| {
+            if let Some(f) = v.and_then(|v| v.get_mut(key))
+                && left_out(f)
+            {
+                *f = serde_json::Value::String(String::new());
+            }
+        };
+        scrub(v.get_mut("focus"), "project");
+        for list in ["agents", "terminals", "claude_sessions"] {
+            if let Some(items) = v.get_mut(list).and_then(|l| l.as_array_mut()) {
+                for it in items {
+                    scrub(it.get_mut("subject"), "project");
+                    scrub(Some(it), "project");
+                    scrub(Some(it), "cwd");
+                }
+            }
+        }
+        v
+    }
+
+    fn status_json_all(&self, now: i64) -> serde_json::Value {
         let (overlay, claude_sessions) = self
             .shared
             .lock()

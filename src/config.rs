@@ -97,7 +97,9 @@ pub struct Projects {
     pub editors: Vec<String>,
     /// "from=to" lines: count project "from" (a folder or a name) as "to".
     pub aliases: Vec<String>,
-    /// Folders that are not projects; terminal time there still counts, just not per project.
+    /// Folders that are not projects, with everything inside them (home and the folders in
+    /// `folders` only themselves); terminal time there still counts, just not per project, and
+    /// the folder is named nowhere.
     pub ignore: Vec<String>,
     /// Folders whose top-level subfolders are each a project, git repository or not (e.g. ~/projects).
     pub folders: Vec<String>,

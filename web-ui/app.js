@@ -2592,7 +2592,7 @@
         ${field("Rename or merge", "One per line as old=new. Old can be a folder (~/code/site) or a name.", `<textarea id="aliases" spellcheck="false">${esc(lines(c.projects.aliases))}</textarea>`)}
         ${field("Parent folders", "Folders that hold your projects, like ~/projects or ~/sandbox. Each folder directly inside counts as a project, git repository or not.", folderSet("folders", "pfolders", "parent folders"))}
         ${field("Project folders", "Folders that are projects themselves, git repository or not.", folderSet("include", "pinclude", "project folders"))}
-        ${field("Not projects", "Folders to leave out. Anywhere else, only git repositories count as projects.", `<textarea id="pignore">${esc(lines(c.projects.ignore))}</textarea>`)}
+        ${field("Not projects", "Folders to leave out everywhere, with everything inside them (a git repository too). Home and the folders holding your projects leave out only themselves. Anywhere else, only git repositories count as projects.", `<textarea id="pignore">${esc(lines(c.projects.ignore))}</textarea>`)}
       `, "Terminal time counts for the git repository the shell is in; editor time for the project in the window title.")}
       ${sec("tracking", "Tracking", `
         ${field("Check every", "Running apps, terminals, agents and the microphone.", num("sample", c.general.sample_interval_secs, "seconds", 2, 300))}

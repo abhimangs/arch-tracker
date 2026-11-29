@@ -419,7 +419,11 @@ pub fn agent_day(conn: &Connection, cfg: &Config, id: &str, date: &str) -> Resul
                     s.start.max(ds),
                     s.end.min(de),
                     subj.program.clone(),
-                    subj.project.clone(),
+                    if super::left_out(&cfg.projects, &subj.project) {
+                        String::new()
+                    } else {
+                        subj.project.clone()
+                    },
                 )
             })
         })

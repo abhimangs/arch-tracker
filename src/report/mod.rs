@@ -304,12 +304,7 @@ impl<'a> ProjectRules<'a> {
         if let Some(hit) = self.aliased(name, path) {
             return Some(hit);
         }
-        if self
-            .cfg
-            .ignore
-            .iter()
-            .any(|i| norm_path(i) == norm_path(path))
-        {
+        if self.ignored(path) {
             return None;
         }
         // A folder chosen as a project counts, git or not, with everything inside it. It is more
@@ -319,7 +314,7 @@ impl<'a> ProjectRules<'a> {
             if let Some(hit) = self.aliased(&dname, &dir) {
                 return Some(hit);
             }
-            if self.cfg.ignore.iter().any(|i| norm_path(i) == dir) {
+            if self.ignored(&dir) {
                 return None;
             }
             return Some((dname.to_lowercase(), dname));
@@ -330,7 +325,7 @@ impl<'a> ProjectRules<'a> {
             if let Some(hit) = self.aliased(&cname, &child) {
                 return Some(hit);
             }
-            if self.cfg.ignore.iter().any(|i| norm_path(i) == child) {
+            if self.ignored(&child) {
                 return None;
             }
             return Some((cname.to_lowercase(), cname));
@@ -341,6 +336,37 @@ impl<'a> ProjectRules<'a> {
             .entry(path.to_string())
             .or_insert_with(|| is_project_dir(path));
         project.then(|| (name.to_lowercase(), name.to_string()))
+    }
+
+    /// Whether a folder is left out: one of the "not projects" folders, or inside one (a git
+    /// repository in there too). Home, the root, and a folder holding your project folders leave
+    /// out only themselves, not everything below them.
+    fn ignored(&self, path: &str) -> bool {
+        let p = norm_path(path);
+        if p.is_empty() {
+            return false;
+        }
+        let within = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|r| r.starts_with('/'))
+        };
+        let parents: Vec<String> = self.cfg.folders.iter().map(|f| norm_path(f)).collect();
+        let chosen: Vec<String> = self.cfg.include.iter().map(|f| norm_path(f)).collect();
+        self.cfg
+            .ignore
+            .iter()
+            .map(|i| norm_path(i))
+            .filter(|i| !i.is_empty())
+            .any(|i| {
+                if p == i {
+                    return true;
+                }
+                let only_itself = i == "~"
+                    || parents.iter().any(|f| *f == i || within(&i, f))
+                    || chosen.iter().any(|f| within(&i, f));
+                !only_itself && within(&i, &p)
+            })
     }
 
     /// The deepest chosen project folder that is the path or holds it.
@@ -380,6 +406,18 @@ impl<'a> ProjectRules<'a> {
         if name.is_empty() {
             return None;
         }
+        // An editor names a left-out folder by its name alone.
+        if self.aliased(name, name).is_none()
+            && self.cfg.ignore.iter().any(|i| {
+                let i = norm_path(i);
+                i != "~"
+                    && i.rsplit('/')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        {
+            return None;
+        }
         Some(self.alias(name, name))
     }
 
@@ -401,6 +439,12 @@ impl<'a> ProjectRules<'a> {
 /// Whether a recorded terminal folder counts as a project under these settings.
 pub fn counts_as_project(cfg: &crate::config::Projects, path: &str) -> bool {
     ProjectRules::new(cfg).of_path(path).is_some()
+}
+
+/// Whether a recorded folder is left out ("not projects"): it is shown nowhere, not even as a
+/// folder.
+pub fn left_out(cfg: &crate::config::Projects, path: &str) -> bool {
+    ProjectRules::new(cfg).ignored(path)
 }
 
 /// The project an editor window shows, from its title: "main.rs - arch-tracker - Visual Studio
@@ -833,6 +877,15 @@ fn compute_in(
     let rules = Rules::from(cfg);
     let state = classify(spans, ds, de, &rules);
     let n = state.len();
+    // A folder left out of projects ("not projects") isn't named anywhere, not even as a folder.
+    let project_rules = ProjectRules::new(&cfg.projects);
+    let folder_of = |subj: &Subject| -> String {
+        if project_rules.ignored(&subj.project) {
+            String::new()
+        } else {
+            subj.project.clone()
+        }
+    };
     let sec = |ms: i64| (((ms - ds) / 1000).clamp(0, n as i64)) as usize;
     let cats = &cfg.categories;
     let tool_ids: Vec<&str> = cfg.agents.tools.iter().map(|t| t.id.as_str()).collect();
@@ -948,19 +1001,20 @@ fn compute_in(
                 c.category = cat.clone();
                 c.times.merge(&t);
                 if !subj.program.is_empty() {
-                    let key = format!("{}\u{1f}{}", subj.program, subj.project);
+                    let folder = folder_of(subj);
+                    let key = format!("{}\u{1f}{}", subj.program, folder);
                     let p = programs.entry(key).or_default();
                     p.name = subj.program.clone();
                     p.category = cat.clone();
                     p.times.merge(&t);
-                    *p.titles.entry(subj.project.clone()).or_default() += t.total();
+                    *p.titles.entry(folder.clone()).or_default() += t.total();
                     if tool_ids.contains(&subj.program.as_str()) {
                         let ag = agents
-                            .entry((subj.program.clone(), subj.project.clone()))
+                            .entry((subj.program.clone(), folder.clone()))
                             .or_insert_with(|| AgentRow {
                                 tool: subj.program.clone(),
                                 name: tool_name(&subj.program),
-                                project: subj.project.clone(),
+                                project: folder.clone(),
                                 ..Default::default()
                             });
                         ag.focus += t.total();
@@ -1030,12 +1084,13 @@ fn compute_in(
                 for i in a..b {
                     day.busy_hours[hod.get(hour_of(i)).copied().unwrap_or(0)] += 1;
                 }
+                let folder = folder_of(subj);
                 let ag = agents
-                    .entry((subj.program.clone(), subj.project.clone()))
+                    .entry((subj.program.clone(), folder.clone()))
                     .or_insert_with(|| AgentRow {
                         tool: subj.program.clone(),
                         name: subj.app_name.clone(),
-                        project: subj.project.clone(),
+                        project: folder,
                         ..Default::default()
                     });
                 ag.busy += secs;
@@ -1774,7 +1829,7 @@ fn store_rollups(conn: &Connection, hash: &str, rows: &[(String, String)]) -> Re
 }
 
 /// Bump when DayRollup or the classification changes shape.
-const ROLLUP_SCHEMA: u32 = 6;
+const ROLLUP_SCHEMA: u32 = 7;
 
 /// Hash of everything that changes how a day is classified (for the rollup cache). The app
 /// version is part of it: a new release may count differently, so it starts a fresh cache.
@@ -1982,6 +2037,43 @@ mod tests {
                 .as_deref(),
             Some("Notebook")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_left_out_folder_is_left_out_with_everything_inside() {
+        let dir = std::env::temp_dir().join(format!("at-leftout-{}", std::process::id()));
+        let parent = dir.join("p");
+        std::fs::create_dir_all(parent.join("site/.git")).unwrap();
+        std::fs::create_dir_all(parent.join("site/src")).unwrap();
+        std::fs::create_dir_all(dir.join("lone/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("lone/web")).unwrap();
+        std::fs::create_dir_all(parent.join("app/.git")).unwrap();
+        let p = |x: &std::path::Path| x.to_string_lossy().into_owned();
+        let cfg = crate::config::Projects {
+            folders: vec![p(&parent)],
+            ignore: vec![
+                "~".into(),
+                p(&parent.join("site")),
+                p(&dir.join("lone")),
+                p(&dir),
+            ],
+            ..Default::default()
+        };
+        let rules = ProjectRules::new(&cfg);
+        let name = |x: std::path::PathBuf| rules.of_path(&p(&x)).map(|x| x.1);
+        // A git repository chosen as "not a project": itself and everything in it.
+        assert_eq!(name(parent.join("site")), None);
+        assert_eq!(name(parent.join("site/src")), None);
+        assert_eq!(name(dir.join("lone/web")), None);
+        assert!(left_out(&cfg, &p(&dir.join("lone/web"))));
+        // Its name in an editor's title doesn't make it one either.
+        assert_eq!(rules.of_name("site"), None);
+        assert_eq!(rules.of_name("app").map(|x| x.1).as_deref(), Some("app"));
+        // Home, and a folder holding the project folders, leave out only themselves.
+        assert_eq!(name(parent.join("app")).as_deref(), Some("app"));
+        assert!(!left_out(&cfg, &p(&parent.join("app"))));
+        assert!(left_out(&cfg, &p(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1371,7 +1371,10 @@ fn suggested_folders(
         if out.len() >= 20 {
             break;
         }
-        if report::counts_as_project(projects, &path) || home_folder(&path, home).is_err() {
+        if report::counts_as_project(projects, &path)
+            || report::left_out(projects, &path)
+            || home_folder(&path, home).is_err()
+        {
             continue;
         }
         out.push(json!({"path": path, "secs": ms / 1000}));
