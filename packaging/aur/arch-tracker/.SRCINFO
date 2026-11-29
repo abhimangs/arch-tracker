@@ -5,6 +5,7 @@ pkgbase = arch-tracker
 	url = https://github.com/abhimangs/arch-tracker
 	install = arch-tracker.install
 	arch = x86_64
+	arch = aarch64
 	license = MIT
 	makedepends = cargo
 	depends = sqlite

@@ -12,12 +12,14 @@ url=https://github.com/abhimangs/arch-tracker
 sum() { curl -fsSL "$1" | sha256sum | cut -d' ' -f1; }
 src=$(sum "$url/archive/v$v.tar.gz")
 bin=$(sum "$url/releases/download/v$v/arch-tracker-$v-x86_64-linux.tar.gz")
+arm=$(sum "$url/releases/download/v$v/arch-tracker-$v-aarch64-linux.tar.gz")
 for p in arch-tracker arch-tracker-bin; do
   f="$aur/$p/PKGBUILD"
   sed -i -e "s/^pkgver=.*/pkgver=$v/" -e "s/^pkgrel=.*/pkgrel=1/" "$f"
   case $p in
   arch-tracker) sed -i "s/^sha256sums=.*/sha256sums=('$src')/" "$f" ;;
-  *) sed -i "s/^sha256sums=.*/sha256sums=('$bin')/" "$f" ;;
+  *) sed -i -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$bin')/" \
+       -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('$arm')/" "$f" ;;
   esac
   cp "$root/packaging/arch-tracker.install" "$aur/$p/"
   (cd "$aur/$p" && makepkg --printsrcinfo >.SRCINFO)

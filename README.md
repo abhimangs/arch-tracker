@@ -164,14 +164,14 @@ Screenshots use made-up data (`arch-tracker demo`) in the OLED theme; `node scri
 
 ## Install
 
-Requires Arch Linux (or a derivative) with KDE Plasma 6, GNOME 45 to 51, Hyprland or Sway on
-Wayland (see [GNOME](#gnome) and [Hyprland and Sway](#hyprland-and-sway) for what differs there).
+Requires Arch Linux (or a derivative) on x86_64 or aarch64 (ARM64), with KDE Plasma 6, GNOME
+45 to 51, Hyprland or Sway on Wayland (see [GNOME](#gnome) and [Hyprland and Sway](#hyprland-and-sway) for what differs there).
 
-**From a release:** download `arch-tracker-<version>-1-x86_64.pkg.tar.zst` from
-[Releases](https://github.com/abhimangs/arch-tracker/releases) and install it:
+**From a release:** download `arch-tracker-<version>-1-x86_64.pkg.tar.zst` (or `-1-aarch64.pkg.tar.zst` on
+ARM64) from [Releases](https://github.com/abhimangs/arch-tracker/releases) and install it:
 
 ```sh
-sudo pacman -U arch-tracker-*-x86_64.pkg.tar.zst
+sudo pacman -U arch-tracker-*-"$(uname -m)".pkg.tar.zst
 ```
 
 **From source:**
@@ -264,6 +264,43 @@ kitty is read exactly when remote control is on. Add to `kitty.conf`:
 allow_remote_control socket-only
 listen_on unix:/tmp/kitty.sock
 ```
+
+### Nix
+
+The flake builds the same files as the Arch package (the binary, the systemd user unit, the browser
+bridge, the GNOME extension and the man page) for x86_64 and aarch64 Linux:
+
+```sh
+nix build github:abhimangs/arch-tracker       # result/bin/arch-tracker
+nix run github:abhimangs/arch-tracker -- doctor
+nix develop github:abhimangs/arch-tracker     # cargo, clippy and rustfmt
+```
+
+On NixOS, add the package and a user unit to your configuration (the unit does what the Arch one does):
+
+```nix
+{ inputs, pkgs, ... }:
+let
+  arch-tracker = inputs.arch-tracker.packages.${pkgs.system}.default;
+in {
+  environment.systemPackages = [ arch-tracker ];
+  systemd.user.services.arch-tracker = {
+    description = "arch-tracker screen-time and activity tracker";
+    partOf = [ "graphical-session.target" ];
+    after = [ "graphical-session.target" ];
+    wantedBy = [ "graphical-session.target" ];
+    serviceConfig = {
+      Type = "notify";
+      ExecStart = "${arch-tracker}/bin/arch-tracker daemon";
+      Restart = "on-failure";
+      RestartSec = 5;
+      Nice = 10;
+    };
+  };
+}
+```
+
+The browser steps are the same: run `arch-tracker setup` as your own user.
 
 ## Commands
 

@@ -36,6 +36,8 @@ All notable changes to this project are documented here. The format follows
 - A locked screen on Hyprland, Sway and other desktops whose lock screens tell nobody (hyprlock,
   swaylock, gtklock, waylock): a running one now counts as locked, not idle, and the unlock is
   noticed the moment it ends.
+- Arm64 (aarch64) Arch Linux: the packages build for ARM64 as well as x86_64, and CI builds and
+  tests on an arm64 runner.
 - Codex sessions on the overlay, with the same ranking, numbers, list and notices as Claude's: from
   what Codex's own background server says of each conversation (working, waiting for your approval
   or answer, done, stopped on an error, out of its plan's limit), over its local socket, read-only.
