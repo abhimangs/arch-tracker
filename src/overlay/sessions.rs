@@ -10,18 +10,35 @@ use std::collections::BTreeMap;
 /// report comes in: Claude Code is idle for a few milliseconds in between).
 const RESUME_MS: i64 = 1000;
 
-/// What a session is doing. Ordered by urgency: in one-logo mode the most urgent one shows.
+/// What a session is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// Open, between turns (Clawd sleeps).
     Idle,
+    /// Its turn ran into the usage limit: it waits for the limit to reset.
+    Limit,
     /// Finished its turn and you haven't looked yet (Clawd celebrates).
     Done,
     /// Working on your prompt (Clawd builds).
     Working,
     /// Waiting for you: a permission, an answer, a dialog (the beacon).
     Waiting,
+}
+
+impl State {
+    /// How much a session in this state wants you, for the one Clawd to show and the order of
+    /// the list on hover: needs you, then done, then working, then waiting for the usage
+    /// limit, then asleep.
+    pub fn urgency(self) -> u8 {
+        match self {
+            State::Idle => 0,
+            State::Limit => 1,
+            State::Working => 2,
+            State::Done => 3,
+            State::Waiting => 4,
+        }
+    }
 }
 
 /// Why a session waits for you.
@@ -92,6 +109,8 @@ pub struct Session {
     /// The turn a "done" ended, while it could still go on (see RESUME_MS).
     #[serde(skip)]
     resumable: Option<(i64, Option<i64>)>,
+    /// When the usage limit it waits for resets (ms).
+    pub limit_until: Option<i64>,
 }
 
 impl Session {
@@ -108,6 +127,7 @@ impl Session {
             session_id: String::new(),
             status_at: None,
             resumable: None,
+            limit_until: None,
         }
     }
 
@@ -118,6 +138,9 @@ impl Session {
         if state != self.state {
             self.since = now;
             self.resumable = None;
+            if state != State::Limit {
+                self.limit_until = None;
+            }
         }
         if state == State::Idle {
             self.turn_since = None;
@@ -218,6 +241,42 @@ impl Table {
         a
     }
 
+    /// The session's last turn ran into the usage limit, which resets at `until` (ms): it
+    /// waits for that, unless it is at work again.
+    pub fn limited(&mut self, pid: u32, until: i64, now: i64) -> bool {
+        match self.sessions.get_mut(&pid) {
+            Some(s)
+                if matches!(s.state, State::Done | State::Idle | State::Limit) && until > now =>
+            {
+                let changed = s.set(State::Limit, None, now) || s.limit_until != Some(until);
+                s.limit_until = Some(until);
+                s.resumable = None;
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    /// Sessions whose usage limit has reset go back to sleep.
+    pub fn limits_over(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        for s in self.sessions.values_mut() {
+            if s.state == State::Limit && s.limit_until.is_none_or(|u| u <= now) {
+                changed |= s.set(State::Idle, None, now);
+            }
+        }
+        changed
+    }
+
+    /// When the next usage limit resets (ms).
+    pub fn next_limit_end(&self) -> Option<i64> {
+        self.sessions
+            .values()
+            .filter(|s| s.state == State::Limit)
+            .filter_map(|s| s.limit_until)
+            .min()
+    }
+
     /// The session ended: its file went away, or its process did.
     pub fn ended(&mut self, pid: u32) -> bool {
         self.sessions.remove(&pid).is_some()
@@ -259,7 +318,8 @@ impl Table {
         let at = s.status_at.unwrap_or(0);
         let moved = at > was.status_at;
         s.since = match was.state {
-            State::Idle if !moved => return false,
+            // A limit still on shows again from the transcript (see Table::limited).
+            State::Idle | State::Limit if !moved => return false,
             State::Done if !moved => was.since,
             _ => at.max(was.since),
         };
@@ -286,7 +346,7 @@ impl Table {
     pub fn top(&self) -> Option<&Session> {
         self.sessions
             .values()
-            .max_by(|a, b| a.state.cmp(&b.state).then(b.since.cmp(&a.since)))
+            .max_by(|a, b| (a.state.urgency().cmp(&b.state.urgency())).then(b.since.cmp(&a.since)))
     }
 }
 
@@ -308,6 +368,51 @@ mod tests {
     fn state(t: &Table, pid: u32) -> (State, Option<Need>) {
         let s = &t.sessions[&pid];
         (s.state, s.need)
+    }
+
+    #[test]
+    fn the_most_urgent_session_shows_the_longest_waiting_first() {
+        let mut t = Table::default();
+        t.apply(&rec(1, "idle", None), 0);
+        t.apply(&rec(2, "busy", None), 0);
+        t.apply(&rec(3, "busy", None), 0);
+        t.apply(&rec(3, "idle", None), 10);
+        // Done beats working, working beats asleep.
+        assert_eq!(t.top().unwrap().pid, 3);
+        t.apply(&rec(4, "busy", None), 0);
+        t.apply(&rec(4, "waiting", Some("permission prompt")), 20);
+        assert_eq!(t.top().unwrap().pid, 4);
+        t.apply(&rec(5, "busy", None), 0);
+        t.apply(&rec(5, "waiting", Some("permission prompt")), 15);
+        // Both need you: the one waiting longest.
+        assert_eq!(t.top().unwrap().pid, 5);
+        assert!(State::Limit.urgency() > State::Idle.urgency());
+        assert!(State::Limit.urgency() < State::Working.urgency());
+    }
+
+    #[test]
+    fn a_turn_that_runs_into_the_usage_limit_waits_for_it() {
+        let mut t = Table::default();
+        t.apply(&rec(5, "busy", None), 0);
+        t.apply(&rec(5, "idle", None), 1000);
+        assert_eq!(state(&t, 5).0, State::Done);
+        assert!(t.limited(5, 60_000, 1001));
+        assert_eq!(state(&t, 5).0, State::Limit);
+        assert_eq!(t.next_limit_end(), Some(60_000));
+        // Looking at it doesn't end the wait; the reset does.
+        assert!(!t.looking_at(5, 2000));
+        assert!(!t.limits_over(59_999));
+        assert!(t.limits_over(60_000));
+        assert_eq!(state(&t, 5).0, State::Idle);
+        // At work again (it went on after the reset): working, the limit forgotten.
+        t.limited(5, 90_000, 61_000);
+        t.apply(&rec(5, "busy", None), 62_000);
+        assert_eq!(state(&t, 5).0, State::Working);
+        assert_eq!(t.sessions[&5].limit_until, None);
+        assert!(!t.limited(5, 90_000, 63_000));
+        // A reset time already past is no wait.
+        t.apply(&rec(5, "idle", None), 64_000);
+        assert!(!t.limited(5, 63_000, 64_001));
     }
 
     /// The sequences recorded from a real Claude Code 2.1.332 session.

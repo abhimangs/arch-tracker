@@ -18,6 +18,8 @@ pub mod agents;
 pub mod anim;
 pub mod draw;
 pub mod font;
+mod limit;
+pub mod pictures;
 pub mod sessions;
 pub mod window;
 
@@ -37,6 +39,8 @@ const SEEN_DONE: Duration = Duration::from_millis(2500);
 /// The longest the compositor's events wait for the next frame while the pointer is elsewhere
 /// (how late a pointer coming onto Clawd can be noticed).
 const BATCH_MAX: Duration = Duration::from_millis(250);
+/// A turn's end is looked at again this long after, for the usage limit's note.
+const LIMIT_RECHECK: Duration = Duration::from_millis(600);
 /// Clawd's height limits and the change per wheel notch, in pixels.
 pub const SIZE_MIN: u32 = 24;
 pub const SIZE_MAX: u32 = 256;
@@ -54,6 +58,7 @@ pub struct Settings {
     pub size: u32,
     pub labels: Labels,
     pub fps: u32,
+    pub pictures: crate::config::Pictures,
 }
 
 impl Settings {
@@ -68,6 +73,7 @@ impl Settings {
                 _ => Labels::Hover,
             },
             fps: c.fps,
+            pictures: c.pictures.clone(),
         }
     }
 }
@@ -238,6 +244,8 @@ struct Runtime {
     /// Where the surface was last told to hang (the saved place kept on screen, or where a
     /// drag has Clawd now).
     shown_place: Option<Place>,
+    /// Sessions whose transcript is looked at again for the usage limit, and when.
+    limit_checks: HashMap<u32, Instant>,
     out: UnboundedSender<Out>,
     dirty: bool,
 }
@@ -390,6 +398,7 @@ impl Runtime {
             ended: HashMap::new(),
             next_frame: None,
             shown_place: None,
+            limit_checks: HashMap::new(),
             out,
             dirty: true,
         };
@@ -466,6 +475,7 @@ impl Runtime {
             if self.agents.prune(now_ms()) {
                 self.dirty = true;
             }
+            self.limits();
             if (ready(2) || batch)
                 && let Some(w) = &mut self.win
                 && let Err(e) = w.read()
@@ -511,8 +521,14 @@ impl Runtime {
             .agents
             .next_gone()
             .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 60_000) as u64));
+        let limit_end = self
+            .table
+            .next_limit_end()
+            .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 3_600_000) as u64));
         for d in [
             frame,
+            limit_end,
+            self.limit_checks.values().min().copied(),
             self.retry_at,
             self.seen_at.values().min().copied(),
             gone,
@@ -531,6 +547,32 @@ impl Runtime {
                 .as_micros()
                 .div_ceil(1000)
                 .min(60_000) as i32,
+        }
+    }
+
+    /// Due looks at transcripts for the usage limit, and limits that have reset.
+    fn limits(&mut self) {
+        let now = now_ms();
+        let due: Vec<u32> = self
+            .limit_checks
+            .iter()
+            .filter(|(_, at)| **at <= Instant::now())
+            .map(|(p, _)| *p)
+            .collect();
+        for pid in due {
+            self.limit_checks.remove(&pid);
+            if self
+                .table
+                .sessions
+                .get(&pid)
+                .is_some_and(|s| matches!(s.state, State::Done | State::Idle))
+                && self.check_limit(pid, now)
+            {
+                self.dirty = true;
+            }
+        }
+        if self.table.limits_over(now) {
+            self.dirty = true;
         }
     }
 
@@ -557,6 +599,9 @@ impl Runtime {
                         && let Some(a) = &mut self.art
                     {
                         a.trim();
+                    }
+                    if let Some(a) = &mut self.art {
+                        a.set_pictures(&s.pictures);
                     }
                     self.settings = s;
                     self.status.enabled = self.settings.enabled;
@@ -712,6 +757,13 @@ impl Runtime {
         {
             a.changed |= self.agents.track(&r, root, live, now);
         }
+        // A turn that ended on the usage limit waits for it to reset. Looked at again shortly,
+        // in case the transcript's note comes after the status.
+        if r.status.as_deref() == Some("idle") {
+            a.changed |= self.check_limit(r.pid, now);
+            self.limit_checks
+                .insert(r.pid, Instant::now() + LIMIT_RECHECK);
+        }
         self.status.updates += 1;
         self.status.last_update_ms = now;
         if live && let Some(at) = r.updated_at.or(r.status_updated_at) {
@@ -730,6 +782,17 @@ impl Runtime {
             {
                 self.seen_at.insert(r.pid, Instant::now() + SEEN_DONE);
             }
+        }
+    }
+
+    /// Whether the session's last turn ran into the usage limit (from its transcript's end).
+    fn check_limit(&mut self, pid: u32, now: i64) -> bool {
+        match self.agents.transcript(pid) {
+            Some(t) => match limit::resets_at(&t, now) {
+                Some(until) => self.table.limited(pid, until, now),
+                None => false,
+            },
+            None => false,
         }
     }
 
@@ -756,6 +819,7 @@ impl Runtime {
         self.agents.forget(pid);
         self.order.retain(|p| *p != pid);
         self.seen_at.remove(&pid);
+        self.limit_checks.remove(&pid);
         self.pidfds.remove(&pid);
         self.ended.insert(pid, Instant::now());
         self.dirty = true;
@@ -866,6 +930,7 @@ impl Runtime {
                 .crew(s.pid)
                 .map(|c| c.shown())
                 .unwrap_or_default(),
+            limit_until: s.limit_until,
         };
         if self.settings.stacked {
             self.order
@@ -1071,7 +1136,8 @@ impl Runtime {
             // drawn as soon as it has (see stalled).
             return;
         }
-        let art = self.art.get_or_insert_with(Art::new);
+        let pictures = &self.settings.pictures;
+        let art = self.art.get_or_insert_with(|| Art::new(pictures));
         let hover = if self.drag.is_some() {
             None
         } else {

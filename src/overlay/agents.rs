@@ -267,6 +267,13 @@ impl Watcher {
     }
 
     /// The agents of a session, if any are on screen.
+    /// The session's transcript: in its project folder once found, else where it usually is.
+    pub fn transcript(&self, pid: u32) -> Option<PathBuf> {
+        let t = self.sessions.get(&pid)?;
+        let dir = t.project.clone().unwrap_or_else(|| t.root.join(&t.key));
+        Some(dir.join(format!("{}.jsonl", t.sid)))
+    }
+
     pub fn crew(&self, pid: u32) -> Option<&Crew> {
         self.sessions.get(&pid).map(|t| &t.crew)
     }

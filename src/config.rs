@@ -162,8 +162,10 @@ pub struct Overlay {
     pub size: u32,
     /// The label with the project and what it does: "hover", "always" or "never".
     pub labels: String,
-    /// Frames per second while animating (a sleeping Clawd uses half).
+    /// Frames per second while animating (asleep or waiting for the usage limit, a third).
     pub fps: u32,
+    /// The picture each state plays.
+    pub pictures: Pictures,
 }
 
 impl Default for Overlay {
@@ -174,7 +176,55 @@ impl Default for Overlay {
             size: 64,
             labels: "hover".into(),
             fps: 30,
+            pictures: Pictures::default(),
         }
+    }
+}
+
+/// Which of Clawd's pictures (assets/clawd, named without "clawd-" and ".svg") each state
+/// plays.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Pictures {
+    pub working: String,
+    /// Needs you.
+    pub waiting: String,
+    pub done: String,
+    /// Asleep.
+    pub idle: String,
+    /// Waiting for the usage limit to reset.
+    pub limit: String,
+    /// A subagent at work, and one that finished.
+    pub agent: String,
+    pub agent_done: String,
+}
+
+impl Default for Pictures {
+    fn default() -> Self {
+        Pictures {
+            working: "working-building".into(),
+            waiting: "working-beacon".into(),
+            done: "celebrating".into(),
+            idle: "sleeping".into(),
+            limit: "working-rollback".into(),
+            agent: "working-building".into(),
+            agent_done: "celebrating".into(),
+        }
+    }
+}
+
+impl Pictures {
+    /// (setting, picture) for each state.
+    pub fn each_mut(&mut self) -> [(&'static str, &mut String); 7] {
+        [
+            ("overlay.pictures.working", &mut self.working),
+            ("overlay.pictures.waiting", &mut self.waiting),
+            ("overlay.pictures.done", &mut self.done),
+            ("overlay.pictures.idle", &mut self.idle),
+            ("overlay.pictures.limit", &mut self.limit),
+            ("overlay.pictures.agent", &mut self.agent),
+            ("overlay.pictures.agent_done", &mut self.agent_done),
+        ]
     }
 }
 
@@ -1008,6 +1058,19 @@ impl Config {
         ag.busy_child_cpu_percent =
             finite_or(ag.busy_child_cpu_percent, d.busy_child_cpu_percent).clamp(0.1, 1600.0);
         ag.busy_write_bytes = ag.busy_write_bytes.min(10_000_000);
+        // A picture that doesn't exist (a typo, one gone in an update) plays the usual one.
+        let mut fallback = Pictures::default();
+        for ((_, v), (_, d)) in self
+            .overlay
+            .pictures
+            .each_mut()
+            .into_iter()
+            .zip(fallback.each_mut())
+        {
+            if !crate::overlay::pictures::exists(v) {
+                *v = d.clone();
+            }
+        }
         if self.dashboard.port < 1024 {
             self.dashboard.port = 7600;
         }
@@ -1160,6 +1223,11 @@ impl Config {
             return Err(invalid("overlay.labels", "Choose hover, always or never."));
         }
         whole("overlay.size", o.size as u64, 24, 256, "Clawd's size (px)")?;
+        for (k, v) in o.pictures.clone().each_mut() {
+            if !crate::overlay::pictures::exists(v) {
+                return Err(invalid(k, "Choose one of Clawd's pictures."));
+            }
+        }
         whole("overlay.fps", o.fps as u64, 5, 60, "Frames per second")?;
         whole(
             "general.keep_days",

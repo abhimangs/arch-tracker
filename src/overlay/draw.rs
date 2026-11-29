@@ -5,6 +5,7 @@ use super::agents::{Agent, CELEBRATE_MS, End, FADE_MS};
 use super::anim::{Area, Doc, Scratch};
 use super::font::Font;
 use super::sessions::{Need, State};
+use crate::config::Pictures;
 use std::collections::HashMap;
 use tiny_skia::{
     FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform,
@@ -19,19 +20,34 @@ pub const AREA: Area = Area {
     h: 23.0,
 };
 
-const PICTURES: [&str; 4] = [
-    include_str!("../../assets/clawd/clawd-sleeping.svg"),
-    include_str!("../../assets/clawd/clawd-celebrating.svg"),
-    include_str!("../../assets/clawd/clawd-working-building.svg"),
-    include_str!("../../assets/clawd/clawd-working-beacon.svg"),
-];
+/// Which picture a sprite plays: a session's, by its state, or a subagent's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Session(State),
+    Agent,
+    AgentDone,
+}
 
-fn picture(state: State) -> usize {
-    match state {
-        State::Idle => 0,
-        State::Done => 1,
-        State::Working => 2,
-        State::Waiting => 3,
+impl Role {
+    /// The state whose frame rate it moves at.
+    fn pace(self) -> State {
+        match self {
+            Role::Session(s) => s,
+            Role::Agent => State::Working,
+            Role::AgentDone => State::Done,
+        }
+    }
+
+    fn picture(self, p: &Pictures) -> &str {
+        match self {
+            Role::Session(State::Working) => &p.working,
+            Role::Session(State::Waiting) => &p.waiting,
+            Role::Session(State::Done) => &p.done,
+            Role::Session(State::Idle) => &p.idle,
+            Role::Session(State::Limit) => &p.limit,
+            Role::Agent => &p.agent,
+            Role::AgentDone => &p.agent_done,
+        }
     }
 }
 
@@ -68,6 +84,8 @@ pub struct Cell {
     pub count: usize,
     /// Its subagents on screen, in the order they started.
     pub minis: Vec<Agent>,
+    /// When the usage limit it waits for resets (ms).
+    pub limit_until: Option<i64>,
 }
 
 /// What is under the pointer in a cell.
@@ -270,6 +288,10 @@ fn close_size(cell_h: u32) -> u32 {
 pub fn label(c: &Cell, now: i64) -> String {
     let what = match (c.state, c.need) {
         (State::Idle, _) => "idle".to_string(),
+        (State::Limit, _) => match c.limit_until {
+            Some(u) => format!("usage limit · resets in {}", ago(u - now)),
+            None => "usage limit".into(),
+        },
         (State::Done, _) => format!("done {}", ago(now - c.since)),
         (State::Working, _) => format!("working {}", ago(now - c.turn_since.unwrap_or(c.since))),
         (State::Waiting, Some(Need::Permission)) => "needs your permission".into(),
@@ -323,7 +345,10 @@ fn ago(ms: i64) -> String {
 
 /// The pictures, their cached frames and the font.
 pub struct Art {
+    /// The pictures played so far, parsed once; `index` finds them by name.
     docs: Vec<Doc>,
+    index: HashMap<String, usize>,
+    pictures: Pictures,
     /// (picture, width, height, frame) -> pixels, for pictures that loop within a second or two.
     cache: HashMap<(usize, u32, u32, u32), Pixmap>,
     cache_bytes: usize,
@@ -335,19 +360,45 @@ pub struct Art {
 const CACHE_MAX: usize = 4 << 20;
 
 impl Art {
-    pub fn new() -> Art {
-        let docs = PICTURES
-            .iter()
-            .map(|s| Doc::parse(s).expect("the built-in pictures parse"))
-            .collect();
+    pub fn new(pictures: &Pictures) -> Art {
         Art {
-            docs,
+            docs: vec![],
+            index: HashMap::new(),
+            pictures: pictures.clone(),
             cache: HashMap::new(),
             cache_bytes: 0,
             scratch: Scratch::default(),
             sprite: None,
             font: None,
         }
+    }
+
+    /// Plays these pictures from now on.
+    pub fn set_pictures(&mut self, p: &Pictures) {
+        if *p != self.pictures {
+            self.pictures = p.clone();
+            self.docs.clear();
+            self.index.clear();
+            self.cache.clear();
+            self.cache_bytes = 0;
+        }
+    }
+
+    /// The picture a role plays, parsed the first time (the usual one if it can't be).
+    fn doc(&mut self, role: Role) -> Option<usize> {
+        let want = role.picture(&self.pictures).to_string();
+        let usual = role.picture(&Pictures::default()).to_string();
+        for name in [want, usual] {
+            if let Some(i) = self.index.get(&name) {
+                return Some(*i);
+            }
+            if let Some(d) = super::pictures::svg(&name).and_then(|s| Doc::parse(&s).ok()) {
+                self.docs.push(d);
+                self.index.insert(name, self.docs.len() - 1);
+                return Some(self.docs.len() - 1);
+            }
+        }
+        None
     }
 
     fn font(&mut self) -> Option<&Font> {
@@ -359,7 +410,7 @@ impl Art {
     pub fn fps(state: State, fps: u32) -> u32 {
         let fps = fps.clamp(5, 60);
         match state {
-            State::Idle => (fps / 3).max(5),
+            State::Idle | State::Limit => (fps / 3).max(5),
             State::Waiting => (fps * 2 / 3).max(5),
             _ => fps,
         }
@@ -386,16 +437,24 @@ impl Art {
             );
             let px = (x as f32 * scale).round() as i32;
             let py = (y as f32 * scale).round() as i32;
-            self.sprite(c.state, c.since, pw, ph, fps, now, |sprite| {
-                pm.draw_pixmap(
-                    px,
-                    py,
-                    sprite.as_ref(),
-                    &PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
-            });
+            self.sprite(
+                Role::Session(c.state),
+                c.since,
+                pw,
+                ph,
+                fps,
+                now,
+                |sprite| {
+                    pm.draw_pixmap(
+                        px,
+                        py,
+                        sprite.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                },
+            );
             self.minis(pm, scale, geo, i, c, fps, now);
             if c.count > 1 {
                 self.badge(pm, scale, (x, y), h, c.count);
@@ -456,10 +515,10 @@ impl Art {
             let x = from.0 + (sx as f32 - from.0) * e + sw as f32 * (1.0 - grow) / 2.0;
             let y = from.1 + (sy as f32 - from.1) * e + sh as f32 * (1.0 - grow) / 2.0;
             let fade = |ms: i64| 1.0 - (ms as f32 / FADE_MS as f32).clamp(0.0, 1.0);
-            let (state, since, alpha) = match a.end {
-                Some((End::Finished, at)) => (State::Done, at, fade(now - at - CELEBRATE_MS)),
-                Some((End::Stopped, at)) => (State::Working, a.since, fade(now - at)),
-                None => (State::Working, a.since, 1.0),
+            let (role, since, alpha) = match a.end {
+                Some((End::Finished, at)) => (Role::AgentDone, at, fade(now - at - CELEBRATE_MS)),
+                Some((End::Stopped, at)) => (Role::Agent, a.since, fade(now - at)),
+                None => (Role::Agent, a.since, 1.0),
             };
             let alpha = alpha * (0.2 + 0.8 * e);
             if alpha <= 0.0 {
@@ -475,7 +534,7 @@ impl Art {
                 ..Default::default()
             };
             let (tx, ty) = ((x * scale).round(), (y * scale).round());
-            self.sprite(state, since, pw, ph, fps, now, |sprite| {
+            self.sprite(role, since, pw, ph, fps, now, |sprite| {
                 if e < 1.0 {
                     let at = Transform::from_row(grow, 0.0, 0.0, grow, tx, ty);
                     pm.draw_pixmap(0, 0, sprite.as_ref(), &paint, at, None);
@@ -534,7 +593,7 @@ impl Art {
     #[allow(clippy::too_many_arguments)]
     fn sprite(
         &mut self,
-        state: State,
+        role: Role,
         since: i64,
         w: u32,
         h: u32,
@@ -542,7 +601,10 @@ impl Art {
         now: i64,
         use_it: impl FnOnce(&Pixmap),
     ) {
-        let pic = picture(state);
+        let Some(pic) = self.doc(role) else {
+            return;
+        };
+        let state = role.pace();
         let doc = &self.docs[pic];
         let t = (now - since).max(0) as f64 + doc.warmup_ms() as f64;
         let fps = Art::fps(state, fps).max(1);
@@ -757,6 +819,7 @@ mod tests {
             project: "demo".into(),
             count: 1,
             minis: vec![],
+            limit_until: None,
         }
     }
 
@@ -898,7 +961,7 @@ mod tests {
 
     #[test]
     fn subagents_come_out_work_celebrate_and_fade() {
-        let mut art = Art::new();
+        let mut art = Art::new(&Pictures::default());
         let g = Geometry::new(64, &[4], Labels::Never, false, false);
         let (w, h) = g.size();
         let mut c = cell(State::Working);
@@ -969,7 +1032,7 @@ mod tests {
 
     #[test]
     fn every_state_draws_and_loops_come_from_the_cache() {
-        let mut art = Art::new();
+        let mut art = Art::new(&Pictures::default());
         let g = Geometry::new(64, &[0], Labels::Never, false, false);
         let (w, h) = g.size();
         for state in [State::Idle, State::Working, State::Waiting, State::Done] {
@@ -1012,7 +1075,7 @@ mod tests {
     fn render_overlay() {
         let dir = std::path::PathBuf::from(std::env::var("AT_FRAMES").unwrap());
         std::fs::create_dir_all(&dir).unwrap();
-        let mut art = Art::new();
+        let mut art = Art::new(&Pictures::default());
         let working = |n: usize| {
             (0..n)
                 .map(|i| agent(&format!("{i}"), 0, None))
@@ -1081,7 +1144,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_paint() {
-        let mut art = Art::new();
+        let mut art = Art::new(&Pictures::default());
         let g = Geometry::new(64, &[0], Labels::Never, false, false);
         let (w, h) = g.size();
         let mut p = Pixmap::new(w, h).unwrap();

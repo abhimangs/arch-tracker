@@ -163,6 +163,8 @@ fn router(ctx: Ctx) -> Router {
         .route("/api/recompute", post(api_recompute))
         .route("/api/notify-test", post(api_notify_test))
         .route("/api/overlay", post(api_overlay))
+        .route("/api/clawd", get(api_clawd))
+        .route("/clawd/{file}", get(clawd_picture))
         .route("/api/folders", get(api_folders))
         .route("/api/resume", post(api_resume))
         .route("/api/export", get(api_export))
@@ -473,6 +475,35 @@ async fn asset(Path(file): Path<String>) -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         f.data.into_owned(),
+    )
+        .into_response()
+}
+
+/// Clawd's pictures, by name.
+async fn api_clawd() -> Response {
+    Json(json!({ "pictures": crate::overlay::pictures::names() })).into_response()
+}
+
+/// One of Clawd's pictures ("<name>.svg"), for the dashboard's previews. Static and built in;
+/// the headers keep it inert even when opened on its own.
+async fn clawd_picture(Path(file): Path<String>) -> Response {
+    let Some(svg) = file
+        .strip_suffix(".svg")
+        .and_then(crate::overlay::pictures::svg)
+    else {
+        return err(StatusCode::NOT_FOUND, "not found");
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        svg,
     )
         .into_response()
 }

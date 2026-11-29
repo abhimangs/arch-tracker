@@ -1,11 +1,12 @@
 //! A small player for animated SVG pictures: the subset Clawd's pictures (clawd-pet) use, with
 //! CSS keyframe animations evaluated at any moment and drawn with tiny-skia.
 //!
-//! Elements: svg (viewBox), g, defs, use, rect, circle, ellipse, line, polygon, polyline and
-//! path (arcs drawn as straight lines). Styles: <style> rules with type, class and id selectors
-//! (compound selectors and lists), inline style and presentation attributes. Animated, with any
-//! timing function, delay, iteration count, direction and fill mode: transform (with
-//! transform-origin), opacity, fill, stroke, fill-opacity, stroke-opacity, stroke-width and r.
+//! Elements: svg (viewBox), g, defs, use, rect, circle, ellipse, line, polygon, polyline, path
+//! (arcs drawn as straight lines), one-line text and clip-path (its shapes). Styles: <style> rules
+//! with type, class and id selectors (compound selectors and lists), inline style and presentation
+//! attributes. Animated, with any timing function, delay, iteration count, direction and fill mode:
+//! transform (with transform-origin, in the viewBox or the element's own box), opacity, fill,
+//! stroke, fill-opacity, stroke-opacity, stroke-width, r, width and height.
 //! Anything else is ignored, never an error.
 
 use anyhow::{Context, Result, bail};
@@ -27,6 +28,16 @@ pub struct Rgba {
 enum Fill {
     None,
     Color(Rgba),
+    /// The element's `color` (currentColor).
+    Current,
+}
+
+/// A paint with currentColor replaced by the element's color.
+fn resolved(f: Fill, color: Rgba) -> Fill {
+    match f {
+        Fill::Current => Fill::Color(color),
+        f => f,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,11 +126,18 @@ fn lerp_val(a: &Val, b: &Val, k: f32) -> Val {
         }
         (Val::Tf(x), Val::Tf(y)) => {
             // "none" interpolates as the identity of the other list's functions.
-            let (x, y) = match (x.is_empty(), y.is_empty()) {
+            let (mut x, mut y): (Vec<TFn>, Vec<TFn>) = match (x.is_empty(), y.is_empty()) {
                 (true, false) => (y.iter().map(|f| f.identity_like()).collect(), y.clone()),
                 (false, true) => (x.clone(), x.iter().map(|f| f.identity_like()).collect()),
                 _ => (x.clone(), y.clone()),
             };
+            // A shorter list goes on with the identities of the longer one's functions.
+            while x.len() < y.len() {
+                x.push(y[x.len()].identity_like());
+            }
+            while y.len() < x.len() {
+                y.push(x[y.len()].identity_like());
+            }
             if x.len() == y.len() && x.iter().zip(&y).all(|(a, b)| a.same_kind(*b)) {
                 Val::Tf(x.iter().zip(&y).map(|(a, b)| a.lerp(*b, k)).collect())
             } else if k < 0.5 {
@@ -203,6 +221,9 @@ fn paint(s: &str) -> Option<Fill> {
     if lower == "none" || lower == "transparent" {
         return Some(Fill::None);
     }
+    if lower == "currentcolor" {
+        return Some(Fill::Current);
+    }
     if let Some(h) = s.strip_prefix('#') {
         return hex(h).map(Fill::Color);
     }
@@ -232,7 +253,7 @@ fn paint(s: &str) -> Option<Fill> {
         return None;
     }
     let named = match lower.as_str() {
-        "black" | "currentcolor" => "000000",
+        "black" => "000000",
         "white" => "ffffff",
         "red" => "ff0000",
         "green" => "008000",
@@ -588,6 +609,8 @@ enum Prop {
     StrokeOpacity,
     StrokeWidth,
     R,
+    Width,
+    Height,
 }
 
 impl Prop {
@@ -601,6 +624,8 @@ impl Prop {
             "stroke-opacity" => Prop::StrokeOpacity,
             "stroke-width" => Prop::StrokeWidth,
             "r" => Prop::R,
+            "width" => Prop::Width,
+            "height" => Prop::Height,
             _ => return None,
         })
     }
@@ -725,7 +750,14 @@ fn strip_comments(s: &str) -> String {
     out
 }
 
-fn parse_css(css: &str, rules: &mut Vec<Rule>, keyframes: &mut HashMap<String, Vec<Frame>>) {
+/// Keyframes that use var() are also kept as text (`raw`), to be read again for each element
+/// with its custom properties.
+fn parse_css(
+    css: &str,
+    rules: &mut Vec<Rule>,
+    keyframes: &mut HashMap<String, Vec<Frame>>,
+    raw: &mut HashMap<String, String>,
+) {
     let css = strip_comments(css);
     let mut i = 0;
     while i < css.len() {
@@ -740,6 +772,9 @@ fn parse_css(css: &str, rules: &mut Vec<Rule>, keyframes: &mut HashMap<String, V
             .strip_prefix("@keyframes")
             .or_else(|| head.strip_prefix("@-webkit-keyframes"))
         {
+            if body.contains("var(") {
+                raw.insert(name.trim().to_string(), body.to_string());
+            }
             keyframes.insert(name.trim().to_string(), parse_keyframes(body));
         } else if head.starts_with('@') {
             continue;
@@ -837,6 +872,13 @@ enum Shape {
         ry: f32,
     },
     Path(tiny_skia::Path),
+    /// One line of text, its baseline starting at (x, y).
+    Text {
+        x: f32,
+        y: f32,
+        size: f32,
+        text: String,
+    },
 }
 
 /// Specified (not inherited) values: None means "not set here".
@@ -850,6 +892,13 @@ struct Specified {
     stroke_opacity: Option<f32>,
     stroke_width: Option<f32>,
     r: Option<f32>,
+    /// A rectangle's size, when animated.
+    width: Option<f32>,
+    height: Option<f32>,
+    /// What currentColor means here.
+    color: Option<Rgba>,
+    line_cap: Option<tiny_skia::LineCap>,
+    line_join: Option<tiny_skia::LineJoin>,
 }
 
 impl Specified {
@@ -863,6 +912,8 @@ impl Specified {
             (Prop::StrokeOpacity, Val::Num(n)) => self.stroke_opacity = Some(n.clamp(0.0, 1.0)),
             (Prop::StrokeWidth, Val::Num(n)) => self.stroke_width = Some(n.max(0.0)),
             (Prop::R, Val::Num(n)) => self.r = Some(n.max(0.0)),
+            (Prop::Width, Val::Num(n)) => self.width = Some(n.max(0.0)),
+            (Prop::Height, Val::Num(n)) => self.height = Some(n.max(0.0)),
             _ => {}
         }
     }
@@ -877,6 +928,8 @@ struct Node {
     offset: (f32, f32),
     anims: Vec<Anim>,
     children: Vec<Node>,
+    /// The shapes of its clip-path, in its own units.
+    clip: Option<Vec<Node>>,
 }
 
 /// The inherited values while drawing.
@@ -887,6 +940,9 @@ struct Ctx {
     fill_opacity: f32,
     stroke_opacity: f32,
     stroke_width: f32,
+    color: Rgba,
+    line_cap: tiny_skia::LineCap,
+    line_join: tiny_skia::LineJoin,
 }
 
 impl Default for Ctx {
@@ -902,6 +958,14 @@ impl Default for Ctx {
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             stroke_width: 1.0,
+            color: Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            line_cap: tiny_skia::LineCap::Butt,
+            line_join: tiny_skia::LineJoin::Miter,
         }
     }
 }
@@ -916,7 +980,6 @@ pub struct Area {
 }
 
 impl Area {
-    #[cfg(test)]
     fn union(self, o: Area) -> Area {
         let x = self.x.min(o.x);
         let y = self.y.min(o.y);
@@ -942,6 +1005,8 @@ pub struct Doc {
 #[derive(Default)]
 pub struct Scratch {
     layers: Vec<Pixmap>,
+    /// For text, loaded the first time a picture has some.
+    font: Option<Option<super::font::Font>>,
 }
 
 const MAX_DEPTH: usize = 32;
@@ -989,19 +1054,31 @@ impl Doc {
             });
         let mut rules = vec![];
         let mut keyframes = HashMap::new();
+        let mut raw_keyframes = HashMap::new();
         for n in root
             .descendants()
             .filter(|n| n.tag_name().name() == "style")
         {
             let text: String = n.children().filter_map(|c| c.text()).collect();
-            parse_css(&text, &mut rules, &mut keyframes);
+            parse_css(&text, &mut rules, &mut keyframes, &mut raw_keyframes);
         }
         let ids: HashMap<&str, roxmltree::Node> = root
             .descendants()
             .filter_map(|n| Some((n.attribute("id")?, n)))
             .collect();
-        let b = Builder { rules, ids, view };
-        let nodes = root.children().filter_map(|c| b.node(c, 0)).collect();
+        let b = Builder {
+            rules,
+            ids,
+            view,
+            raw_keyframes,
+            own_keyframes: std::cell::RefCell::new(HashMap::new()),
+        };
+        let vars = HashMap::new();
+        let nodes = root
+            .children()
+            .filter_map(|c| b.node(c, 0, &vars))
+            .collect();
+        keyframes.extend(b.own_keyframes.into_inner());
         Ok(Doc {
             view,
             nodes,
@@ -1101,13 +1178,24 @@ impl Doc {
                     self.node_bounds(c, t, ts, ctx, out, depth + 1);
                 }
             }
+            Shape::Text { x, y, size, text } => {
+                if let Some(p) = text_box(*x, *y, *size, text).and_then(|p| p.transform(ts)) {
+                    let b = p.bounds();
+                    let a = Area {
+                        x: b.left(),
+                        y: b.top(),
+                        w: b.width(),
+                        h: b.height(),
+                    };
+                    *out = Some(out.map_or(a, |o| o.union(a)));
+                }
+            }
             _ => {
-                let Some(path) = shape_path(&n.shape, v.r) else {
+                let Some(path) = shape_path(&n.shape, v.r, v.size) else {
                     return;
                 };
-                let filled = matches!(ctx.fill, Fill::Color(c) if c.a * ctx.fill_opacity > 0.02);
-                let stroked =
-                    matches!(ctx.stroke, Fill::Color(c) if c.a * ctx.stroke_opacity > 0.02);
+                let filled = matches!(resolved(ctx.fill, ctx.color), Fill::Color(c) if c.a * ctx.fill_opacity > 0.02);
+                let stroked = matches!(resolved(ctx.stroke, ctx.color), Fill::Color(c) if c.a * ctx.stroke_opacity > 0.02);
                 if !filled && !stroked {
                     return;
                 }
@@ -1183,6 +1271,41 @@ impl Doc {
             return;
         }
         let ts = ts.pre_concat(v.matrix);
+        if let Some(clip) = &n.clip {
+            let (w, h) = (target.width(), target.height());
+            let (Some(mask), Some(mut layer)) =
+                (self.clip_mask(clip, t, ts, w, h), take_layer(s, w, h))
+            else {
+                return;
+            };
+            self.paint_node(n, &v, t, ts, &mut layer.as_mut(), crisp, s, depth);
+            target.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                Some(&mask),
+            );
+            s.layers.push(layer);
+            return;
+        }
+        self.paint_node(n, &v, t, ts, target, crisp, s, depth);
+    }
+
+    /// Draws a node whose values are known, with its transform applied.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_node(
+        &self,
+        n: &Node,
+        v: &Values,
+        t: f32,
+        ts: Transform,
+        target: &mut PixmapMut,
+        crisp: bool,
+        s: &mut Scratch,
+        depth: usize,
+    ) {
         let ctx = v.ctx;
         match &n.shape {
             Shape::Group => {
@@ -1211,14 +1334,36 @@ impl Doc {
                 target.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
                 s.layers.push(layer);
             }
+            Shape::Text { x, y, size, text } => {
+                let Fill::Color(c) = resolved(ctx.fill, ctx.color) else {
+                    return;
+                };
+                let a = c.a * ctx.fill_opacity * v.opacity;
+                if a <= 0.002 {
+                    return;
+                }
+                if let Some(f) = s.font.get_or_insert_with(super::font::Font::system) {
+                    let dx = ts.sx * x + ts.kx * y + ts.tx;
+                    let dy = ts.ky * x + ts.sy * y + ts.ty;
+                    let px = size * ts.sx.abs().max(ts.sy.abs());
+                    f.draw(
+                        target,
+                        text,
+                        dx,
+                        dy,
+                        px,
+                        [u8c(c.r), u8c(c.g), u8c(c.b), u8c(a)],
+                    );
+                }
+            }
             shape => {
-                let Some(path) = shape_path(shape, v.r) else {
+                let Some(path) = shape_path(shape, v.r, v.size) else {
                     return;
                 };
                 let aligned = crisp
                     && matches!(shape, Shape::Rect { rx, .. } if *rx == 0.0)
                     && ts.is_scale_translate();
-                if let Fill::Color(c) = ctx.fill {
+                if let Fill::Color(c) = resolved(ctx.fill, ctx.color) {
                     let a = c.a * ctx.fill_opacity * v.opacity;
                     if a > 0.002 {
                         let mut p = Paint {
@@ -1229,13 +1374,15 @@ impl Doc {
                         target.fill_path(&path, &p, FillRule::Winding, ts, None);
                     }
                 }
-                if let Fill::Color(c) = ctx.stroke {
+                if let Fill::Color(c) = resolved(ctx.stroke, ctx.color) {
                     let a = c.a * ctx.stroke_opacity * v.opacity;
                     if a > 0.002 && ctx.stroke_width > 0.0 {
                         let mut p = Paint::default();
                         p.set_color_rgba8(u8c(c.r), u8c(c.g), u8c(c.b), u8c(a));
                         let stroke = Stroke {
                             width: ctx.stroke_width,
+                            line_cap: ctx.line_cap,
+                            line_join: ctx.line_join,
                             ..Default::default()
                         };
                         target.stroke_path(&path, &p, &stroke, ts, None);
@@ -1262,6 +1409,8 @@ impl Doc {
                 Prop::StrokeOpacity,
                 Prop::StrokeWidth,
                 Prop::R,
+                Prop::Width,
+                Prop::Height,
             ] {
                 if let Some(v) = sample(frames, prop, p, a.timing, &n.spec, n, parent) {
                     spec.set(prop, &v);
@@ -1274,6 +1423,9 @@ impl Doc {
             fill_opacity: spec.fill_opacity.unwrap_or(parent.fill_opacity),
             stroke_opacity: spec.stroke_opacity.unwrap_or(parent.stroke_opacity),
             stroke_width: spec.stroke_width.unwrap_or(parent.stroke_width),
+            color: spec.color.unwrap_or(parent.color),
+            line_cap: spec.line_cap.unwrap_or(parent.line_cap),
+            line_join: spec.line_join.unwrap_or(parent.line_join),
         };
         let (ox, oy) = n.origin;
         let matrix = match &spec.transform {
@@ -1291,7 +1443,27 @@ impl Doc {
                 Shape::Circle { r, .. } => r,
                 _ => 0.0,
             }),
+            size: (spec.width, spec.height),
         }
+    }
+
+    /// The mask a clip-path's shapes make, in the clipped element's units at its transform.
+    fn clip_mask(
+        &self,
+        clip: &[Node],
+        t: f32,
+        ts: Transform,
+        w: u32,
+        h: u32,
+    ) -> Option<tiny_skia::Mask> {
+        let mut mask = tiny_skia::Mask::new(w, h)?;
+        for c in clip {
+            let v = self.values(c, t, &Ctx::default());
+            if let Some(path) = shape_path(&c.shape, v.r, v.size) {
+                mask.fill_path(&path, FillRule::Winding, true, ts.pre_concat(v.matrix));
+            }
+        }
+        Some(mask)
     }
 }
 
@@ -1300,6 +1472,8 @@ struct Values {
     matrix: Transform,
     ctx: Ctx,
     r: f32,
+    /// A rectangle's animated width and height.
+    size: (Option<f32>, Option<f32>),
 }
 
 fn u8c(v: f32) -> u8 {
@@ -1364,6 +1538,14 @@ fn sample(
                 Shape::Circle { r, .. } => r,
                 _ => 0.0,
             })),
+            Prop::Width => Val::Num(spec.width.unwrap_or(match n.shape {
+                Shape::Rect { w, .. } => w,
+                _ => 0.0,
+            })),
+            Prop::Height => Val::Num(spec.height.unwrap_or(match n.shape {
+                Shape::Rect { h, .. } => h,
+                _ => 0.0,
+            })),
         }
     };
     let first = set[0];
@@ -1401,10 +1583,15 @@ fn sample(
     Some(lerp_val(&a.1, &b.1, k))
 }
 
-fn shape_path(shape: &Shape, r_now: f32) -> Option<tiny_skia::Path> {
+fn shape_path(
+    shape: &Shape,
+    r_now: f32,
+    size_now: (Option<f32>, Option<f32>),
+) -> Option<tiny_skia::Path> {
     match *shape {
-        Shape::Group => None,
+        Shape::Group | Shape::Text { .. } => None,
         Shape::Rect { x, y, w, h, rx, ry } => {
+            let (w, h) = (size_now.0.unwrap_or(w), size_now.1.unwrap_or(h));
             if w <= 0.0 || h <= 0.0 {
                 return None;
             }
@@ -1470,22 +1657,106 @@ struct Builder<'a, 'i> {
     rules: Vec<Rule>,
     ids: HashMap<&'a str, roxmltree::Node<'a, 'i>>,
     view: Area,
+    /// Keyframes that use var(), as text.
+    raw_keyframes: HashMap<String, String>,
+    /// Those keyframes read with one element's custom properties, by a name of their own.
+    own_keyframes: std::cell::RefCell<HashMap<String, Vec<Frame>>>,
 }
 
 impl<'a, 'i> Builder<'a, 'i> {
-    fn node(&self, el: roxmltree::Node<'a, 'i>, depth: usize) -> Option<Node> {
+    /// `vars`: the custom properties the element inherits.
+    fn node(
+        &self,
+        el: roxmltree::Node<'a, 'i>,
+        depth: usize,
+        vars: &HashMap<String, String>,
+    ) -> Option<Node> {
         if !el.is_element() || depth > MAX_DEPTH {
             return None;
         }
         let tag = el.tag_name().name();
+        if !matches!(
+            tag,
+            "g" | "a"
+                | "svg"
+                | "switch"
+                | "use"
+                | "rect"
+                | "circle"
+                | "ellipse"
+                | "line"
+                | "polygon"
+                | "polyline"
+                | "path"
+                | "text"
+        ) {
+            return None;
+        }
         let f = |k: &str| el.attribute(k).and_then(num);
+        // The cascade: presentation attributes, then matching rules by specificity and order,
+        // then the style attribute.
+        let id = el.attribute("id");
+        let classes: Vec<&str> = el
+            .attribute("class")
+            .map(|c| c.split_whitespace().collect())
+            .unwrap_or_default();
+        let mut ds: Vec<(String, String)> = vec![];
+        for k in [
+            "fill",
+            "stroke",
+            "stroke-width",
+            "opacity",
+            "fill-opacity",
+            "stroke-opacity",
+            "transform",
+            "transform-origin",
+            "transform-box",
+            "clip-path",
+            "color",
+            "stroke-linecap",
+            "stroke-linejoin",
+            "display",
+            "visibility",
+        ] {
+            if let Some(v) = el.attribute(k) {
+                ds.push((k.to_string(), v.to_string()));
+            }
+        }
+        let mut matched: Vec<((usize, usize, usize), usize, &Rule)> = vec![];
+        for (i, r) in self.rules.iter().enumerate() {
+            if let Some(spec) = r
+                .selectors
+                .iter()
+                .filter(|c| c.matches(tag, id, &classes))
+                .map(Compound::specificity)
+                .max()
+            {
+                matched.push((spec, i, r));
+            }
+        }
+        matched.sort_by_key(|m| (m.0, m.1));
+        for (_, _, r) in matched {
+            ds.extend(r.decls.iter().cloned());
+        }
+        if let Some(st) = el.attribute("style") {
+            ds.extend(decls(st));
+        }
+        // Custom properties: inherited, then this element's own; var() and calc() in its values
+        // are read with them.
+        let mut vars = vars.clone();
+        for (k, v) in &ds {
+            if k.starts_with("--") {
+                vars.insert(k.clone(), v.trim().to_string());
+            }
+        }
+        let vars = &vars;
         let mut offset = (0.0, 0.0);
         let mut children = vec![];
         let shape = match tag {
             "g" | "a" | "svg" | "switch" => {
                 children = el
                     .children()
-                    .filter_map(|c| self.node(c, depth + 1))
+                    .filter_map(|c| self.node(c, depth + 1, vars))
                     .collect();
                 Shape::Group
             }
@@ -1494,7 +1765,7 @@ impl<'a, 'i> Builder<'a, 'i> {
                     .attribute("href")
                     .or_else(|| el.attribute(("http://www.w3.org/1999/xlink", "href")))?;
                 let target = self.ids.get(href.strip_prefix('#')?)?;
-                children = self.node(*target, depth + 1).into_iter().collect();
+                children = self.node(*target, depth + 1, vars).into_iter().collect();
                 offset = (f("x").unwrap_or(0.0), f("y").unwrap_or(0.0));
                 Shape::Group
             }
@@ -1543,59 +1814,65 @@ impl<'a, 'i> Builder<'a, 'i> {
                 Shape::Path(pb.finish()?)
             }
             "path" => Shape::Path(path_data(el.attribute("d")?)?),
+            "text" => {
+                let text = el
+                    .descendants()
+                    .filter(|c| c.is_text())
+                    .filter_map(|c| c.text())
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if text.is_empty() {
+                    return None;
+                }
+                let size = std::iter::successors(Some(el), |e| e.parent_element())
+                    .find_map(|e| e.attribute("font-size").and_then(num))
+                    .unwrap_or(16.0);
+                Shape::Text {
+                    x: f("x").unwrap_or(0.0),
+                    y: f("y").unwrap_or(0.0),
+                    size,
+                    text,
+                }
+            }
             _ => return None,
         };
-        // The cascade: presentation attributes, then matching rules by specificity and order,
-        // then the style attribute.
-        let id = el.attribute("id");
-        let classes: Vec<&str> = el
-            .attribute("class")
-            .map(|c| c.split_whitespace().collect())
-            .unwrap_or_default();
-        let mut ds: Vec<(String, String)> = vec![];
-        for k in [
-            "fill",
-            "stroke",
-            "stroke-width",
-            "opacity",
-            "fill-opacity",
-            "stroke-opacity",
-            "transform",
-            "transform-origin",
-            "display",
-            "visibility",
-        ] {
-            if let Some(v) = el.attribute(k) {
-                ds.push((k.to_string(), v.to_string()));
-            }
-        }
-        let mut matched: Vec<((usize, usize, usize), usize, &Rule)> = vec![];
-        for (i, r) in self.rules.iter().enumerate() {
-            if let Some(spec) = r
-                .selectors
-                .iter()
-                .filter(|c| c.matches(tag, id, &classes))
-                .map(Compound::specificity)
-                .max()
-            {
-                matched.push((spec, i, r));
-            }
-        }
-        matched.sort_by_key(|m| (m.0, m.1));
-        for (_, _, r) in matched {
-            ds.extend(r.decls.iter().cloned());
-        }
-        if let Some(st) = el.attribute("style") {
-            ds.extend(decls(st));
-        }
         let mut spec = Specified::default();
-        let mut origin = (0.0, 0.0);
+        let mut origin: Option<String> = None;
+        let mut own_box = false;
+        let mut clip_ref: Option<String> = None;
         let mut anims: Vec<Anim> = vec![];
         for (k, v) in &ds {
+            let v = &with_vars(v, vars);
             match k.as_str() {
                 "display" if v == "none" => return None,
+                "color" => {
+                    if let Some(Fill::Color(c)) = paint(v) {
+                        spec.color = Some(c);
+                    }
+                }
+                "stroke-linecap" => {
+                    spec.line_cap = match v.trim() {
+                        "round" => Some(tiny_skia::LineCap::Round),
+                        "square" => Some(tiny_skia::LineCap::Square),
+                        "butt" => Some(tiny_skia::LineCap::Butt),
+                        _ => spec.line_cap,
+                    }
+                }
+                "stroke-linejoin" => {
+                    spec.line_join = match v.trim() {
+                        "round" => Some(tiny_skia::LineJoin::Round),
+                        "bevel" => Some(tiny_skia::LineJoin::Bevel),
+                        "miter" | "miter-clip" | "arcs" => Some(tiny_skia::LineJoin::Miter),
+                        _ => spec.line_join,
+                    }
+                }
                 "visibility" if v == "hidden" || v == "collapse" => spec.opacity = Some(0.0),
-                "transform-origin" => origin = self.origin(v),
+                "transform-origin" => origin = Some(v.clone()),
+                // An element's own box (SVG has no content or border box: its fill box).
+                "transform-box" => own_box = v.trim() != "view-box",
+                "clip-path" => clip_ref = Some(v.clone()),
                 "animation" => anims = split_top(v, ',').into_iter().map(shorthand).collect(),
                 "animation-name" => each(&mut anims, v, |a, s| a.name = s.trim().to_string(), true),
                 "animation-duration" => each(
@@ -1655,18 +1932,70 @@ impl<'a, 'i> Builder<'a, 'i> {
             spec.r = None;
         }
         anims.retain(|a| !a.name.is_empty() && a.name != "none");
-        Some(Node {
+        let clip = clip_ref.and_then(|r| self.clip(&r, depth, vars));
+        // Keyframes that use var(), read with this element's custom properties.
+        for a in &mut anims {
+            if let Some(raw) = self.raw_keyframes.get(&a.name) {
+                let body = with_vars(raw, vars);
+                let name = format!("{}\u{1f}{body}", a.name);
+                self.own_keyframes
+                    .borrow_mut()
+                    .entry(name.clone())
+                    .or_insert_with(|| parse_keyframes(&body));
+                a.name = name;
+            }
+        }
+        let mut node = Node {
             shape,
             spec,
-            origin,
+            origin: (0.0, 0.0),
             offset,
             anims,
             children,
-        })
+            clip,
+        };
+        // transform-origin is in the viewBox's units, or (transform-box: fill-box) within the
+        // element's own box, whose top-left is also the origin when none is given.
+        let reference = if own_box { fill_box_of(&node) } else { None };
+        node.origin = match (origin, reference) {
+            (Some(o), Some(b)) => self.origin(&o, b),
+            (None, Some(b)) => (b.x, b.y),
+            (Some(o), None) => self.origin(
+                &o,
+                Area {
+                    x: 0.0,
+                    y: 0.0,
+                    w: self.view.w,
+                    h: self.view.h,
+                },
+            ),
+            (None, None) => (0.0, 0.0),
+        };
+        Some(node)
     }
 
-    /// transform-origin: lengths, percentages of the viewBox, or keywords.
-    fn origin(&self, v: &str) -> (f32, f32) {
+    /// The shapes of the clipPath a clip-path value names (`url(#id)`).
+    fn clip(&self, v: &str, depth: usize, vars: &HashMap<String, String>) -> Option<Vec<Node>> {
+        let id = v
+            .trim()
+            .strip_prefix("url(")?
+            .strip_suffix(')')?
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .strip_prefix('#')?;
+        let el = self.ids.get(id)?;
+        if el.tag_name().name() != "clipPath" {
+            return None;
+        }
+        let shapes: Vec<Node> = el
+            .children()
+            .filter_map(|c| self.node(c, depth + 1, vars))
+            .collect();
+        (!shapes.is_empty()).then_some(shapes)
+    }
+
+    /// transform-origin: lengths, percentages or keywords within the reference box `b`.
+    fn origin(&self, v: &str, b: Area) -> (f32, f32) {
         let parts: Vec<&str> = v.split_whitespace().collect();
         let one = |s: &str, size: f32| -> f32 {
             match s {
@@ -1679,8 +2008,9 @@ impl<'a, 'i> Builder<'a, 'i> {
                 },
             }
         };
-        match parts.as_slice() {
-            [x] => (one(x, self.view.w), one("center", self.view.h)),
+        let (x, y) = match parts.as_slice() {
+            [y @ ("top" | "bottom")] => (b.w / 2.0, one(y, b.h)),
+            [x] => (one(x, b.w), b.h / 2.0),
             [x, y, ..] => {
                 // "top left" and "left top" both work.
                 let (x, y) = if matches!(*x, "top" | "bottom") || matches!(*y, "left" | "right") {
@@ -1688,11 +2018,122 @@ impl<'a, 'i> Builder<'a, 'i> {
                 } else {
                     (x, y)
                 };
-                (one(x, self.view.w), one(y, self.view.h))
+                (one(x, b.w), one(y, b.h))
             }
             _ => (0.0, 0.0),
+        };
+        (b.x + x, b.y + y)
+    }
+}
+
+/// `v` with each var(--name, fallback) replaced by the custom property (or the fallback) and
+/// each calc() of two numbers worked out.
+fn with_vars(v: &str, vars: &HashMap<String, String>) -> String {
+    if !v.contains("var(") && !v.contains("calc(") {
+        return v.to_string();
+    }
+    let mut s = v.to_string();
+    // Innermost first; a value can name another property (a few levels at most).
+    for _ in 0..8 {
+        let Some(at) = s.rfind("var(") else { break };
+        let Some(len) = s[at + 4..].find(')') else {
+            break;
+        };
+        let inner = &s[at + 4..at + 4 + len];
+        let (name, fallback) = match inner.split_once(',') {
+            Some((n, f)) => (n.trim(), f.trim()),
+            None => (inner.trim(), ""),
+        };
+        let value = vars.get(name).map_or(fallback, String::as_str).to_string();
+        s.replace_range(at..at + 4 + len + 1, &value);
+    }
+    for _ in 0..8 {
+        let Some(at) = s.rfind("calc(") else { break };
+        let Some(len) = s[at + 5..].find(')') else {
+            break;
+        };
+        let value = calc(&s[at + 5..at + 5 + len]).unwrap_or_default();
+        s.replace_range(at..at + 5 + len + 1, &value);
+    }
+    s
+}
+
+/// One calc() of a number or of two numbers and an operator ("-12px * 0.8" is "-9.6px").
+fn calc(e: &str) -> Option<String> {
+    let parts: Vec<&str> = e.split_whitespace().collect();
+    let px = e.contains("px");
+    let v = match parts.as_slice() {
+        [a] => num(a)?,
+        [a, op, b] => {
+            let (a, b) = (num(a)?, num(b)?);
+            match *op {
+                "+" => a + b,
+                "-" => a - b,
+                "*" => a * b,
+                "/" if b != 0.0 => a / b,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(if px { format!("{v}px") } else { v.to_string() })
+}
+
+/// A node's box in its own units as drawn without animations (transform-box: fill-box).
+fn fill_box_of(n: &Node) -> Option<Area> {
+    let area = |p: tiny_skia::Path| {
+        let b = p.bounds();
+        Area {
+            x: b.left(),
+            y: b.top(),
+            w: b.width(),
+            h: b.height(),
+        }
+    };
+    match &n.shape {
+        Shape::Group => n
+            .children
+            .iter()
+            .filter_map(|c| {
+                let b = fill_box_of(c)?;
+                let r = tiny_skia::Rect::from_xywh(b.x, b.y, b.w.max(1e-3), b.h.max(1e-3))?;
+                PathBuilder::from_rect(r)
+                    .transform(static_matrix(c))
+                    .map(area)
+            })
+            .reduce(Area::union),
+        Shape::Text { x, y, size, text } => text_box(*x, *y, *size, text).map(area),
+        shape => {
+            let r = n.spec.r.unwrap_or(match shape {
+                Shape::Circle { r, .. } => *r,
+                _ => 0.0,
+            });
+            shape_path(shape, r, (n.spec.width, n.spec.height)).map(area)
         }
     }
+}
+
+/// A node's own transform without animations: about its origin, then a use element's x/y.
+fn static_matrix(n: &Node) -> Transform {
+    let (ox, oy) = n.origin;
+    match &n.spec.transform {
+        Some(list) if !list.is_empty() => Transform::from_translate(ox, oy)
+            .pre_concat(list_matrix(list))
+            .pre_translate(-ox, -oy),
+        _ => Transform::identity(),
+    }
+    .pre_translate(n.offset.0, n.offset.1)
+}
+
+/// The box a line of text takes: 0.6 em a character, an em high around the baseline.
+fn text_box(x: f32, y: f32, size: f32, text: &str) -> Option<tiny_skia::Path> {
+    let w = size * 0.6 * text.chars().count() as f32;
+    Some(PathBuilder::from_rect(tiny_skia::Rect::from_xywh(
+        x,
+        y - size * 0.8,
+        w.max(0.01),
+        size.max(0.01),
+    )?))
 }
 
 /// Applies a comma-separated animation longhand to each animation (cycling the values);
@@ -1928,6 +2369,19 @@ mod tests {
     }
 
     #[test]
+    fn transform_lists_of_different_lengths_blend() {
+        let a = Val::Tf(transform_list("scaleY(1)"));
+        let b = Val::Tf(transform_list("scaleY(1.03) translateY(-1px)"));
+        let Val::Tf(mid) = lerp_val(&a, &b, 0.5) else {
+            panic!("a transform list")
+        };
+        assert_eq!(mid.len(), 2);
+        let m = list_matrix(&mid);
+        assert!((m.sy - 1.015).abs() < 1e-4, "{m:?}");
+        assert!((m.ty - -0.5 * 1.015).abs() < 1e-4, "{m:?}");
+    }
+
+    #[test]
     fn transforms_interpolate_like_css() {
         let a = Val::Tf(transform_list("scale(1, 1) translateY(0)"));
         let b = Val::Tf(transform_list("scale(1.15, 0.85) translateY(2px)"));
@@ -2006,6 +2460,79 @@ mod tests {
                     &mut s,
                 );
                 std::fs::write(dir.join(format!("{name}-{i}.rgba")), p.data()).unwrap();
+            }
+        }
+    }
+
+    /// Each picture's extent over its loop (picture units), to choose the overlay's crop:
+    /// AT_SVGS=assets/clawd cargo test picture_extents -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn picture_extents() {
+        let svgs = std::env::var("AT_SVGS").unwrap_or_else(|_| "assets/clawd".into());
+        let mut names: Vec<_> = std::fs::read_dir(svgs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "svg"))
+            .collect();
+        names.sort();
+        for p in names {
+            let d = Doc::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            let span = d.period_ms(20_000).unwrap_or(6000).max(1000) + d.warmup_ms();
+            if let Some(b) = d.bounds(span, 240) {
+                println!(
+                    "EXT {} {:.2} {:.2} {:.2} {:.2} {:?}",
+                    p.file_stem().unwrap().to_string_lossy(),
+                    b.x,
+                    b.y,
+                    b.x + b.w,
+                    b.y + b.h,
+                    d.period_ms(20_000)
+                );
+            }
+        }
+    }
+
+    /// Every picture in a folder at a few moments, 256 px on black, as raw RGB, to compare with a
+    /// browser's drawing: AT_FRAMES=/tmp/f AT_SVGS=assets/clawd cargo test render_all -- --ignored
+    #[test]
+    #[ignore]
+    fn render_all() {
+        let dir = std::path::PathBuf::from(std::env::var("AT_FRAMES").unwrap());
+        let svgs = std::env::var("AT_SVGS").unwrap_or_else(|_| "assets/clawd".into());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Scratch::default();
+        for e in std::fs::read_dir(svgs).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "svg") {
+                continue;
+            }
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let d = Doc::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            for (i, t) in [0.0, 250.0, 500.0, 800.0, 1200.0, 1700.0]
+                .iter()
+                .enumerate()
+            {
+                let mut pm = Pixmap::new(256, 256).unwrap();
+                pm.fill(tiny_skia::Color::BLACK);
+                // Letterboxed like a browser (xMidYMid meet) on the square.
+                let v = d.view;
+                let side = v.w.max(v.h);
+                let area = Area {
+                    x: v.x - (side - v.w) / 2.0,
+                    y: v.y - (side - v.h) / 2.0,
+                    w: side,
+                    h: side,
+                };
+                d.draw(*t, &mut pm.as_mut(), area, 1.0, false, &mut s);
+                let rgb: Vec<u8> = pm
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|c| [c[0], c[1], c[2]])
+                    .collect();
+                std::fs::write(dir.join(format!("{name}-{i}.rgb")), rgb).unwrap();
             }
         }
     }
