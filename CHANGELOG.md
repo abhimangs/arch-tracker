@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- niri: windows come from niri's IPC event stream, so the tracker sees each change at once, and a click on an
+  agent brings its window forward. The socket is found from `NIRI_SOCKET` or the one niri left in the runtime
+  folder, and `doctor` shows the `spawn-at-startup` line to add to niri's config.
+
 ### Changed
 
 - The whole app stays under half a percent of one core in every state and idles at about 0.01 %.

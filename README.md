@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/abhimangs/arch-tracker)](https://github.com/abhimangs/arch-tracker/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Screen time for KDE Plasma, GNOME, Hyprland and Sway on Wayland. arch-tracker records which app has your focus, which sites
+Screen time for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland. arch-tracker records which app has your focus, which sites
 you use (with subdomains kept apart), what runs in your terminal, and how long your AI coding agents
 work, then shows it all in a local dashboard with a tray icon. It runs as a small user service (under
 20 MB of memory, close to 0 % CPU) and nothing leaves your computer.
@@ -15,7 +15,7 @@ work, then shows it all in a local dashboard with a tray icon. It runs as a smal
 
 | Source | What you get | How |
 | --- | --- | --- |
-| Windows | The focused app and window title, to the second; windows that sit visible beside it | On Plasma a KWin script, loaded at runtime (your `kwinrc` is not touched); on GNOME a small Shell extension; on Hyprland and Sway their IPC sockets |
+| Windows | The focused app and window title, to the second; windows that sit visible beside it | On Plasma a KWin script, loaded at runtime (your `kwinrc` is not touched); on GNOME a small Shell extension; on Hyprland, Sway and niri their IPC sockets |
 | Browser | The active tab's host and page title; each subdomain separate | A small extension for Chromium-based browsers (Brave, Chrome, Chromium, Helium, Vivaldi, Edge, Opera…) and Firefox-based ones (Firefox, Zen, LibreWolf, Floorp, Waterfox), over native messaging. Plasma Browser Integration and Chromium's session file are fallbacks |
 | Incognito | Time only, counted as "Private browsing" | Hosts and titles from private windows are never stored |
 | Terminals | The program in front of you and its project (git root) | kitty remote control (exact tab); `/proc` for ghostty and others; tmux panes |
@@ -115,7 +115,7 @@ yours (`~/.codex/pets`, WebP or PNG sheets) or find one in the community gallery
 only when you search it); installing puts it in `~/.codex/pets`, where Codex's own pet settings find
 it too. Without a pet, a Codex session is Clawd with Codex's mark.
 
-The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
+The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland, Sway and niri; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
 (MIT), played by a small built-in SVG animation player, checked frame by frame against Chromium's
 drawing of all 148. Each frame redraws only the pictures that moved, straight into the buffer the
@@ -165,7 +165,8 @@ Screenshots use made-up data (`arch-tracker demo`) in the OLED theme; `node scri
 ## Install
 
 Requires Arch Linux (or a derivative) on x86_64 or aarch64 (ARM64), with KDE Plasma 6, GNOME
-45 to 51, Hyprland or Sway on Wayland (see [GNOME](#gnome) and [Hyprland and Sway](#hyprland-and-sway) for what differs there).
+45 to 51, Hyprland, Sway or niri on Wayland (see [GNOME](#gnome) and [Hyprland, Sway and
+niri](#hyprland-sway-and-niri) for what differs there).
 
 **From a release:** download `arch-tracker-<version>-1-x86_64.pkg.tar.zst` (or `-1-aarch64.pkg.tar.zst` on
 ARM64) from [Releases](https://github.com/abhimangs/arch-tracker/releases) and install it:
@@ -237,7 +238,7 @@ which has focus, the same as the KWin script does on Plasma. Idle time comes fro
 monitor. The tray icon needs the AppIndicator extension (`gnome-shell-extension-appindicator`),
 and Plasma Browser Integration is Plasma's only.
 
-### Hyprland and Sway
+### Hyprland, Sway and niri
 
 The tracker finds the compositor on its own. Its service starts with `graphical-session.target`,
 which uwsm (Hyprland) and sway-systemd (Sway) start for you. Without them, start it from the
@@ -248,7 +249,11 @@ compositor's config, which also hands it the session's variables:
 exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker
 # sway config
 exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK && systemctl --user start arch-tracker
+# niri config.kdl
+spawn-at-startup "sh" "-c" "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET && systemctl --user start arch-tracker"
 ```
+
+niri's windows come from its event stream, so each change reaches the tracker at once; it finds the socket from `NIRI_SOCKET` or the one niri left in `$XDG_RUNTIME_DIR`.
 
 Idle time, media, terminals, agents and the browser extension work as on Plasma. The tray icon
 needs a StatusNotifierItem tray (Waybar's `tray` module), notifications need a notification daemon
@@ -403,7 +408,7 @@ One Rust binary runs as a systemd user service. Event sources (the window manage
 logind, MPRIS, the browser bridge, terminals) feed a single tracker that opens and closes intervals
 in SQLite, writing in batches every 30 seconds. The dashboard is served by the same process from
 embedded files. Windows come from whichever desktop runs: a KWin script on Plasma, a Shell extension
-on GNOME, or Hyprland's and Sway's IPC sockets; each becomes the same snapshot of windows, so
+on GNOME, or Hyprland's, Sway's and niri's IPC sockets; each becomes the same snapshot of windows, so
 everything after it is shared.
 
 ## Contributing
