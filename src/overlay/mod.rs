@@ -195,6 +195,10 @@ pub struct Saved {
 }
 
 pub fn saved_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = scratch() {
+        return d.join("overlay.json");
+    }
     crate::util::data_dir().join("overlay.json")
 }
 
@@ -218,9 +222,24 @@ fn store_saved(s: &Saved) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own folder, in place of the real data and Claude folders (set per test thread).
+    static SCRATCH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn scratch() -> Option<PathBuf> {
+    SCRATCH.with(|s| s.borrow().clone())
+}
+
 /// Where Claude Code keeps its sessions' status: $CLAUDE_CONFIG_DIR/sessions, ~/.claude/sessions
 /// and $XDG_CONFIG_HOME/claude/sessions (those that exist).
 pub fn session_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = scratch() {
+        return vec![d.join("sessions")];
+    }
     let mut dirs = vec![];
     if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(d).join("sessions"));
@@ -1719,6 +1738,11 @@ mod tests {
 
     #[test]
     fn a_restarted_overlay_is_told_again_what_the_tracker_said_once() {
+        // Never the real data and Claude folders: a folder of its own.
+        let dir = std::env::temp_dir().join(format!("at-overlay-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let settings = Settings::from_config(&crate::config::Config::default().overlay);
         let mut rt = Runtime::new(settings, tx.clone());
@@ -1737,6 +1761,7 @@ mod tests {
         assert_eq!(rt.running, running);
         assert_eq!(rt.codex_procs, codex);
         assert!(rt.frozen);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
