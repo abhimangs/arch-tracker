@@ -1,8 +1,11 @@
 //! The subagents a Claude Code session sends out, from the files Claude Code keeps for each one:
 //! <config>/projects/<project>/<session id>/subagents/agent-<id>.meta.json appears when an agent
 //! starts (its type, its task, how deep it runs) and is written again with "finished": true when
-//! it is done, or "stoppedByUser": true when you stop it. Nested agents (an agent's own agents)
-//! land in the same folder. Only those small files are read, never what an agent says.
+//! it is done, or "stoppedByUser": true when you stop it. An agent stopped another way (by the
+//! session's own TaskStop) gets no such line: its transcript beside the file then ends with an
+//! "[Request interrupted by user]" line, so the end of that transcript is looked at too (its last
+//! few KB, only while the agent is on screen and working). Nested agents (an agent's own agents)
+//! land in the same folder. Nothing else of what an agent says is read.
 //!
 //! Watched like the session status: inotify on the folders on the way there (the projects
 //! folder until the project's appears, the project's until the session's, the session's until
@@ -16,6 +19,10 @@ use std::path::{Path, PathBuf};
 
 /// A file larger than this is not Claude Code's.
 const META_MAX: u64 = 64 << 10;
+/// How much of the end of an agent's transcript is read to see whether it was stopped.
+const TAIL_MAX: u64 = 8 << 10;
+/// The line Claude Code ends a stopped agent's transcript with.
+const INTERRUPTED: &str = "[Request interrupted by user";
 /// Folders inside subagents/ (workflow runs) are followed this deep.
 const DEPTH_MAX: usize = 6;
 /// A finished agent celebrates this long, then fades out in FADE_MS (a stopped one only fades).
@@ -191,6 +198,63 @@ pub fn project_key(cwd: &str) -> String {
         }
     }
     k
+}
+
+/// "agent-a5c70b4a7b22d1fea.jsonl" -> "a5c70b4a7b22d1fea" (the agent's transcript)
+pub fn transcript_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+    meta_id(&format!("agent-{id}.meta.json"))
+        .is_some()
+        .then_some(id)
+}
+
+/// The transcript's last line says the agent was interrupted: it was stopped. Only the last few
+/// KB are read, and only that line's type and text are looked at.
+fn interrupted(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = crate::sources::claude::open_read_only(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if f.seek(SeekFrom::Start(len.saturating_sub(TAIL_MAX)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if f.take(TAIL_MAX).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    ends_interrupted(&buf)
+}
+
+/// The last complete line of a transcript's tail is a user turn "[Request interrupted by user...]".
+fn ends_interrupted(tail: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(tail);
+    if !text.contains(INTERRUPTED) {
+        return false;
+    }
+    let Some(last) = text.trim_end().rsplit('\n').next() else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(last) else {
+        return false;
+    };
+    if v.get("type").and_then(|t| t.as_str()) != Some("user") {
+        return false;
+    }
+    let content = v.pointer("/message/content");
+    let texts: Vec<&str> = match content {
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    texts.iter().any(|t| t.starts_with(INTERRUPTED))
 }
 
 /// Reads one agent file: None when it isn't one (or is being replaced). Also its mtime (ms).
@@ -468,9 +532,15 @@ impl Watcher {
     }
 
     fn read_agent(&mut self, pid: u32, path: &Path, id: &str, live: bool, now: i64) -> bool {
-        let Some((m, mtime)) = read_meta(path) else {
+        let Some((mut m, mtime)) = read_meta(path) else {
             return false;
         };
+        if m.end().is_none()
+            && let Some(dir) = path.parent()
+            && interrupted(&dir.join(format!("agent-{id}.jsonl")))
+        {
+            m.stopped_by_user = Some(true);
+        }
         let Some(t) = self.sessions.get_mut(&pid) else {
             return false;
         };
@@ -540,6 +610,22 @@ impl Watcher {
                         } else if !gone {
                             changed |= self.read_agent(pid, &dir.join(&name), id, true, now);
                         }
+                    } else if let Some(id) = transcript_id(&name)
+                        && !gone
+                        && self
+                            .sessions
+                            .get(&pid)
+                            .is_some_and(|t| t.crew.agents.get(id).is_some_and(|a| a.end.is_none()))
+                        && interrupted(&dir.join(&name))
+                        && let Some(t) = self.sessions.get_mut(&pid)
+                    {
+                        // A working agent's transcript was written: stopped without a word in
+                        // its file (see the top of this file).
+                        let stop = Meta {
+                            stopped_by_user: Some(true),
+                            ..Meta::default()
+                        };
+                        changed |= t.crew.apply(id, &stop, now, t.started, now, true);
                     }
                 }
             }
@@ -663,6 +749,44 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_stopped_without_a_word_in_its_file_is_seen_in_its_transcript() {
+        assert_eq!(
+            transcript_id("agent-a5c70b4a7b22d1fea.jsonl"),
+            Some("a5c70b4a7b22d1fea")
+        );
+        assert_eq!(transcript_id("agent-a5c7.meta.json"), None);
+        assert_eq!(transcript_id("agent-.jsonl"), None);
+        assert_eq!(transcript_id("agent-../x.jsonl"), None);
+
+        let stop = br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+"#;
+        assert!(ends_interrupted(stop));
+        let tool = br#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+        assert!(ends_interrupted(tool));
+        assert!(ends_interrupted(
+            br#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#
+        ));
+        // Still working: the interruption is not the last line, or it is only quoted.
+        let resumed = br#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"again"}]}}"#;
+        assert!(!ends_interrupted(resumed));
+        assert!(!ends_interrupted(
+            br#"{"type":"assistant","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#
+        ));
+        assert!(!ends_interrupted(
+            br#"{"type":"user","message":{"content":[{"type":"text","text":"say [Request interrupted by user]"}]}}"#
+        ));
+        // A half-written last line, garbage, nothing.
+        assert!(!ends_interrupted(
+            br#"{"type":"user","message":{"content":[{"ty"#
+        ));
+        assert!(!ends_interrupted(b"\xff\xfe not json"));
+        assert!(!ends_interrupted(b""));
+        assert!(!interrupted(Path::new("/nonexistent/agent-a1.jsonl")));
+    }
+
+    #[test]
     fn agents_come_end_and_go() {
         let mut c = Crew::default();
         let start = meta(r#"{"agentType":"general-purpose","description":"Count"}"#);
@@ -777,10 +901,33 @@ mod tests {
         std::fs::create_dir_all(project.join("other-session/subagents")).unwrap();
         settle();
         assert!(!w.events(5));
-        // A second watcher started later sees the agents still working (a daemon restart).
+        // a2 is stopped by the session itself (TaskStop): only its transcript's end tells.
+        let log = agents.join("agent-a2.jsonl");
+        std::fs::write(
+            &log,
+            "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n",
+        )
+        .unwrap();
+        settle();
+        assert!(!w.events(6));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"user","message":{{"content":[{{"type":"text","text":"[Request interrupted by user]"}}]}}}}"#
+            )
+            .unwrap();
+        }
+        settle();
+        assert!(w.events(7));
+        assert_eq!(w.crew(7).unwrap().agents["a2"].end, Some((End::Stopped, 7)));
+        assert_eq!(w.working(), 1);
+        // A second watcher started later sees the agent still working, and not the stopped one
+        // (a daemon restart).
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(7, sid, cwd), root.clone(), false, 10));
-        assert_eq!(w2.crew(7).unwrap().working(), 2);
+        assert_eq!(w2.crew(7).unwrap().working(), 1);
         // The session ends: its folders are no longer watched.
         assert!(w.forget(7));
         assert!(w.watched().is_empty(), "{:?}", w.watched());

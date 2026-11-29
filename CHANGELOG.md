@@ -101,6 +101,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Clawd no longer keeps a small Clawd for a subagent that its session stopped itself (Claude Code
+  writes no "stopped" mark for those): the end of the agent's transcript tells.
 - Clicking an agent's notice on Hyprland did not bring its window forward on Hyprland 0.57 and later,
   which read only a Lua config and refuse the old focus command. The Lua form is asked first now,
   and the old one still covers the versions before it.
