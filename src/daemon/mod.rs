@@ -131,7 +131,7 @@ async fn run_async() -> Result<()> {
     }
 
     // Windows: the KWin script and the GNOME Shell extension push snapshots to this D-Bus
-    // service; Hyprland and Sway are read over their own sockets.
+    // service; Hyprland, Sway and niri are read over their own sockets.
     let wm = crate::sources::wm::detect();
     tracing::info!("windows from {}", wm.name());
     let conn = zbus::connection::Builder::session()
@@ -149,6 +149,7 @@ async fn run_async() -> Result<()> {
         }
         Wm::Hyprland(dir) => crate::sources::hyprland::spawn(dir.clone(), tx.clone()),
         Wm::Sway(sock) => crate::sources::sway::spawn(sock.clone(), tx.clone()),
+        Wm::Niri(sock) => crate::sources::niri::spawn(sock.clone(), tx.clone()),
         Wm::Gnome => {}
     }
 

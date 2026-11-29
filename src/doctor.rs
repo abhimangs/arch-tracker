@@ -106,7 +106,7 @@ fn claude_checks(r: &mut Report, s: &serde_json::Value) {
         r.line(
             false,
             &format!("Claude overlay can't show: {e}"),
-            "It needs a compositor with the layer shell (KDE Plasma, Hyprland, Sway); GNOME has none.",
+            "It needs a compositor with the layer shell (KDE Plasma, Hyprland, Sway, niri); GNOME has none.",
         );
     } else {
         r.line(
@@ -300,6 +300,10 @@ pub async fn run() -> anyhow::Result<()> {
         "Sway" => (
             "Sway's IPC socket",
             "The tracker finds sway through SWAYSOCK or the socket in $XDG_RUNTIME_DIR.\nAdd to the sway config: exec systemctl --user import-environment SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\nthen: systemctl --user restart arch-tracker",
+        ),
+        "niri" => (
+            "niri's IPC socket",
+            "The tracker finds niri through NIRI_SOCKET or the socket in $XDG_RUNTIME_DIR.\nAdd to config.kdl: spawn-at-startup \"sh\" \"-c\" \"systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET && systemctl --user start arch-tracker\"\nthen: systemctl --user restart arch-tracker",
         ),
         "GNOME" => (
             "the GNOME Shell extension",

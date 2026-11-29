@@ -1,5 +1,5 @@
 //! Which desktop runs this session, and so where windows come from: KWin (a script it runs), GNOME
-//! (an extension), Hyprland or Sway (their IPC sockets). All of them produce the same snapshots.
+//! (an extension), Hyprland, Sway or niri (their IPC sockets). All of them produce the same snapshots.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,8 @@ pub enum Wm {
     Hyprland(PathBuf),
     /// Sway's IPC socket.
     Sway(PathBuf),
+    /// niri's IPC socket.
+    Niri(PathBuf),
 }
 
 impl Wm {
@@ -20,6 +22,7 @@ impl Wm {
             Wm::Gnome => "GNOME",
             Wm::Hyprland(_) => "Hyprland",
             Wm::Sway(_) => "Sway",
+            Wm::Niri(_) => "niri",
         }
     }
 }
@@ -53,6 +56,11 @@ pub fn detect() -> Wm {
     {
         return Wm::Sway(s);
     }
+    if let Some(s) = var("NIRI_SOCKET").map(PathBuf::from)
+        && s.exists()
+    {
+        return Wm::Niri(s);
+    }
     let desktop = var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_lowercase();
@@ -62,11 +70,18 @@ pub fn detect() -> Wm {
     if desktop.split(':').any(|d| d == "gnome") {
         return Wm::Gnome;
     }
+    if desktop.split(':').any(|d| d == "niri") {
+        // Without a socket niri can't be reached yet: the source keeps retrying, as the others do.
+        return Wm::Niri(niri_socket(&run).unwrap_or_default());
+    }
     if let Some(d) = hyprland_instance(&run.join("hypr")) {
         return Wm::Hyprland(d);
     }
     if let Some(s) = sway_socket(&run) {
         return Wm::Sway(s);
+    }
+    if let Some(s) = niri_socket(&run) {
+        return Wm::Niri(s);
     }
     Wm::Kwin
 }
@@ -93,6 +108,20 @@ fn sway_socket(run: &Path) -> Option<PathBuf> {
             .rsplit('.')
             .next()?;
         Path::new("/proc").join(pid).exists().then(|| e.path())
+    })
+}
+
+/// niri's socket, "niri.<wayland display>.<pid>.sock", of a niri that still runs.
+fn niri_socket(run: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(run).ok()?.flatten().find_map(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        let pid = name
+            .strip_prefix("niri.")?
+            .strip_suffix(".sock")?
+            .rsplit('.')
+            .next()?;
+        let alive = pid.parse::<u32>().is_ok() && Path::new("/proc").join(pid).exists();
+        alive.then(|| e.path())
     })
 }
 
@@ -144,6 +173,24 @@ mod tests {
             sway_socket(&d),
             Some(d.join(format!("sway-ipc.1000.{me}.sock")))
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn niri_s_socket_is_the_one_of_a_niri_that_still_runs() {
+        let d = std::env::temp_dir().join(format!("at-niri-wm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // A socket left by a niri that has ended, and names that are not niri's sockets.
+        std::fs::write(d.join("niri.wayland-1.999999999.sock"), "").unwrap();
+        std::fs::write(d.join("niri.wayland-1.abc.sock"), "").unwrap();
+        std::fs::write(d.join("niri.wayland-1..sock"), "").unwrap();
+        std::fs::write(d.join("sway-ipc.1000.1.sock"), "").unwrap();
+        assert_eq!(niri_socket(&d), None);
+        let me = std::process::id();
+        let live = d.join(format!("niri.wayland-2.{me}.sock"));
+        std::fs::write(&live, "").unwrap();
+        assert_eq!(niri_socket(&d), Some(live));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
