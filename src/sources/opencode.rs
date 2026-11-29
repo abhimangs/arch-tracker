@@ -40,6 +40,8 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Their database as last read: unchanged, a pass costs a stat call or two.
+        let mut seen: Option<String> = None;
         loop {
             tick.tick().await;
             let Ok((cfg, paused)) = shared.lock().map(|s| {
@@ -56,6 +58,10 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             let Some(theirs) = database(&home()) else {
                 continue;
             };
+            let stamp = signature(&theirs);
+            if seen.as_deref() == Some(stamp.as_str()) {
+                continue;
+            }
             let keep_from = match cfg.general.keep_days {
                 0 => 0,
                 d => crate::util::now_ms().saturating_sub(d as i64 * 86_400_000),
@@ -74,7 +80,12 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             })
             .await;
             match r {
-                Ok(Ok(n)) if n > 0 => tracing::debug!("opencode: {n} usage rows"),
+                Ok(Ok(n)) => {
+                    if n > 0 {
+                        tracing::debug!("opencode: {n} usage rows");
+                    }
+                    seen = Some(stamp);
+                }
                 Ok(Err(e)) => tracing::debug!("opencode usage not read: {e:#}"),
                 _ => {}
             }

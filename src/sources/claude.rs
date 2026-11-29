@@ -47,11 +47,12 @@ pub fn roots() -> Vec<PathBuf> {
 }
 
 /// Reads new replies a few seconds after Claude Code writes them (inotify, which only watches)
-/// and at least once a minute, while `agents.claude_cost` is on; never while paused.
+/// and every ten minutes in case a change went unseen, while `agents.claude_cost` is on; never
+/// while paused.
 pub fn spawn(shared: SharedRef, db: PathBuf) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(8)).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(Duration::from_secs(600));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let mut watcher: Option<notify::RecommendedWatcher> = None;

@@ -49,7 +49,8 @@ pub async fn spawn(conn: Connection, tx: UnboundedSender<Event>) {
             Err(_) => None,
         };
         let mut last: Option<Vec<Player>> = None;
-        let mut every = tokio::time::interval(Duration::from_secs(15));
+        // Players announce their changes; the slow look is only for one that doesn't.
+        let mut every = tokio::time::interval(Duration::from_secs(120));
         loop {
             tokio::select! {
                 _ = every.tick() => {}

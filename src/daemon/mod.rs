@@ -216,6 +216,7 @@ async fn run_async() -> Result<()> {
         }
         tokio::select! {
             Some(ev) = rx.recv() => {
+                tracing::trace!("woken by an event: {:?}", std::mem::discriminant(&ev));
                 let dash = match &ev {
                     Event::ConfigChanged(c) => Some((c.dashboard.port, c.dashboard.tray, c.overlay.clone())),
                     _ => None,
@@ -230,8 +231,14 @@ async fn run_async() -> Result<()> {
                     tray.refresh_menu();
                 }
             }
-            _ = tick.tick() => tracker.tick().await,
-            _ = sleep_until_opt(tracker.deadline()) => tracker.on_deadline().await,
+            _ = tick.tick() => {
+                tracing::trace!("woken by the tick");
+                tracker.tick().await
+            }
+            _ = sleep_until_opt(tracker.deadline()) => {
+                tracing::trace!("woken by a deadline");
+                tracker.on_deadline().await
+            }
             _ = hup.recv() => {
                 match Config::load() {
                     Ok(c) => {
@@ -294,6 +301,7 @@ fn spawn_overlay(
                     continue;
                 }
             };
+            tracing::trace!("overlay: message");
             match msg {
                 Out::Jump(pid) => {
                     let conn = conn.clone();

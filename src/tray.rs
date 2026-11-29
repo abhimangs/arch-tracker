@@ -819,7 +819,7 @@ async fn watch(tray: Arc<Tray>) {
         Some(s) => s.boxed(),
         None => futures_util::stream::pending().boxed(),
     };
-    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    let mut tick = tokio::time::interval(Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
     loop {
@@ -834,10 +834,11 @@ async fn watch(tray: Arc<Tray>) {
                 }
             }
             _ = tick.tick() => {
+                tracing::trace!("tray: tick");
                 n += 1;
                 if tray.enabled.load(Ordering::SeqCst) {
-                    // Pause changes show within 30 s; the tooltip refreshes every minute.
-                    refresh(&tray.st, n.is_multiple_of(2)).await;
+                    // Pause changes show within a minute; the tooltip's total every five.
+                    refresh(&tray.st, n.is_multiple_of(5)).await;
                 }
             }
         }

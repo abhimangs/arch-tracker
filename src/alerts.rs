@@ -27,6 +27,9 @@ const PATH: &str = "/org/freedesktop/Notifications";
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Agents are looked at more often: a finished turn should be announced within seconds.
 const AGENTS_EVERY: Duration = Duration::from_secs(3);
+/// With no agent running (other than Claude sessions announced from their own status), less
+/// often: the tracker's list of them changes every ten seconds at most.
+const AGENTS_IDLE_EVERY: Duration = Duration::from_secs(15);
 
 /// Asks the notifier for something outside its schedule.
 pub enum Cmd {
@@ -98,8 +101,7 @@ async fn run(
     let mut signals = signal_stream(&conn).await;
     let mut tick = tokio::time::interval(CHECK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut agent_tick = tokio::time::interval(AGENTS_EVERY);
-    agent_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut agent_next = tokio::time::Instant::now() + AGENTS_EVERY;
     let mut watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
     // Claude sessions with a live status: announced from it, not from the transcripts.
     let mut hooks = crate::agentwatch::LiveWatch::new(crate::util::now_ms());
@@ -133,14 +135,8 @@ async fn run(
                 hooks_again = again;
                 send_all(&conn, &shared, notes, &mut shown, &mut routes).await;
             }
-            _ = agent_tick.tick() => {
-                let (cfg, live) = snapshot(&shared);
-                let n = &cfg.notifications;
-                if !n.enabled || !n.agents || live.paused {
-                    watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
-                    continue;
-                }
-                let Some(mut w) = watch.take() else { continue };
+            _ = tokio::time::sleep_until(agent_next) => {
+                tracing::trace!("alerts: agent tick");
                 let (mut agents, focus) = agent_status(&shared);
                 // Sessions with a live status are announced from it (see live_notes).
                 let live: Vec<u32> = shared
@@ -148,6 +144,19 @@ async fn run(
                     .map(|s| s.claude_sessions.iter().filter(|c| c.live).map(|c| c.pid).collect())
                     .unwrap_or_default();
                 agents.retain(|a| !live.contains(&a.pid));
+                // No other agent running: nothing to look at, and the next look a while later.
+                if agents.is_empty() {
+                    agent_next = tokio::time::Instant::now() + AGENTS_IDLE_EVERY;
+                    continue;
+                }
+                agent_next = tokio::time::Instant::now() + AGENTS_EVERY;
+                let (cfg, live) = snapshot(&shared);
+                let n = &cfg.notifications;
+                if !n.enabled || !n.agents || live.paused {
+                    watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
+                    continue;
+                }
+                let Some(mut w) = watch.take() else { continue };
                 let sound = n.sound;
                 let r = tokio::task::spawn_blocking(move || {
                     let looking = focus.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
@@ -172,12 +181,15 @@ async fn run(
                 }
             }
             _ = tick.tick() => {
+                tracing::trace!("alerts: minute tick");
                 let (cfg, live) = snapshot(&shared);
                 if !cfg.notifications.enabled {
                     book.reset();
                     continue;
                 }
-                if live.paused {
+                // Paused, or nobody there (locked, away, not watching or on a call): no screen time
+                // adds up, so no limit, goal or break can come due.
+                if live.paused || (live.away && !live.busy) {
                     continue;
                 }
                 let now = crate::util::now_ms();

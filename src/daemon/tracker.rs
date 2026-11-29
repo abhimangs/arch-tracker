@@ -636,8 +636,16 @@ impl Tracker {
         self.config_error = e;
     }
 
+    /// How often tick() runs: as configured while you are at the computer; once a minute while
+    /// the screen is locked or you are away (nothing on screen changes then; a call keeps the
+    /// configured pace, so its end is noticed in time).
     pub fn sample_interval_secs(&self) -> u64 {
-        self.cfg.general.sample_interval_secs
+        let base = self.cfg.general.sample_interval_secs;
+        if (self.locked() || self.input_idle || self.suspended) && !self.mic {
+            base.max(60)
+        } else {
+            base
+        }
     }
 
     /// Applies new settings; false when nothing changed.
@@ -711,8 +719,11 @@ impl Tracker {
         }
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
         let procs = (self.paused.is_none() && !self.suspended).then(ProcTable::read);
-        self.refresh_terminals(now, true, procs.as_ref()).await;
-        self.refresh_pbi(now, true).await;
+        // Locked or away, what the windows show doesn't change anything: they aren't looked into.
+        if !(self.locked() || self.input_idle) {
+            self.refresh_terminals(now, true, procs.as_ref()).await;
+            self.refresh_pbi(now, true).await;
+        }
         self.forget_silent_tabs(now);
         self.resolve_browsers(now);
         self.agents = match &procs {

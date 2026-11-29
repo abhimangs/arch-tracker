@@ -41,12 +41,13 @@ pub fn roots() -> Vec<PathBuf> {
     vec![h.join("sessions"), h.join("archived_sessions")]
 }
 
-/// Reads new responses every minute (and a few seconds after Codex writes) while
+/// Reads new responses a few seconds after Codex writes (and every ten minutes, in case a change
+/// went unseen) while
 /// agents.codex_cost is on; never while paused.
 pub fn spawn(shared: SharedRef, db: PathBuf) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(12)).await;
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(Duration::from_secs(600));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let mut watcher: Option<notify::RecommendedWatcher> = None;

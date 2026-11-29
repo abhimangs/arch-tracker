@@ -56,6 +56,8 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
         tokio::time::sleep(Duration::from_secs(15)).await;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Their databases as last read: unchanged, a pass costs a few stat calls.
+        let mut seen: Option<Vec<String>> = None;
         loop {
             tick.tick().await;
             let Ok((cfg, paused)) = shared.lock().map(|s| {
@@ -71,6 +73,10 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             }
             let dbs = databases(&home());
             if dbs.is_empty() {
+                continue;
+            }
+            let stamp: Vec<String> = dbs.iter().map(|p| signature(p)).collect();
+            if seen.as_ref() == Some(&stamp) {
                 continue;
             }
             let keep_from = match cfg.general.keep_days {
@@ -91,7 +97,12 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             })
             .await;
             match r {
-                Ok(Ok(n)) if n > 0 => tracing::debug!("hermes: {n} usage rows"),
+                Ok(Ok(n)) => {
+                    if n > 0 {
+                        tracing::debug!("hermes: {n} usage rows");
+                    }
+                    seen = Some(stamp);
+                }
                 Ok(Err(e)) => tracing::debug!("hermes usage not read: {e:#}"),
                 _ => {}
             }
