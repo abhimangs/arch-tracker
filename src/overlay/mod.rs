@@ -231,6 +231,17 @@ pub fn session_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
+/// 10 s, 1 min, and 5 min from the fourth on.
+fn restart_wait(n: usize) -> Duration {
+    Duration::from_secs(match n {
+        0 | 1 => 2,
+        2 => 10,
+        3 => 60,
+        _ => 300,
+    })
+}
+
 pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::channel();
     // SAFETY: eventfd returns a new descriptor or -1.
@@ -245,7 +256,9 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
         .spawn(move || {
             let mut rt = Runtime::new(settings, out.clone());
             // A fault in drawing must not leave Clawd gone until the daemon restarts: he starts
-            // over with the settings and what the tracker last said, a few times at most.
+            // over with the settings and what the tracker last said, waiting longer each time
+            // it happens again soon (so a fault that repeats can't keep a core busy), but never
+            // giving up.
             let mut faults: Vec<Instant> = Vec::new();
             loop {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -257,12 +270,13 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
                 let now = Instant::now();
                 faults.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
                 faults.push(now);
-                if faults.len() > 3 {
-                    tracing::error!("the overlay failed again and again; it stays off");
-                    break;
-                }
-                tracing::warn!("the overlay failed and starts over");
-                std::thread::sleep(Duration::from_secs(2));
+                let wait = restart_wait(faults.len());
+                tracing::error!(
+                    "the overlay failed ({} time(s) in 10 minutes); it starts over in {} s",
+                    faults.len(),
+                    wait.as_secs()
+                );
+                std::thread::sleep(wait);
                 rt = rt.restarted(out.clone());
             }
         });
@@ -1699,6 +1713,12 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_overlay_comes_back_later_each_time_but_always() {
+        let waits: Vec<u64> = (1..=6).map(|n| restart_wait(n).as_secs()).collect();
+        assert_eq!(waits, [2, 10, 60, 300, 300, 300]);
+    }
 
     #[test]
     fn session_files_are_named_for_their_pid() {

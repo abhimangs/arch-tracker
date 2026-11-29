@@ -109,7 +109,8 @@ All notable changes to this project are documented here. The format follows
   read there while the rest works.
 - Clawd could vanish until the daemon restarted: when he changed size while the compositor still
   held a frame of the old size, copying the next frame ran past that buffer and stopped his thread.
-  Such a buffer is now filled whole, and if the overlay ever fails it starts over by itself.
+  Such a buffer is now filled whole, and if the overlay ever fails it starts over by itself, waiting
+  longer each time it fails again soon, but never giving up.
 - A folder under "Not projects" still showed up: a git repository counted anyway when you were in a
   folder inside it, an editor's title named it, and the agents' pages, the Apps page and the live
   view listed its folder. Now it is left out everywhere, with everything inside it; home and the
