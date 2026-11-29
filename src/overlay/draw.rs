@@ -796,6 +796,30 @@ mod tests {
     }
 
     #[test]
+    fn clawd_stays_where_he_is_left() {
+        use super::super::window::{Corner, Place};
+        let out = (1920, 1200);
+        for at in [(0, 0), (700, 300), (1000, 700), (1839, 1136), (5, 1130)] {
+            let corner = Corner::nearest((at.0, at.1, 81, 64), out);
+            let place_for = |labels, minis: &[usize]| {
+                let g = Geometry::new(64, minis, labels, corner.right(), corner.bottom());
+                let (cx, cy, _, _) = g.cell_rect(0);
+                let (sw, sh) = g.size();
+                let p = Place::keeping(at, (cx, cy), corner, out, (sw as i32, sh as i32));
+                let (sx, sy) = p.top_left(out, (sw as i32, sh as i32));
+                assert_eq!((sx + cx, sy + cy), at);
+                p
+            };
+            // His label area and rows of agents come and go around him: hung from the same
+            // corner at the same distance, he doesn't move.
+            let p = place_for(Labels::Never, &[0]);
+            assert_eq!(place_for(Labels::Hover, &[0]), p);
+            assert_eq!(place_for(Labels::Hover, &[4]), p);
+            assert_eq!(place_for(Labels::Never, &[3]), p);
+        }
+    }
+
+    #[test]
     fn subagents_line_up_below_clawd() {
         // Two fit under him, centred.
         let g = Geometry::new(64, &[2], Labels::Never, true, false);

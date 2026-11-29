@@ -68,6 +68,17 @@ impl Corner {
     pub fn bottom(self) -> bool {
         matches!(self, Corner::BottomLeft | Corner::BottomRight)
     }
+
+    /// The corner nearest to the middle of the rectangle (x, y, w, h) on an output of size
+    /// (ow, oh).
+    pub fn nearest((x, y, w, h): (i32, i32, i32, i32), (ow, oh): (i32, i32)) -> Corner {
+        match (2 * x + w > ow, 2 * y + h > oh) {
+            (false, false) => Corner::TopLeft,
+            (true, false) => Corner::TopRight,
+            (false, true) => Corner::BottomLeft,
+            (true, true) => Corner::BottomRight,
+        }
+    }
 }
 
 /// Where the overlay is: a corner and the distance from its two edges (logical px).
@@ -105,20 +116,20 @@ impl Place {
         (x, y)
     }
 
-    /// The place of a surface whose top-left is (x, y), hung from the nearest corner.
-    pub fn from_top_left((x, y): (i32, i32), (w, h): (i32, i32), (sw, sh): (i32, i32)) -> Place {
-        let right = x + sw / 2 > w / 2;
-        let bottom = y + sh / 2 > h / 2;
-        let corner = match (right, bottom) {
-            (false, false) => Corner::TopLeft,
-            (true, false) => Corner::TopRight,
-            (false, true) => Corner::BottomLeft,
-            (true, true) => Corner::BottomRight,
-        };
+    /// The place that puts the point `inner` of a surface of size (sw, sh) (Clawd's top-left in
+    /// it) at `at` on an output of size (w, h), hung from `corner`.
+    pub fn keeping(
+        at: (i32, i32),
+        inner: (i32, i32),
+        corner: Corner,
+        (w, h): (i32, i32),
+        (sw, sh): (i32, i32),
+    ) -> Place {
+        let (x, y) = (at.0 - inner.0, at.1 - inner.1);
         Place {
             corner,
-            x: if right { w - sw - x } else { x }.max(0),
-            y: if bottom { h - sh - y } else { y }.max(0),
+            x: if corner.right() { w - sw - x } else { x },
+            y: if corner.bottom() { h - sh - y } else { y },
         }
     }
 }
@@ -236,6 +247,43 @@ struct Surf {
     buffers: Vec<Buffer>,
     frame_pending: bool,
     output: Option<wl_output::WlOutput>,
+    /// The last frame sent, as sent, and the buffer size, logical size and scale it was drawn
+    /// for: the next frame tells the compositor only what changed, or isn't sent at all.
+    last: Vec<u8>,
+    last_key: (u32, u32, u32, u32, u32),
+    /// Where the surface should hang, and where it hangs as committed. A new size or corner
+    /// changes together with the first frame drawn for it (so what is on screen never jumps
+    /// in between); a new distance from the same corner applies at once.
+    want: Option<Place>,
+    placed: Option<Place>,
+    /// The size last asked of the compositor.
+    sized: (u32, u32),
+}
+
+impl Surf {
+    /// Sends `want` (with the next commit).
+    fn apply_place(&mut self) {
+        let Some(p) = self.want else { return };
+        if self.placed == Some(p) {
+            return;
+        }
+        self.layer.set_anchor(p.corner.anchor());
+        let (top, right, bottom, left) = match p.corner {
+            Corner::TopLeft => (p.y, 0, 0, p.x),
+            Corner::TopRight => (p.y, p.x, 0, 0),
+            Corner::BottomLeft => (0, 0, p.y, p.x),
+            Corner::BottomRight => (0, p.x, p.y, 0),
+        };
+        self.layer.set_margin(top, right, bottom, left);
+        self.placed = Some(p);
+    }
+
+    /// Whether the frame on screen was drawn for this size and corner, so that `p` can apply
+    /// before the next frame.
+    fn fits_shown(&self, p: Place) -> bool {
+        self.placed.is_some_and(|q| q.corner == p.corner)
+            && (self.last_key.2, self.last_key.3) == self.size
+    }
 }
 
 impl Drop for Surf {
@@ -457,37 +505,51 @@ impl Window {
                 buffers: vec![],
                 frame_pending: false,
                 output: None,
+                last: vec![],
+                last_key: (0, 0, 0, 0, 0),
+                want: None,
+                placed: None,
+                sized: (0, 0),
             });
         }
         let s = wl.surf.as_mut().expect("made above");
         let resized = s.size != size;
         s.size = size;
-        s.layer.set_anchor(place.corner.anchor());
-        let (top, right, bottom, left) = match place.corner {
-            Corner::TopLeft => (place.y, 0, 0, place.x),
-            Corner::TopRight => (place.y, place.x, 0, 0),
-            Corner::BottomLeft => (0, 0, place.y, place.x),
-            Corner::BottomRight => (0, place.x, place.y, 0),
-        };
-        s.layer.set_margin(top, right, bottom, left);
-        if resized || !s.configured {
-            s.layer.set_size(size.0, size.1);
-        }
-        if !s.configured || resized {
+        s.want = Some(place);
+        if !s.configured {
+            // Before the first frame: its size and place go with the first commit.
+            if s.sized != size {
+                s.layer.set_size(size.0, size.1);
+                s.sized = size;
+            }
+            s.apply_place();
+            s.wl.commit();
+        } else if !resized && s.fits_shown(place) && s.placed != Some(place) {
+            s.apply_place();
             s.wl.commit();
         }
+        // Else a new size (or corner) goes with the next frame (draw).
     }
 
     /// Moves the shown surface (a drag) without waiting for a frame.
     pub fn place(&mut self, place: Place) {
         if let Some(s) = &mut self.wl.surf {
-            let size = s.size;
-            self.show(Some((size, place)));
-            if let Some(s) = &self.wl.surf
-                && s.configured
-            {
+            s.want = Some(place);
+            if s.configured && s.fits_shown(place) && s.placed != Some(place) {
+                s.apply_place();
                 s.wl.commit();
             }
+        }
+    }
+
+    /// The pointer's place on the surface moved by (dx, dy) without the pointer moving (the
+    /// layout around Clawd changed while he stayed put).
+    pub fn shift_pointer(&mut self, dx: f64, dy: f64) {
+        if let Some(p) = &mut self.wl.pointer_at {
+            *p = (p.0 + dx, p.1 + dy);
+        }
+        if let Some(p) = &mut self.wl.press {
+            p.at = (p.at.0 + dx, p.at.1 + dy);
         }
     }
 
@@ -558,9 +620,36 @@ impl Window {
                 px.swap(0, 2);
             }
         }
+        // Only what changed since the last frame goes to the compositor; a frame that changes
+        // nothing isn't sent (no commit, no frame callback, no work for the compositor).
+        let key = (bw, bh, s.size.0, s.size.1, s.scale120);
+        let damage = if s.last_key == key {
+            changed(&s.last, buf.bytes(), bw as usize)
+        } else {
+            Some((0, 0, bw as i32, bh as i32))
+        };
+        let Some((dx, dy, dw, dh)) = damage else {
+            // Nothing new to show; a place waiting for this frame applies anyway.
+            if s.placed != s.want {
+                s.apply_place();
+                s.wl.commit();
+            }
+            return Ok(false);
+        };
+        s.last.clear();
+        s.last.extend_from_slice(buf.bytes());
+        s.last_key = key;
         buf.busy.store(true, Ordering::Release);
-        s.wl.attach(Some(&buf.wl), 0, 0);
-        s.wl.damage_buffer(0, 0, bw as i32, bh as i32);
+        let wl_buf = buf.wl.clone();
+        // Size and place change with the frame drawn for them, in one commit: never an old
+        // frame at a new size or place.
+        if s.sized != s.size {
+            s.layer.set_size(s.size.0, s.size.1);
+            s.sized = s.size;
+        }
+        s.apply_place();
+        s.wl.attach(Some(&wl_buf), 0, 0);
+        s.wl.damage_buffer(dx, dy, dw, dh);
         match &s.viewport {
             Some(v) => v.set_destination(s.size.0 as i32, s.size.1 as i32),
             None => s.wl.set_buffer_scale((s.scale120 / 120).max(1) as i32),
@@ -652,6 +741,36 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for Wl {
     }
 }
 
+/// The box around every pixel that differs between two frames of the same size (x, y, w, h in
+/// pixels), None when they are the same.
+fn changed(old: &[u8], new: &[u8], width: usize) -> Option<(i32, i32, i32, i32)> {
+    let stride = width * 4;
+    if old.len() != new.len() || stride == 0 {
+        return Some((0, 0, width as i32, (new.len() / stride.max(1)) as i32));
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+    for (y, (a, b)) in old
+        .chunks_exact(stride)
+        .zip(new.chunks_exact(stride))
+        .enumerate()
+    {
+        if a == b {
+            continue;
+        }
+        let px = |i: usize| (&a[i * 4..i * 4 + 4], &b[i * 4..i * 4 + 4]);
+        let first = (0..width).find(|&i| px(i).0 != px(i).1).unwrap_or(0);
+        let last = (first..width)
+            .rev()
+            .find(|&i| px(i).0 != px(i).1)
+            .unwrap_or(first);
+        x0 = x0.min(first);
+        x1 = x1.max(last + 1);
+        y0 = y0.min(y);
+        y1 = y + 1;
+    }
+    (y0 != usize::MAX).then(|| (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
+}
+
 impl Dispatch<wl_callback::WlCallback, ()> for Wl {
     fn event(
         st: &mut Self,
@@ -723,7 +842,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for Wl {
             } => {
                 layer.ack_configure(serial);
                 if let Some(s) = &mut st.surf {
-                    if width > 0 && height > 0 {
+                    // The overlay picks its own size (set_size); the compositor decides only
+                    // when none was asked.
+                    if s.size.0 == 0 && width > 0 && height > 0 {
                         s.size = (width, height);
                     }
                     s.configured = true;
@@ -956,30 +1077,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn places_hang_from_the_nearest_corner() {
+    fn frames_send_only_what_changed() {
+        let w = 5;
+        let a = vec![0u8; w * 4 * 3];
+        let mut b = a.clone();
+        assert_eq!(changed(&a, &b, w), None);
+        b[(w + 2) * 4 + 3] = 255; // the pixel at (2, 1)
+        assert_eq!(changed(&a, &b, w), Some((2, 1, 1, 1)));
+        b[(2 * w + 4) * 4] = 9; // (4, 2)
+        assert_eq!(changed(&a, &b, w), Some((2, 1, 3, 2)));
+        b[0] = 1; // (0, 0)
+        assert_eq!(changed(&a, &b, w), Some((0, 0, 5, 3)));
+        // Another size: all of it.
+        assert_eq!(changed(&a[..w * 4], &b, w), Some((0, 0, 5, 3)));
+    }
+
+    #[test]
+    fn places_keep_clawd_where_he_was_left() {
         let screen = (1920, 1200);
-        let size = (80, 64);
         let p = Place::default();
-        assert_eq!(p.top_left(screen, size), (1920 - 80 - 16, 48));
-        assert_eq!(Place::from_top_left((1824, 48), screen, size), p);
-        let bl = Place::from_top_left((10, 1100), screen, size);
+        assert_eq!(p.top_left(screen, (80, 64)), (1920 - 80 - 16, 48));
         assert_eq!(
-            bl,
-            Place {
-                corner: Corner::BottomLeft,
-                x: 10,
-                y: 1200 - 64 - 1100
-            }
+            Corner::nearest((1824, 48, 80, 64), screen),
+            Corner::TopRight
         );
-        assert_eq!(bl.top_left(screen, size), (10, 1100));
-        // Dragged past an edge: clamped to it.
         assert_eq!(
-            Place::from_top_left((-50, -9), screen, size),
-            Place {
-                corner: Corner::TopLeft,
-                x: 0,
-                y: 0
-            }
+            Corner::nearest((10, 1100, 80, 64), screen),
+            Corner::BottomLeft
         );
+        // Just left of the middle with a label area wider than him on his left: his own middle
+        // decides.
+        assert_eq!(Corner::nearest((900, 100, 81, 64), screen), Corner::TopLeft);
+        assert_eq!(
+            Corner::nearest((921, 100, 81, 64), screen),
+            Corner::TopRight
+        );
+        for at in [
+            (0, 0),
+            (900, 500),
+            (930, 560),
+            (1000, 700),
+            (1839, 1136),
+            (5, 1100),
+        ] {
+            let corner = Corner::nearest((at.0, at.1, 81, 64), screen);
+            for (inner, size) in [
+                ((0, 0), (81, 64)),
+                ((300, 0), (381, 64)),
+                ((0, 0), (381, 64)),
+                ((0, 32), (81, 96)),
+            ] {
+                let p = Place::keeping(at, inner, corner, screen, size);
+                let (sx, sy) = p.top_left(screen, size);
+                assert_eq!(
+                    (sx + inner.0, sy + inner.1),
+                    at,
+                    "{at:?} {inner:?} {size:?}"
+                );
+            }
+        }
     }
 }

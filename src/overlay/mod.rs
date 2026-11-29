@@ -34,6 +34,9 @@ use window::{Place, UiEvent, Window};
 
 /// A turn that ends while you are looking at its tab celebrates this long, then sleeps.
 const SEEN_DONE: Duration = Duration::from_millis(2500);
+/// The longest the compositor's events wait for the next frame while the pointer is elsewhere
+/// (how late a pointer coming onto Clawd can be noticed).
+const BATCH_MAX: Duration = Duration::from_millis(250);
 /// Clawd's height limits and the change per wheel notch, in pixels.
 pub const SIZE_MIN: u32 = 24;
 pub const SIZE_MAX: u32 = 256;
@@ -232,6 +235,9 @@ struct Runtime {
     seen_at: HashMap<u32, Instant>,
     ended: HashMap<u32, Instant>,
     next_frame: Option<Instant>,
+    /// Where the surface was last told to hang (the saved place kept on screen, or where a
+    /// drag has Clawd now).
+    shown_place: Option<Place>,
     out: UnboundedSender<Out>,
     dirty: bool,
 }
@@ -383,6 +389,7 @@ impl Runtime {
             seen_at: HashMap::new(),
             ended: HashMap::new(),
             next_frame: None,
+            shown_place: None,
             out,
             dirty: true,
         };
@@ -408,9 +415,18 @@ impl Runtime {
             {
                 self.window_failed(format!("{e:#}"));
             }
+            // While Clawd moves and the pointer is elsewhere, what the compositor says about a
+            // frame (its buffer is free, it was shown) is read with the next frame instead of
+            // each waking the thread: one wake-up a frame instead of three. A frame that is due
+            // while the last one isn't shown yet (a locked screen) waits for the compositor
+            // alone, with no timer at all.
+            let batch = self.batching();
             let mut fds: Vec<libc::pollfd> = vec![pollfd(wake)];
             fds.push(pollfd(self.inotify.as_ref().map_or(-1, |f| f.as_raw_fd())));
-            fds.push(pollfd(self.win.as_ref().map_or(-1, |w| w.fd())));
+            fds.push(pollfd(match &self.win {
+                Some(w) if !batch => w.fd(),
+                _ => -1,
+            }));
             fds.push(pollfd(self.agents.fd()));
             let pids: Vec<u32> = self.pidfds.keys().copied().collect();
             for p in &pids {
@@ -450,7 +466,7 @@ impl Runtime {
             if self.agents.prune(now_ms()) {
                 self.dirty = true;
             }
-            if ready(2)
+            if (ready(2) || batch)
                 && let Some(w) = &mut self.win
                 && let Err(e) = w.read()
             {
@@ -488,12 +504,15 @@ impl Runtime {
         }
         let now = Instant::now();
         let mut t: Option<Instant> = None;
+        // A frame that is due waits for the compositor to show the last one (its event wakes
+        // the loop), not for a timer.
+        let frame = self.next_frame.filter(|_| !self.stalled(now));
         let gone = self
             .agents
             .next_gone()
             .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 60_000) as u64));
         for d in [
-            self.next_frame,
+            frame,
             self.retry_at,
             self.seen_at.values().min().copied(),
             gone,
@@ -513,6 +532,21 @@ impl Runtime {
                 .div_ceil(1000)
                 .min(60_000) as i32,
         }
+    }
+
+    /// A frame is due but the compositor hasn't shown the last one (or configured the surface).
+    fn stalled(&self, now: Instant) -> bool {
+        self.next_frame.is_some_and(|t| t <= now) && self.win.as_ref().is_some_and(|w| !w.ready())
+    }
+
+    /// Whether the compositor's events wait for the next frame (see run).
+    fn batching(&self) -> bool {
+        let now = Instant::now();
+        self.win.is_some()
+            && self.hover.is_none()
+            && self.drag.is_none()
+            && !self.stalled(now)
+            && self.next_frame.is_some_and(|t| t <= now + BATCH_MAX)
     }
 
     fn command(&mut self, cmd: Cmd) {
@@ -848,50 +882,69 @@ impl Runtime {
         }
     }
 
-    /// Sizes and places the surface for the current cells.
-    fn layout(&mut self) {
-        self.cells = self.cells();
-        if !self.want_shown() || self.cells.is_empty() {
-            return;
-        }
-        let Some(w) = &mut self.win else { return };
-        let place = self.saved.place;
+    /// The layout of the current cells hung from `corner`: no label area while Clawd is
+    /// dragged, nor (labels on hover) while the pointer is elsewhere.
+    fn geometry(&self, corner: window::Corner) -> Geometry {
         let hovering = self.hover.is_some() && self.drag.is_none();
         let labels = match self.settings.labels {
+            _ if self.drag.is_some() => Labels::Never,
             Labels::Hover if !hovering => Labels::Never,
-            l if self.drag.is_some() => {
-                if l == Labels::Never {
-                    l
-                } else {
-                    Labels::Never
-                }
-            }
             l => l,
         };
         let minis: Vec<usize> = self.cells.iter().map(|c| c.minis.len()).collect();
-        let geo = Geometry::new(
+        Geometry::new(
             self.settings.size,
             &minis,
             labels,
-            place.corner.right(),
-            place.corner.bottom(),
-        );
-        // Keep the pointer on the same cell when the label area (or a wider row of agents)
-        // appears or goes.
-        if let (Some(old), Some((x, y))) = (&self.geo, self.hover) {
-            let (nx, ny, _, _) = geo.cell_rect(0);
+            corner.right(),
+            corner.bottom(),
+        )
+    }
+
+    /// Sizes and places the surface for the current cells.
+    fn layout(&mut self) {
+        self.cells = self.cells();
+        if !self.want_shown() || self.cells.is_empty() || self.win.is_none() {
+            return;
+        }
+        let corner = self.saved.place.corner;
+        let geo = self.geometry(corner);
+        let (nx, ny, _, _) = geo.cell_rect(0);
+        // Clawd stays put on screen when the label area (or a wider row of agents) comes or
+        // goes around him: the pointer's place on the surface moves instead.
+        let shift = self.geo.as_ref().map(|old| {
             let (ox, oy, _, _) = old.cell_rect(0);
-            self.hover = Some((x + (nx - ox) as f64, y + (ny - oy) as f64));
+            ((nx - ox) as f64, (ny - oy) as f64)
+        });
+        let Some(w) = &mut self.win else { return };
+        if let Some((dx, dy)) = shift.filter(|d| *d != (0.0, 0.0)) {
+            if let Some((x, y)) = self.hover {
+                self.hover = Some((x + dx, y + dy));
+            }
+            w.shift_pointer(dx, dy);
         }
         let (sw, sh) = geo.size();
+        let size = (sw as i32, sh as i32);
         let out = w.output_size();
-        // Stay on screen when the screen got smaller or the overlay bigger.
-        let mut place = place;
-        place.x = place.x.clamp(0, (out.0 - sw as i32).max(0));
-        place.y = place.y.clamp(0, (out.1 - sh as i32).max(0));
-        if self.drag.is_none() {
-            w.show(Some(((sw, sh), place)));
-        }
+        let place = match self.drag {
+            // Dragged: Clawd stays under the pointer, whatever the layout does around him.
+            Some((x, y)) => Place::keeping(
+                (x.round() as i32, y.round() as i32),
+                (nx, ny),
+                corner,
+                out,
+                size,
+            ),
+            None => {
+                // Stay on screen when the screen got smaller or the overlay bigger.
+                let mut p = self.saved.place;
+                p.x = p.x.clamp(0, (out.0 - size.0).max(0));
+                p.y = p.y.clamp(0, (out.1 - size.1).max(0));
+                p
+            }
+        };
+        w.show(Some(((sw, sh), place)));
+        self.shown_place = Some(place);
         w.set_input(&geo.input_rects());
         self.geo = Some(geo);
         self.status.shown = true;
@@ -932,13 +985,20 @@ impl Runtime {
                     }
                 }
                 UiEvent::DragStart => {
-                    let Some(w) = &self.win else { continue };
-                    let Some(geo) = &self.geo else { continue };
+                    let (Some(w), Some(geo), Some(place)) =
+                        (&self.win, &self.geo, self.shown_place)
+                    else {
+                        continue;
+                    };
                     let out = w.output_size();
                     let (sw, sh) = geo.size();
-                    let (x, y) = self.saved.place.top_left(out, (sw as i32, sh as i32));
-                    self.drag = Some((x as f64, y as f64));
+                    let (sx, sy) = place.top_left(out, (sw as i32, sh as i32));
+                    let (cx, cy, _, _) = geo.cell_rect(0);
+                    // Clawd's own top-left on screen: he follows the pointer from there.
+                    self.drag = Some(((sx + cx) as f64, (sy + cy) as f64));
                     w.set_cursor(true);
+                    // His label area goes while he moves.
+                    self.dirty = true;
                 }
                 UiEvent::DragBy(dx, dy) => {
                     let (Some(w), Some(geo), Some((x, y))) = (&mut self.win, &self.geo, self.drag)
@@ -946,29 +1006,38 @@ impl Runtime {
                         continue;
                     };
                     let out = w.output_size();
-                    let (sw, sh) = geo.size();
-                    let nx = (x + dx).clamp(0.0, (out.0 - sw as i32).max(0) as f64);
-                    let ny = (y + dy).clamp(0.0, (out.1 - sh as i32).max(0) as f64);
+                    let (cx, cy, cw, ch) = geo.cell_rect(0);
+                    // Clawd himself stays on screen, and can go right up to its edges.
+                    let nx = (x + dx).clamp(0.0, (out.0 - cw).max(0) as f64);
+                    let ny = (y + dy).clamp(0.0, (out.1 - ch).max(0) as f64);
                     self.drag = Some((nx, ny));
-                    w.place(Place {
-                        corner: window::Corner::TopLeft,
-                        x: nx.round() as i32,
-                        y: ny.round() as i32,
-                    });
+                    let (sw, sh) = geo.size();
+                    let place = Place::keeping(
+                        (nx.round() as i32, ny.round() as i32),
+                        (cx, cy),
+                        self.saved.place.corner,
+                        out,
+                        (sw as i32, sh as i32),
+                    );
+                    self.shown_place = Some(place);
+                    w.place(place);
                 }
                 UiEvent::DragEnd => {
-                    if let (Some(w), Some(geo), Some((x, y))) =
-                        (&self.win, &self.geo, self.drag.take())
-                    {
+                    if let (Some(w), Some((x, y))) = (&self.win, self.drag.take()) {
                         let out = w.output_size();
-                        let (sw, sh) = geo.size();
-                        self.saved.place = Place::from_top_left(
-                            (x.round() as i32, y.round() as i32),
-                            out,
-                            (sw as i32, sh as i32),
-                        );
-                        store_saved(&self.saved);
                         w.set_cursor(false);
+                        let at = (x.round() as i32, y.round() as i32);
+                        if let Some((_, _, cw, ch)) = self.geo.as_ref().map(|g| g.cell_rect(0)) {
+                            // He hangs from the corner nearest to him, exactly where he was
+                            // left, with his label area on the side toward the screen's middle.
+                            let corner = window::Corner::nearest((at.0, at.1, cw, ch), out);
+                            let geo = self.geometry(corner);
+                            let (cx, cy, _, _) = geo.cell_rect(0);
+                            let (sw, sh) = geo.size();
+                            self.saved.place =
+                                Place::keeping(at, (cx, cy), corner, out, (sw as i32, sh as i32));
+                            store_saved(&self.saved);
+                        }
                     }
                     self.dirty = true;
                 }
@@ -999,8 +1068,7 @@ impl Runtime {
         };
         if !w.ready() {
             // The compositor hasn't shown the last frame (or the surface isn't configured):
-            // try again shortly, without drawing.
-            self.next_frame = Some(Instant::now() + Duration::from_millis(16));
+            // drawn as soon as it has (see stalled).
             return;
         }
         let art = self.art.get_or_insert_with(Art::new);

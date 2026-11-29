@@ -36,8 +36,17 @@ All notable changes to this project are documented here. The format follows
   stops or asks, saying what it needs (a permission, an answer), and never for a turn you stopped.
   Codex, opencode and other agents keep the check of their logs.
 - A click on an agent's notice also switches Ghostty to its tab.
+- Clawd costs less: only the part of him that moved goes to the compositor, a frame that changes
+  nothing isn't sent, and the overlay wakes once a frame instead of three times (about 30 times a
+  second while he builds, 15 asleep) and not at all while frames aren't shown (a locked screen).
 
 ### Fixed
+
+- Clawd stays exactly where you drop him: he hangs from the corner nearest to him (not to his label
+  area), can be dragged right up to every screen edge, and no longer jumps by the width of his label
+  when he changes sides of the screen or when a session changes during the drag.
+- No flicker when the pointer reaches Clawd: a new size or corner goes to the compositor together
+  with the frame drawn for it, so an old frame is never shown at a new size or place.
 
 - Time away from the desk after a clock jump (an NTP correction, a missed suspend) no longer counts
   as screen time: the no-input stretch it cut now goes on.
