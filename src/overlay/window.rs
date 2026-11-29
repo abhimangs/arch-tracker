@@ -622,15 +622,20 @@ impl Window {
         };
         let abgr = wl.abgr;
         let buf = &mut s.buffers[idx];
-        let region = buf.pending.map_or(dirty, |p| union(p, dirty));
+        // What it missed, never past its own edges (a rectangle from a frame of another size
+        // can't reach it: see below).
+        let region = clip(buf.pending.map_or(dirty, |p| union(p, dirty)), bw, bh).unwrap_or(dirty);
         copy_region(back, buf.bytes(), bw, region, abgr);
         buf.pending = None;
         buf.busy.store(true, Ordering::Release);
         let wl_buf = buf.wl.clone();
         for (i, b) in s.buffers.iter_mut().enumerate() {
-            if i != idx {
-                b.pending = Some(b.pending.map_or(dirty, |p| union(p, dirty)));
+            if i == idx {
+                continue;
             }
+            // A buffer of another size (still held by the compositor) has missed this whole
+            // frame if it is ever used again: all of it is copied then.
+            b.pending = Some(missed(b.pending, dirty, (b.w, b.h), (bw, bh)));
         }
         // Size and place change with the frame drawn for them, in one commit: never an old
         // frame at a new size or place.
@@ -744,6 +749,16 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for Wl {
         if let wl_buffer::Event::Release = ev {
             busy.store(false, Ordering::Release);
         }
+    }
+}
+
+/// What a buffer of size `own` has to catch up on after a frame of size `frame` changed `dirty`:
+/// that too at the same size, else all of it.
+fn missed(pending: Option<Rect>, dirty: Rect, own: (u32, u32), frame: (u32, u32)) -> Rect {
+    if own == frame {
+        pending.map_or(dirty, |p| union(p, dirty))
+    } else {
+        (0, 0, own.0 as i32, own.1 as i32)
     }
 }
 
@@ -1074,6 +1089,25 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Wl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_of_another_size_catches_up_whole() {
+        // Clawd grew while a smaller buffer was still on screen, then shrank back: that buffer
+        // copies all of itself, never the bigger frame's rectangles (which ran past its end).
+        let small = (120, 190);
+        let big = missed(None, (0, 0, 249, 190), small, (249, 190));
+        assert_eq!(big, (0, 0, 120, 190));
+        let back = vec![7u8; 120 * 190 * 4];
+        let mut buf = vec![0u8; back.len()];
+        let region = clip(missed(Some(big), (10, 10, 5, 5), small, small), 120, 190).unwrap();
+        copy_region(&back, &mut buf, 120, region, true);
+        assert!(buf.iter().all(|&b| b == 7));
+        // At the same size only what changed adds up.
+        assert_eq!(
+            missed(Some((0, 0, 2, 2)), (5, 5, 1, 1), small, small),
+            (0, 0, 6, 6)
+        );
+    }
 
     #[test]
     fn frames_copy_only_what_changed() {

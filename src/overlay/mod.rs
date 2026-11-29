@@ -243,8 +243,28 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
     let _ = std::thread::Builder::new()
         .name("claude-overlay".into())
         .spawn(move || {
-            let mut rt = Runtime::new(settings, out);
-            rt.run(rx, wake.as_raw_fd());
+            let mut rt = Runtime::new(settings, out.clone());
+            // A fault in drawing must not leave Clawd gone until the daemon restarts: he starts
+            // over with the settings and what the tracker last said, a few times at most.
+            let mut faults: Vec<Instant> = Vec::new();
+            loop {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.run(&rx, wake.as_raw_fd())
+                }));
+                if run.is_ok() {
+                    break;
+                }
+                let now = Instant::now();
+                faults.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+                faults.push(now);
+                if faults.len() > 3 {
+                    tracing::error!("the overlay failed again and again; it stays off");
+                    break;
+                }
+                tracing::warn!("the overlay failed and starts over");
+                std::thread::sleep(Duration::from_secs(2));
+                rt = rt.restarted(out.clone());
+            }
         });
     h
 }
@@ -499,6 +519,29 @@ fn project_name(cwd: &str) -> String {
 }
 
 impl Runtime {
+    /// A new start after a fault, keeping the settings and what the tracker last said (it only
+    /// says again when something changes).
+    fn restarted(self, out: UnboundedSender<Out>) -> Runtime {
+        let settings = self.settings.clone();
+        let kept = (
+            self.frozen,
+            self.quiet_hide,
+            self.desktop_front,
+            self.chatgpt_front,
+            self.codex_procs.clone(),
+        );
+        drop(self);
+        let mut rt = Runtime::new(settings, out);
+        (
+            rt.frozen,
+            rt.quiet_hide,
+            rt.desktop_front,
+            rt.chatgpt_front,
+            rt.codex_procs,
+        ) = kept;
+        rt
+    }
+
     fn new(settings: Settings, out: UnboundedSender<Out>) -> Runtime {
         // SAFETY: inotify_init1 returns a new descriptor or -1.
         let ino = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -559,7 +602,7 @@ impl Runtime {
         rt
     }
 
-    fn run(&mut self, rx: mpsc::Receiver<Cmd>, wake: RawFd) {
+    fn run(&mut self, rx: &mpsc::Receiver<Cmd>, wake: RawFd) {
         loop {
             self.ensure_window();
             if let Some(w) = &mut self.win
