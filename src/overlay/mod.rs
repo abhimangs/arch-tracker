@@ -306,6 +306,8 @@ struct Runtime {
     hover: Option<(f64, f64)>,
     drag: Option<(f64, f64)>,
     looking: Option<u32>,
+    /// The Claude processes the tracker last listed (see Cmd::Running).
+    running: Vec<(u32, bool, String)>,
     seen_at: HashMap<u32, Instant>,
     ended: HashMap<u32, Instant>,
     next_frame: Option<Instant>,
@@ -542,17 +544,16 @@ impl Runtime {
             self.quiet_hide,
             self.desktop_front,
             self.chatgpt_front,
-            self.codex_procs.clone(),
         );
+        let (looking, running, codex) =
+            (self.looking, self.running.clone(), self.codex_procs.clone());
         drop(self);
         let mut rt = Runtime::new(settings, out);
-        (
-            rt.frozen,
-            rt.quiet_hide,
-            rt.desktop_front,
-            rt.chatgpt_front,
-            rt.codex_procs,
-        ) = kept;
+        (rt.frozen, rt.quiet_hide, rt.desktop_front, rt.chatgpt_front) = kept;
+        // The lists are taken in again as commands: the sessions they show are made from them.
+        rt.command(Cmd::Looking(looking));
+        rt.command(Cmd::Running(running));
+        rt.command(Cmd::Codex(codex));
         rt
     }
 
@@ -583,6 +584,7 @@ impl Runtime {
             hover: None,
             drag: None,
             looking: None,
+            running: vec![],
             seen_at: HashMap::new(),
             ended: HashMap::new(),
             next_frame: None,
@@ -910,6 +912,7 @@ impl Runtime {
                 }
             }
             Cmd::Running(list) => {
+                self.running = list.clone();
                 // Folders that didn't exist at start, and a session's own CLAUDE_CONFIG_DIR.
                 let mut dirs = session_dirs();
                 for (pid, _, _) in &list {
@@ -1713,6 +1716,28 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restarted_overlay_is_told_again_what_the_tracker_said_once() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx.clone());
+        let running = vec![(4_000_001, true, "demo".to_string())];
+        let codex = vec![(4_000_002, false)];
+        rt.command(Cmd::Looking(Some(4_000_001)));
+        rt.command(Cmd::Running(running.clone()));
+        rt.command(Cmd::Codex(codex.clone()));
+        rt.command(Cmd::Quiet {
+            freeze: true,
+            hide: false,
+        });
+        let rt = rt.restarted(tx);
+        assert_eq!(rt.looking, Some(4_000_001));
+        assert_eq!(rt.table.focus, Some(4_000_001));
+        assert_eq!(rt.running, running);
+        assert_eq!(rt.codex_procs, codex);
+        assert!(rt.frozen);
+    }
 
     #[test]
     fn a_failing_overlay_comes_back_later_each_time_but_always() {
