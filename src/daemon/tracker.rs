@@ -20,14 +20,14 @@ use std::time::Instant;
 
 /// What the Claude overlay is told: (the pid in front of you, Claude processes: pid, busy, folder).
 /// What the overlay was last told: the session in front, the Claude processes, whether Clawd
-/// holds still (locked, away) or hides (a fullscreen window in front), and whether the Claude app
-/// is in front.
+/// holds still (locked, away) or hides (a fullscreen window in front), whether the Claude app or
+/// the ChatGPT app is in front, and Codex's terminal processes.
 type OverlayFeed = (
     Option<u32>,
     Vec<(u32, bool, String)>,
     bool,
     bool,
-    bool,
+    (bool, bool),
     Vec<(u32, bool)>,
 );
 
@@ -1649,12 +1649,15 @@ impl Tracker {
         let freeze = self.locked() || self.suspended || self.input_idle;
         let front = self.kwin.as_ref().and_then(|k| k.focused());
         let hide = !freeze && front.is_some_and(|w| w.fs);
-        // The Claude app in front: its Code sessions count as looked at.
+        // The Claude app in front: its Code sessions count as looked at; the ChatGPT app: its
+        // Codex conversations.
         let desktop = !freeze
             && front.is_some_and(|w| {
                 w.df.eq_ignore_ascii_case("com.anthropic.Claude")
                     || w.cls.eq_ignore_ascii_case("claude")
             });
+        let chatgpt =
+            !freeze && front.is_some_and(|w| crate::overlay::desktop::is_chatgpt(&w.df, &w.cls));
         // Codex's terminal processes: the overlay asks Codex's server what each one does.
         let codex: Vec<(u32, bool)> = self
             .agents
@@ -1667,7 +1670,7 @@ impl Tracker {
             running.clone(),
             freeze,
             hide,
-            desktop,
+            (desktop, chatgpt),
             codex.clone(),
         );
         if self.overlay_fed.as_ref() == Some(&fed) {
@@ -1678,7 +1681,10 @@ impl Tracker {
             h.send(crate::overlay::Cmd::Looking(looking));
             h.send(crate::overlay::Cmd::Running(running));
             h.send(crate::overlay::Cmd::Quiet { freeze, hide });
-            h.send(crate::overlay::Cmd::DesktopFront(desktop));
+            h.send(crate::overlay::Cmd::AppsFront {
+                claude: desktop,
+                chatgpt,
+            });
             h.send(crate::overlay::Cmd::Codex(codex));
         }
         self.overlay_fed = Some(fed);

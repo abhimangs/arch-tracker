@@ -41,6 +41,7 @@ wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 zbus = { version = "6.5.0", default-features = false, features = ["tokio", "proxy", "service"] }
+png = { version = "0.18.1", default-features = false }
 
 [profile.release]
 lto = "thin"

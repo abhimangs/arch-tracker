@@ -331,6 +331,19 @@ fn spawn_overlay(
                         }
                     });
                 }
+                Out::OpenCodex(thread) => {
+                    if let Some(link) = crate::overlay::desktop::codex_link(&thread)
+                        && let Err(e) = tokio::process::Command::new("xdg-open")
+                            .arg(&link)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .await
+                    {
+                        tracing::debug!("could not open the ChatGPT app: {e:#}");
+                    }
+                }
                 Out::OpenSettings => {
                     crate::tray::open_dashboard(&conn, &web, "agent/claude/clawd", None).await;
                 }

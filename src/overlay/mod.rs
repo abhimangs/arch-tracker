@@ -113,9 +113,12 @@ pub enum Cmd {
         freeze: bool,
         hide: bool,
     },
-    /// The Claude app is the window in front (and you are there): its finished sessions have
-    /// been seen.
-    DesktopFront(bool),
+    /// Which desktop app is the window in front (and you are there): the Claude app, the ChatGPT
+    /// app. Its finished sessions have been seen.
+    AppsFront {
+        claude: bool,
+        chatgpt: bool,
+    },
     /// Codex processes the tracker sees: (pid, busy).
     Codex(Vec<(u32, bool)>),
 }
@@ -127,6 +130,8 @@ pub enum Out {
     Jump(u32),
     /// Open this session (Claude Code's id for it) in the Claude app.
     OpenDesktop(String),
+    /// Open this Codex conversation (its id) in the ChatGPT app.
+    OpenCodex(String),
     Sessions(Vec<Session>),
     Status(Status),
     /// Clawd's new height (scrolled or slid): the daemon saves it as overlay.size.
@@ -286,6 +291,8 @@ struct Runtime {
     quiet_hide: bool,
     /// The Claude app is in front (its sessions count as looked at).
     desktop_front: bool,
+    /// The ChatGPT app is in front (its Codex conversations count as looked at).
+    chatgpt_front: bool,
     /// Codex's server (what its conversations do) and its terminal processes.
     codex: codex::Server,
     codex_procs: Vec<(u32, bool)>,
@@ -375,6 +382,17 @@ fn interactive_claude(pid: u32) -> bool {
     !args
         .split(|b| *b == 0)
         .any(|a| a == b"-p" || a == b"--print")
+}
+
+/// The key of a ChatGPT app conversation among the sessions: from its id, above any pid (Linux's
+/// largest is 2^22), so it never meets a process.
+fn app_key(thread: &str) -> u32 {
+    let mut h: u32 = 0x811c9dc5;
+    for b in thread.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    0x8000_0000 | (h & 0x7fff_ffff)
 }
 
 /// A Codex process in a terminal: its interface, not its server or a one-off run. The arguments
@@ -519,6 +537,7 @@ impl Runtime {
             frozen: false,
             quiet_hide: false,
             desktop_front: false,
+            chatgpt_front: false,
             codex: codex::Server::new(),
             codex_procs: vec![],
             gov: Governor::new(),
@@ -806,17 +825,21 @@ impl Runtime {
                     self.dirty = true;
                 }
             }
-            Cmd::DesktopFront(front) => {
-                if front != self.desktop_front {
-                    self.desktop_front = front;
-                    // Its finished sessions: a moment to see them, then they sleep.
-                    if front {
-                        let due = Instant::now() + SEEN_DONE;
-                        for s in self.table.sessions.values() {
-                            if s.desktop && s.state == State::Done {
-                                self.seen_at.insert(s.pid, due);
-                            }
-                        }
+            Cmd::AppsFront { claude, chatgpt } => {
+                // An app coming to the front: its finished sessions, a moment to see them, then
+                // they sleep (a ChatGPT app conversation then leaves Clawd).
+                let came = |was: bool, is: bool| is && !was;
+                let (claude_came, chatgpt_came) = (
+                    came(self.desktop_front, claude),
+                    came(self.chatgpt_front, chatgpt),
+                );
+                self.desktop_front = claude;
+                self.chatgpt_front = chatgpt;
+                let due = Instant::now() + SEEN_DONE;
+                for s in self.table.sessions.values() {
+                    let came = if s.codex { chatgpt_came } else { claude_came };
+                    if s.desktop && came && s.state == State::Done {
+                        self.seen_at.insert(s.pid, due);
                     }
                 }
             }
@@ -1030,14 +1053,30 @@ impl Runtime {
                 .is_some_and(|s| self.in_front(s));
             if front && self.table.looking_at(pid, now_ms()) {
                 self.dirty = true;
+                self.drop_seen_app(pid);
             }
         }
     }
 
+    /// A ChatGPT app conversation you have seen finish leaves Clawd (the app keeps many
+    /// conversations open; they would all sleep on him).
+    fn drop_seen_app(&mut self, pid: u32) {
+        if self
+            .table
+            .sessions
+            .get(&pid)
+            .is_some_and(|s| s.codex && s.desktop && s.state == State::Idle)
+        {
+            self.end(pid);
+        }
+    }
+
     /// Codex sessions: each Codex terminal process, its conversation's state from Codex's server
-    /// (the open conversation in the same folder), else whether the process is busy.
+    /// (the open conversation in the same folder), else whether the process is busy; and each
+    /// conversation of the ChatGPT app, from when it works until you have seen it finish.
     fn sync_codex(&mut self) {
         let now = now_ms();
+        self.sync_codex_app(now);
         let procs: Vec<(u32, bool)> = self
             .codex_procs
             .iter()
@@ -1048,7 +1087,7 @@ impl Runtime {
             .table
             .sessions
             .values()
-            .filter(|s| s.codex && !procs.iter().any(|(p, _)| *p == s.pid))
+            .filter(|s| s.codex && !s.desktop && !procs.iter().any(|(p, _)| *p == s.pid))
             .map(|s| s.pid)
             .collect();
         for pid in gone {
@@ -1062,7 +1101,7 @@ impl Runtime {
                 .codex
                 .threads
                 .values()
-                .find(|t| !cwd.is_empty() && t.cwd == cwd);
+                .find(|t| !t.app && !cwd.is_empty() && t.cwd == cwd);
             let status = thread.map(|t| t.status);
             let limit = thread.and_then(|t| t.limit);
             let a = self.table.codex(pid, &cwd, status, busy, now);
@@ -1076,15 +1115,75 @@ impl Runtime {
         }
     }
 
-    /// Whether you are looking at a session: its terminal tab is in front, or (a session of
-    /// the Claude app) the app is.
+    /// The ChatGPT app's conversations: each its own session, keyed by a number no process has
+    /// (above the kernel's largest pid). One shows once it works (the app keeps idle ones open
+    /// by the dozen), and leaves when it closes or once you have seen it finish.
+    fn sync_codex_app(&mut self, now: i64) {
+        let open: Vec<(u32, String, codex::Thread)> = self
+            .codex
+            .threads
+            .iter()
+            .filter(|(_, t)| t.app)
+            .map(|(id, t)| (app_key(id), id.clone(), t.clone()))
+            .collect();
+        let gone: Vec<u32> = self
+            .table
+            .sessions
+            .values()
+            .filter(|s| s.codex && s.desktop && !open.iter().any(|(k, _, _)| *k == s.pid))
+            .map(|s| s.pid)
+            .collect();
+        for key in gone {
+            self.end(key);
+        }
+        for (key, id, t) in open {
+            let shown = self.table.sessions.contains_key(&key);
+            let at_work = matches!(
+                t.status,
+                codex::Status::Working | codex::Status::Approval | codex::Status::Answer
+            );
+            if !shown && !at_work {
+                continue;
+            }
+            let a = self.table.codex(key, &t.cwd, Some(t.status), false, now);
+            if let Some(s) = self.table.sessions.get_mut(&key) {
+                s.desktop = true;
+                s.session_id = id;
+            }
+            if a.created {
+                self.ended.remove(&key);
+                if !self.order.contains(&key) {
+                    self.order.push(key);
+                }
+            }
+            self.dirty |= a.changed;
+            if let Some(Some(until)) = t.limit {
+                self.dirty |= self.table.limited(key, until, now);
+            }
+            if let Some(s) = self.table.sessions.get(&key) {
+                // Finished while the app is in front: a short celebration, then it leaves.
+                if a.changed && s.state == State::Done && self.in_front(s) {
+                    self.seen_at.insert(key, Instant::now() + SEEN_DONE);
+                }
+                if s.state == State::Idle {
+                    self.end(key);
+                }
+            }
+        }
+    }
+
+    /// Whether you are looking at a session: its terminal tab is in front, or (a session of an
+    /// app) the Claude app or the ChatGPT app is.
     fn in_front(&self, s: &Session) -> bool {
-        self.looking == Some(s.pid) || (s.desktop && self.desktop_front)
+        self.looking == Some(s.pid)
+            || (s.desktop && s.codex && self.chatgpt_front)
+            || (s.desktop && !s.codex && self.desktop_front)
     }
 
     /// Brings a session forward (its tab, or the Claude app at that session): it has been seen.
     fn open(&mut self, pid: u32) {
         let out = match self.table.sessions.get(&pid) {
+            Some(s) if s.desktop && s.codex => Out::OpenCodex(s.session_id.clone()),
             Some(s) if s.desktop && !s.session_id.is_empty() => {
                 Out::OpenDesktop(s.session_id.clone())
             }
@@ -1093,6 +1192,7 @@ impl Runtime {
         let _ = self.out.send(out);
         if self.table.looking_at(pid, now_ms()) {
             self.dirty = true;
+            self.drop_seen_app(pid);
         }
     }
 

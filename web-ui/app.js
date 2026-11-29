@@ -1724,7 +1724,7 @@
       .join("") +
     "</nav>";
   const agentHead = (id, n) =>
-    head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES)) + (id === "claude" ? claudeTabs("usage") : "");
+    head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES)) + (id === "claude" ? claudeTabs("usage") : id === "codex" ? codexTabs("usage") : "");
 
   // Clawd's states, each with a picture of its own. Those that suit a state come first in its list.
   const CLAWD_STATES = [
@@ -1795,12 +1795,9 @@
           { w: "w7", sub: names.length + " animations, each playing as it will on screen. Pick one for each state; Clawd changes at once." },
         ) +
         panel(
-          "Codex pet",
-          '<div class="pets" id="pets"><p class="empty">Loading…</p></div>' +
-            '<form class="petfind" id="petfind"><input type="search" id="petq" placeholder="Find a pet in the community gallery" aria-label="Find a pet in the community gallery" autocomplete="off"><button type="submit" class="btn">Search</button></form>' +
-            '<div class="pets" id="petres"></div>' +
-            '<p class="msg" id="petmsg" role="status"></p>',
-          { w: "w12", sub: "Codex sessions show a Codex pet: running while it works, waving when it needs you, jumping when it's done. Pick one you have, or find one in the gallery (petdex.dev, community-made; reached only when you search). Installed pets go to ~/.codex/pets, where Codex's own app finds them too." },
+          "Codex sessions",
+          '<p class="ptext">Codex sessions show Clawd with Codex\'s mark, or a Codex pet you pick. <a href="#/agent/codex/pet">Pick a pet on Codex → Pet</a>.</p>',
+          { w: "w12" },
         ) +
         "</div>" +
         '<p class="foot">Clawd follows the status Claude Code itself keeps for each session (in ~/.claude/sessions) and for each subagent: nothing to install. Waiting for the usage limit comes from the end of the session\'s transcript, where Claude Code notes the limit and when it resets; nothing else there is read. Clawd is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).</p>',
@@ -1927,12 +1924,89 @@
       }
     });
 
-    // Codex pets: the ones you have (Clawd with Codex's mark first), and the gallery's.
-    const petSay = (text, kind = "") => {
-      $("petmsg").textContent = text;
-      $("petmsg").dataset.kind = kind;
+  }
+
+  // Codex's page has two tabs: its usage, and its pet on the overlay.
+  const codexTabs = (on) =>
+    '<nav class="tabs" aria-label="Codex">' +
+    [
+      ["usage", "Usage", agentHash("codex", "1")],
+      ["pet", "Pet", "#/agent/codex/pet"],
+    ]
+      .map(([k, l, href]) => '<a href="' + href + '"' + (k === on ? ' aria-current="page"' : "") + ">" + l + "</a>")
+      .join("") +
+    "</nav>";
+
+  // A pet's animation from its sheet (8 frames across; 9 or 11 rows of 192 x 208 frames): the row
+  // Codex plays for a state, at a height in px.
+  const PET_MOODS = [
+    ["idle", "Idle", 0, 6, 1100],
+    ["working", "Working", 7, 6, 820],
+    ["needs", "Needs you", 3, 4, 700],
+    ["done", "Done", 4, 5, 840],
+    ["failed", "Stopped on an error", 5, 8, 1220],
+  ];
+  const petAnim = (src, mood, h) => {
+    const [, , row, frames, ms] = PET_MOODS.find((m) => m[0] === mood) || PET_MOODS[0];
+    const w = Math.round((h * 192) / 208);
+    return (
+      '<span class="pframe" style="width:' + w + "px;height:" + h + "px;--pw:" + w + "px;--pn:" + frames + ";--pms:" + ms + "ms;background-image:url('" + esc(src).replace(/'/g, "%27") + "');background-size:" + 8 * w + "px auto;background-position-y:" + -row * h + 'px" data-frames="' + frames + '"></span>'
+    );
+  };
+
+  async function pageCodexPet(gen) {
+    const top = head(agentIcon("codex", "big") + esc(agentName("codex"))) + codexTabs("pet");
+    paint(top + '<p class="empty">Loading…</p>');
+    let s;
+    try {
+      s = await loadSettings();
+    } catch (e) {
+      if (!stale(gen)) paint(errorHtml(e));
+      return;
+    }
+    if (stale(gen)) return;
+    const working = (s.config.overlay.pictures || {}).working || "";
+    const $ = (id) => document.getElementById(id);
+    paint(
+      top +
+        '<div class="grid">' +
+        panel("On Clawd", '<div class="pmoods" id="pmoods"></div>', { w: "w12", sub: "A Codex session on the overlay plays its pet: these are the moves it makes." }) +
+        panel(
+          "Your pets",
+          '<div class="pets" id="pets"><p class="empty">Loading…</p></div>' + '<p class="msg" id="petmsg" role="status"></p>',
+          { w: "w12", sub: "The pets in ~/.codex/pets, each playing as it works. Pick one, and every Codex session on Clawd plays it; Codex's own app picks from the same pets in its settings." },
+        ) +
+        panel(
+          "Find more",
+          '<form class="petfind" id="petfind"><input type="search" id="petq" placeholder="Find a pet in the community gallery" aria-label="Find a pet in the community gallery" autocomplete="off"><button type="submit" class="btn">Search</button></form>' +
+            '<div class="pets" id="petres"></div>' +
+            '<p class="msg" id="petfmsg" role="status"></p>',
+          { w: "w12", sub: "The community gallery, petdex.dev: reached only when you search. Installing puts the pet in ~/.codex/pets." },
+        ) +
+        "</div>",
+    );
+    const say = (id, text, kind = "") => {
+      $(id).textContent = text;
+      $(id).dataset.kind = kind;
     };
-    const sheet = (src) => '<span class="pframe"><img alt="" loading="lazy" src="' + esc(src) + '"></span>';
+    const save = async (name, done) => {
+      try {
+        const next = structuredClone((await get("/api/settings")).config);
+        next.overlay.codex_pet = name;
+        await send("PUT", "/api/settings", { config: next });
+        say("petmsg", done);
+        return true;
+      } catch (err) {
+        say("petmsg", err.message, "error");
+        return false;
+      }
+    };
+    const sheetOf = (name) => "/codex/pets/" + encodeURIComponent(name) + "/sheet";
+    const showMoods = (name, shown) => {
+      $("pmoods").innerHTML = name
+        ? PET_MOODS.map(([k, label]) => '<div class="pmood">' + petAnim(sheetOf(name), k, 96) + "<span>" + esc(label) + "</span></div>").join("") + '<p class="ptext">' + esc(shown) + "</p>"
+        : '<div class="pmood"><span class="pframe clawd big">' + clawdImg(working, false) + "</span><span>Clawd with Codex's mark</span></div>";
+    };
     const loadPets = async () => {
       let r;
       try {
@@ -1943,46 +2017,49 @@
       }
       if (stale(gen)) return;
       const chosen = r.chosen || "";
-      const tile = (name, shown, face) => '<button type="button" class="ptile" data-pet="' + esc(name) + '" aria-pressed="' + (name === chosen) + '">' + face + "<span>" + esc(shown) + "</span></button>";
+      const tile = (name, shown, face) => '<button type="button" class="ptile" data-pet="' + esc(name) + '" data-shown="' + esc(shown) + '" aria-pressed="' + (name === chosen) + '">' + face + "<span>" + esc(shown) + "</span></button>";
+      const pets = r.pets || [];
       $("pets").innerHTML =
-        tile("", "Clawd with Codex's mark", '<span class="pframe clawd">' + clawdImg(pic("working"), false) + "</span>") +
-        (r.pets || []).map((p) => tile(p.name, p.shown, sheet("/codex/pets/" + encodeURIComponent(p.name) + "/sheet"))).join("");
+        tile("", "Clawd with Codex's mark", '<span class="pframe clawd">' + clawdImg(working, false) + "</span>") +
+        pets.map((p) => tile(p.name, p.shown, petAnim(sheetOf(p.name), "working", 64))).join("");
+      const on = pets.find((p) => p.name === chosen);
+      showMoods(on ? on.name : "", on ? on.shown : "");
     };
     loadPets();
     $("pets").addEventListener("click", async (e) => {
       const t = e.target.closest(".ptile");
       if (!t) return;
       const name = t.dataset.pet;
-      if (await save((o) => (o.codex_pet = name), name ? "Codex sessions show " + t.textContent + "." : "Codex sessions show Clawd with Codex's mark.")) loadPets();
+      if (await save(name, name ? "Codex sessions play " + t.dataset.shown + "." : "Codex sessions show Clawd with Codex's mark.")) loadPets();
     });
     $("petfind").addEventListener("submit", async (e) => {
       e.preventDefault();
       const q = $("petq").value.trim();
-      petSay("Searching the gallery…");
+      say("petfmsg", "Searching the gallery…");
       let r;
       try {
         r = await get("/api/codex/petdex?q=" + encodeURIComponent(q));
       } catch (err) {
-        return petSay(err.message, "error");
+        return say("petfmsg", err.message, "error");
       }
       if (stale(gen)) return;
       const hits = r.pets || [];
-      petSay(hits.length ? hits.length + " of the gallery's " + r.total + " pets" + (q ? ' for "' + q + '"' : "") + "." : "No pet by that name.");
+      say("petfmsg", hits.length ? hits.length + " of the gallery's " + r.total + " pets" + (q ? ' for "' + q + '"' : "") + "." : "No pet by that name.");
       $("petres").innerHTML = hits
-        .map((p) => '<div class="ptile">' + sheet(p.sprite) + "<span>" + esc(p.name) + (p.kind ? ' <i>' + esc(p.kind) + "</i>" : "") + '</span><button type="button" class="btn" data-install="' + esc(p.slug) + '">Install</button></div>')
+        .map((p) => '<div class="ptile">' + petAnim(p.sprite, "working", 64) + "<span>" + esc(p.name) + (p.kind ? " <i>" + esc(p.kind) + "</i>" : "") + '</span><button type="button" class="btn" data-install="' + esc(p.slug) + '">Install</button></div>')
         .join("");
     });
     $("petres").addEventListener("click", async (e) => {
       const b = e.target.closest("[data-install]");
       if (!b) return;
       b.disabled = true;
-      petSay("Installing…");
+      say("petfmsg", "Installing…");
       try {
-        const r = await send("POST", "/api/codex/pets/install", { slug: b.dataset.install });
-        if (await save((o) => (o.codex_pet = r.name), "Installed: Codex sessions show it now.")) loadPets();
-        petSay("Installed: Codex sessions show it now.");
+        await send("POST", "/api/codex/pets/install", { slug: b.dataset.install });
+        say("petfmsg", "Installed: it's in Your pets now.");
+        loadPets();
       } catch (err) {
-        petSay(err.message, "error");
+        say("petfmsg", err.message, "error");
       } finally {
         b.disabled = false;
       }
@@ -3596,6 +3673,7 @@
         return pageSettings(gen, arg);
       case "agent": {
         if (aid === "claude" && parts[2] === "clawd") return pageClawd(gen);
+        if (aid === "codex" && parts[2] === "pet") return pageCodexPet(gen);
         const n = valid(parts[2], AGENT_RANGES) || "1";
         let d = /^\d{4}-\d{2}-\d{2}$/.test(parts[3] || "") ? parts[3] : today();
         if (d > today()) d = today();

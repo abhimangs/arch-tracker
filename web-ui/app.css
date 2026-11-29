@@ -1195,7 +1195,7 @@ svg.bico.logo[data-agent="claude"] { color: #d97757; }
 .ctile[hidden], .csec[hidden] { display: none; }
 .cnone { color: var(--mist); font-size: var(--t-s); }
 
-/* Codex pets: a sprite sheet shows its first frame (8 frames across, a row 52 px high). */
+/* Codex pets: a sprite sheet plays one row (8 frames across; the row and size set inline). */
 .pets { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
 .pets:empty { display: none; }
 .ptile {
@@ -1209,9 +1209,21 @@ button.ptile { cursor: pointer; }
 .ptile .btn { padding: 2px 10px; font-size: var(--t-xs); }
 button.ptile:hover, button.ptile:focus-visible { color: var(--text); background: var(--raise); outline: none; }
 .ptile[aria-pressed="true"] { color: var(--text); background: var(--raise); border-color: var(--text); }
-.pframe { display: block; width: 48px; height: 52px; overflow: hidden; }
-.pframe img { display: block; width: 800%; height: auto; }
-.pframe.clawd img { width: 64px; height: 51px; margin-left: -8px; }
+.pframe {
+  display: block; width: 59px; height: 64px; overflow: hidden; background-repeat: no-repeat;
+  animation: pet-play var(--pms, 1s) steps(var(--pn, 6)) infinite;
+}
+@keyframes pet-play { from { background-position-x: 0; } to { background-position-x: calc(var(--pn, 6) * var(--pw, 59px) * -1); } }
+@media (prefers-reduced-motion: reduce) { .pframe { animation: none; } }
+.pframe.clawd { animation: none; display: grid; place-items: center; }
+.pframe.clawd img { width: 64px; height: 51px; }
+.pframe.clawd.big { width: 120px; height: 96px; }
+.pframe.clawd.big img { width: 120px; height: 96px; }
+.pmoods { display: flex; flex-wrap: wrap; align-items: end; gap: 18px; }
+.pmood { display: grid; justify-items: center; gap: 6px; font-size: var(--t-xs); color: var(--mist); }
+.pmoods .ptext { flex-basis: 100%; margin: 0; }
+.ptext { color: var(--mist); }
+.ptext a { color: var(--text); }
 .petfind { display: flex; gap: 8px; margin: 12px 0 8px; }
 .petfind input { flex: 1; max-width: none; }
 

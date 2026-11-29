@@ -253,7 +253,7 @@ fn live_note(s: &crate::overlay::sessions::Session) -> Note {
         .rsplit('/')
         .next()
         .filter(|p| !p.is_empty())
-        .unwrap_or("its terminal");
+        .unwrap_or(if s.desktop { "the app" } else { "its terminal" });
     let work = s.turn_since.map_or(0, |t| s.since - t).max(0);
     let worked = if work >= 60_000 && s.state == State::Done {
         format!(", after {} of work", crate::tray::fmt_dur(work / 1000))
@@ -287,8 +287,11 @@ fn live_note(s: &crate::overlay::sessions::Session) -> Note {
             format!("In {project}. It needs your answer to go on."),
         ),
     };
-    // A session of the Claude app opens there; the others, their terminal.
-    let route = if s.desktop && !s.session_id.is_empty() {
+    // A session of the Claude app opens there, a conversation of the ChatGPT app there; the
+    // others, their terminal.
+    let route = if s.desktop && s.codex {
+        format!("codex:{}", s.session_id)
+    } else if s.desktop && !s.session_id.is_empty() {
         format!("desktop:{}", s.session_id)
     } else {
         format!("focus:{}", s.pid)

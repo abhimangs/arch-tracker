@@ -3,8 +3,10 @@
 //! happens, what each conversation is doing: idle, working, waiting for your approval or your
 //! answer, or stopped on an error. The overlay listens on the server's local socket
 //! ($CODEX_HOME/app-server-control/app-server-control.sock: a WebSocket over a Unix socket, with
-//! JSON-RPC messages) and only asks which conversations are open and, for each, its folder and
-//! state. It never starts, resumes or answers one, and reads nothing any of them says.
+//! JSON-RPC messages) and only asks which conversations are open and, for each, its folder, state
+//! and which app runs it. It never starts, resumes or answers one, and reads nothing any of them
+//! says. The ChatGPT app (Codex's desktop app) uses the same server, so its conversations come
+//! along: they have no terminal process, and are told apart by the app's name for itself.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -32,10 +34,12 @@ pub enum Status {
     Error,
 }
 
-/// An open conversation of a terminal session.
+/// An open conversation: of a terminal session, or of the ChatGPT app.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Thread {
     pub cwd: String,
+    /// It runs in the ChatGPT app (Codex's desktop app), not in a terminal.
+    pub app: bool,
     pub status: Status,
     /// Its last turn ran into the usage limit, which resets then (ms); None: unknown.
     pub limit: Option<Option<i64>>,
@@ -177,6 +181,12 @@ fn status_of(v: &serde_json::Value) -> Option<Status> {
         }
         _ => return None,
     })
+}
+
+/// Whether a conversation was started by the ChatGPT app ("Codex Desktop", "codex_work_desktop"),
+/// from the name the app gives the server.
+fn from_app(originator: &str) -> bool {
+    originator.to_ascii_lowercase().contains("desktop")
 }
 
 /// A reset time in ms, whether the server gave seconds or ms.
@@ -496,6 +506,7 @@ impl Server {
         };
         let new = Thread {
             cwd: t["cwd"].as_str().unwrap_or("").to_string(),
+            app: from_app(t["originator"].as_str().unwrap_or("")),
             status,
             limit: self.threads.get(id).and_then(|o| o.limit),
         };
@@ -592,6 +603,7 @@ mod tests {
             "old".into(),
             Thread {
                 cwd: "/x".into(),
+                app: false,
                 status: Status::Idle,
                 limit: None,
             },
@@ -635,9 +647,16 @@ mod tests {
             s.threads["b"],
             Thread {
                 cwd: "/home/u/api".into(),
+                app: false,
                 status: Status::Working,
                 limit: None
             }
+        );
+        // The ChatGPT app's conversations say so.
+        assert!(s.message(&msg(r#"{"method":"thread/started","params":{"thread":{"id":"c","cwd":"/home/u/web","originator":"Codex Desktop","status":{"type":"idle"}}}}"#), now));
+        assert!(s.threads["c"].app && !s.threads["b"].app);
+        assert!(
+            from_app("codex_work_desktop") && !from_app("codex-tui") && !from_app("codex_vscode")
         );
     }
 }

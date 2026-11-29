@@ -106,11 +106,14 @@ naming its id for the session).
 Codex sessions join the same Clawd, ranking, numbers and list. Codex runs each terminal session
 inside its own background server, and the overlay listens on that server's local socket for what each
 conversation is doing (working, waiting for your approval or your answer, done, stopped on an error,
-or out of its plan's limit) and its folder; it never starts, resumes or answers one. A Codex session
-plays a Codex pet if you pick one on the Clawd tab: running while it works, waving when it needs you,
-jumping when done. Pick one of yours (`~/.codex/pets`) or find one in the community gallery
-(petdex.dev, reached only when you search it); installing puts it in `~/.codex/pets`, where Codex's
-own app finds it too. Without a pet, a Codex session is Clawd with Codex's mark.
+or out of its plan's limit) and its folder; it never starts, resumes or answers one. Codex in the
+ChatGPT app runs on the same server, so its conversations show too: each from when it starts working
+until you have seen it finish (the ChatGPT window in front while you are there, or a click, which
+opens that conversation in the app). A Codex session plays a Codex pet if you pick one on the Codex
+page's **Pet** tab: running while it works, waving when it needs you, jumping when done. Pick one of
+yours (`~/.codex/pets`, WebP or PNG sheets) or find one in the community gallery (petdex.dev, reached
+only when you search it); installing puts it in `~/.codex/pets`, where Codex's own pet settings find
+it too. Without a pet, a Codex session is Clawd with Codex's mark.
 
 The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
@@ -331,7 +334,7 @@ are picked up live. You can change:
 - For Codex sessions the overlay asks Codex's local server only which conversations are open, their
   folders and their states; nothing they say is read. For a Claude app session, the app's own note
   is read at a click for two ids. The pet gallery (petdex.dev) is reached only when you search or
-  install from it on the Clawd tab: its list, at most once a day, and the pet's two files.
+  install from it on the Codex page's Pet tab: its list, at most once a day, and the pet's two files.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 

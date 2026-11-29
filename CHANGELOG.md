@@ -35,8 +35,14 @@ All notable changes to this project are documented here. The format follows
   or answer, done, stopped on an error, out of its plan's limit), over its local socket, read-only.
 - Codex pets: a Codex session plays a pet (running while it works, waving when it needs you, jumping
   when done, sorry on an error). Pick one you have or find one in the community gallery (petdex.dev)
-  on the Clawd tab; installing puts it in ~/.codex/pets for Codex's app too. Without one, Clawd
+  on the Codex page's Pet tab; installing puts it in ~/.codex/pets for Codex's app too. Without one, Clawd
   wears Codex's mark.
+- Codex in the ChatGPT app: its conversations show on Clawd like terminal ones (they use the same
+  Codex server), from when one starts working until you have seen it finish; a click on Clawd or
+  its notice opens that conversation in the app (codex://threads/…), and while the ChatGPT window is
+  in front its finished ones count as seen.
+- Codex's page has a **Pet** tab: your pets, each playing, the moves the chosen one makes on Clawd,
+  and the gallery. Sheets may be PNG too (some gallery pets are).
 - Claude app sessions: sessions in the Claude app's Code tab count as seen while the app is in front
   (they stayed done until clicked), and a click on Clawd (or their notice) opens that very session
   in the app.

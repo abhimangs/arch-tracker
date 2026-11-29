@@ -343,6 +343,7 @@ fn overlay_run() -> Result<()> {
             overlay::Out::Status(st) => println!("status: {}", serde_json::to_string(&st)?),
             overlay::Out::Jump(pid) => println!("jump to {pid}"),
             overlay::Out::OpenDesktop(s) => println!("open in the Claude app: {s}"),
+            overlay::Out::OpenCodex(t) => println!("open in the ChatGPT app: {t}"),
             overlay::Out::Size(px) => println!("size {px}"),
             overlay::Out::OpenSettings => println!("open settings"),
         }

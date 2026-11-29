@@ -103,10 +103,15 @@ pub async fn sheet(Path(name): Path<String>) -> Response {
     let Some(path) = pets::sheet_path(&name) else {
         return err(StatusCode::NOT_FOUND, "not found");
     };
+    let kind = if path.extension().is_some_and(|x| x == "png") {
+        "image/png"
+    } else {
+        "image/webp"
+    };
     match tokio::fs::read(&path).await {
         Ok(bytes) => (
             [
-                (header::CONTENT_TYPE, "image/webp"),
+                (header::CONTENT_TYPE, kind),
                 (header::CACHE_CONTROL, "private, max-age=300"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
@@ -232,17 +237,19 @@ async fn put(slug: &str, sprite: &str, meta: &str, shown: &str) -> anyhow::Resul
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir(&tmp)?;
     let done = async {
-        fetch(sprite, &tmp.join("spritesheet.webp"), 16 << 20).await?;
+        fetch(sprite, &tmp.join("sheet.part"), 16 << 20).await?;
         fetch(meta, &tmp.join("theirs.json"), 64 << 10).await?;
-        let bytes = std::fs::read(tmp.join("spritesheet.webp"))?;
-        let ok = image_webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
-            .ok()
-            .and_then(|d| {
-                let (w, h) = d.dimensions();
-                pets::layout(w, h)
-            })
+        let bytes = std::fs::read(tmp.join("sheet.part"))?;
+        // The gallery serves some sheets as PNG under a .webp name: kept as what they are.
+        let kind = pets::kind_of(&bytes);
+        let ok = pets::dimensions(&bytes)
+            .and_then(|(w, h)| pets::layout(w, h))
             .is_some();
-        anyhow::ensure!(ok, "its file isn't a pet's sprite sheet");
+        let (Some(kind), true) = (kind, ok) else {
+            anyhow::bail!("its file isn't a pet's sprite sheet");
+        };
+        let file = format!("spritesheet.{kind}");
+        std::fs::rename(tmp.join("sheet.part"), tmp.join(&file))?;
         // Our own short pet.json: the name it goes by, a line about it, its sheet.
         let theirs: Value = std::fs::read_to_string(tmp.join("theirs.json"))
             .ok()
@@ -258,7 +265,7 @@ async fn put(slug: &str, sprite: &str, meta: &str, shown: &str) -> anyhow::Resul
             "id": slug,
             "displayName": shown.chars().take(60).collect::<String>(),
             "description": about,
-            "spritesheetPath": "spritesheet.webp",
+            "spritesheetPath": file,
         });
         std::fs::write(tmp.join("pet.json"), serde_json::to_vec_pretty(&manifest)?)?;
         std::fs::remove_file(tmp.join("theirs.json"))?;
@@ -272,4 +279,32 @@ async fn put(slug: &str, sprite: &str, meta: &str, shown: &str) -> anyhow::Resul
         let _ = std::fs::remove_dir_all(&tmp);
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Installs a gallery pet whose sheet is a PNG served under a .webp name (network; run
+    /// alone: it points CODEX_HOME at a scratch folder).
+    #[tokio::test]
+    #[ignore]
+    async fn installs_a_png_pet_from_the_gallery() {
+        let home = std::env::temp_dir().join(format!("at-petput-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: this test runs alone (ignored by default), nothing else reads the variable.
+        unsafe { std::env::set_var("CODEX_HOME", &home) };
+        put(
+            "dragon-default",
+            "https://assets.petdex.dev/pets/dragon-default-2c978b0fed67/sprite.png",
+            "https://assets.petdex.dev/pets/dragon-default-2c978b0fed67/petjson.json",
+            "dragon",
+        )
+        .await
+        .unwrap();
+        let sheet = pets::sheet_path("dragon-default").unwrap();
+        assert!(sheet.ends_with("spritesheet.png"));
+        assert!(pets::Pet::load("dragon-default", &[64]).unwrap().has(64));
+        std::fs::remove_dir_all(&home).ok();
+    }
 }

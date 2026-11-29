@@ -1,5 +1,5 @@
 //! Codex pets. A pet is a folder in $CODEX_HOME/pets/<name>/: pet.json and one sprite sheet
-//! (spritesheet.webp), 8 columns by 9 rows (11 in its second version) of 192 × 208 frames, a row
+//! (spritesheet.webp, or .png), 8 columns by 9 rows (11 in its second version) of 192 × 208 frames, a row
 //! per animation. Codex's app plays them; the overlay plays them for Codex sessions, a row per
 //! state, each frame scaled once to the size shown and then only copied.
 
@@ -111,7 +111,10 @@ pub fn sheet_path(name: &str) -> Option<PathBuf> {
     } else {
         m.spritesheet_path
     };
-    if file.contains('/') || file.starts_with('.') || !file.ends_with(".webp") {
+    if file.contains('/')
+        || file.starts_with('.')
+        || !(file.ends_with(".webp") || file.ends_with(".png"))
+    {
         return None;
     }
     let p = folder.join(file);
@@ -153,25 +156,74 @@ pub fn layout(w: u32, h: u32) -> Option<(u32, (u32, u32))> {
     })
 }
 
-/// Reads a sheet: its size and its pixels, premultiplied RGBA.
-pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let mut d =
-        image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).context("not a WebP picture")?;
-    let (w, h) = d.dimensions();
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// A sheet's file kind from its first bytes: "png" or "webp" (None: neither).
+pub fn kind_of(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(PNG_MAGIC) {
+        Some("png")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// A sheet's size from its header alone.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    match kind_of(bytes)? {
+        "png" => {
+            let r = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .ok()?;
+            let i = r.info();
+            Some((i.width, i.height))
+        }
+        _ => image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+            .ok()
+            .map(|d| d.dimensions()),
+    }
+}
+
+/// Reads a PNG sheet as straight RGBA.
+fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
+    d.set_transformations(png::Transformations::normalize_to_color8());
+    let mut r = d.read_info().context("not a PNG picture")?;
+    let (w, h) = (r.info().width, r.info().height);
     if w as u64 * h as u64 > 4096 * 4096 {
         bail!("the sheet is too big");
     }
-    let n = d.output_buffer_size().context("the sheet is too big")?;
+    let n = r.output_buffer_size().context("the sheet is too big")?;
     let mut buf = vec![0u8; n];
-    d.read_image(&mut buf).context("could not read the sheet")?;
-    let mut rgba = if d.has_alpha() {
-        buf
-    } else {
-        buf.as_chunks::<3>()
+    let f = r.next_frame(&mut buf).context("could not read the sheet")?;
+    let px = &buf[..f.line_size * h as usize];
+    let rgba = match f.color_type {
+        png::ColorType::Rgba => px.to_vec(),
+        png::ColorType::Rgb => px
+            .as_chunks::<3>()
             .0
             .iter()
             .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect()
+            .collect(),
+        png::ColorType::GrayscaleAlpha => px
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Grayscale => px.iter().flat_map(|g| [*g, *g, *g, 255]).collect(),
+        png::ColorType::Indexed => bail!("could not read the sheet's colours"),
+    };
+    Ok((w, h, rgba))
+}
+
+/// Reads a sheet: its size and its pixels, premultiplied RGBA.
+pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h, mut rgba) = if kind_of(bytes) == Some("png") {
+        decode_png(bytes)?
+    } else {
+        decode_webp(bytes)?
     };
     for p in rgba.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
@@ -184,6 +236,29 @@ pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w, h, rgba))
 }
 
+/// Reads a WebP sheet as straight RGBA.
+fn decode_webp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut d =
+        image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).context("not a WebP picture")?;
+    let (w, h) = d.dimensions();
+    if w as u64 * h as u64 > 4096 * 4096 {
+        bail!("the sheet is too big");
+    }
+    let n = d.output_buffer_size().context("the sheet is too big")?;
+    let mut buf = vec![0u8; n];
+    d.read_image(&mut buf).context("could not read the sheet")?;
+    let rgba = if d.has_alpha() {
+        buf
+    } else {
+        buf.as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect()
+    };
+    Ok((w, h, rgba))
+}
+
 /// A pet's frames at the heights shown (Clawd's, the list's).
 pub struct Pet {
     frames: HashMap<(Mood, u32, u32), Pixmap>,
@@ -192,7 +267,7 @@ pub struct Pet {
 impl Pet {
     /// Reads a pet and scales the frames the overlay plays to each height.
     pub fn load(name: &str, heights: &[u32]) -> Result<Pet> {
-        let path = sheet_path(name).context("no such pet, or not a WebP sheet")?;
+        let path = sheet_path(name).context("no such pet, or its sheet is neither WebP nor PNG")?;
         Pet::from_sheet(&path, heights)
     }
 
@@ -286,6 +361,49 @@ mod tests {
         assert_eq!(&f.data()[mid..mid + 3], &[60, 175, 200]);
         assert!(pet.has(26) && pet.frame(Mood::Waving, 3, 26).is_some());
         assert!(pet.frame(Mood::Waving, 4, 26).is_none());
+    }
+
+    #[test]
+    fn a_png_sheet_reads_like_a_webp_one() {
+        let (w, h) = (8 * 24u32, 11 * 26u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for (i, p) in px.chunks_mut(4).enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            p.copy_from_slice(&[(x / 24 * 30) as u8, (y / 26 * 20) as u8, 90, 255]);
+        }
+        let mut bytes = vec![];
+        {
+            let mut e = png::Encoder::new(&mut bytes, w, h);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().unwrap().write_image_data(&px).unwrap();
+        }
+        assert_eq!(kind_of(&bytes), Some("png"));
+        assert_eq!(dimensions(&bytes), Some((w, h)));
+        assert_eq!(layout(w, h), Some((11, (24, 26))));
+        let dir = std::env::temp_dir().join(format!("at-pet-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sheet = dir.join("spritesheet.png");
+        std::fs::write(&sheet, &bytes).unwrap();
+        let pet = Pet::from_sheet(&sheet, &[26]).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        // Waving is row 3: frame 1 is the colour of (column 1, row 3).
+        let f = pet.frame(Mood::Waving, 1, 26).unwrap();
+        let mid = ((13 * f.width() + 12) * 4) as usize;
+        assert_eq!(&f.data()[mid..mid + 3], &[30, 60, 90]);
+        assert_eq!(kind_of(b"RIFF\0\0\0\0WEBPVP8L"), Some("webp"));
+        assert_eq!(kind_of(b"GIF89a"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn every_installed_pet_loads() {
+        let all = installed();
+        assert!(!all.is_empty());
+        for (name, _) in all {
+            let pet = Pet::load(&name, &[64]).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert!(pet.has(64), "{name}");
+        }
     }
 
     #[test]

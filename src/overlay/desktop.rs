@@ -76,6 +76,20 @@ fn app_session_in(root: &Path, cli_session: &str) -> Option<String> {
     None
 }
 
+/// The link that opens a Codex conversation in the ChatGPT app (which handles codex:// links),
+/// when the id is one Codex makes (a UUID).
+pub fn codex_link(thread: &str) -> Option<String> {
+    let ok = !thread.is_empty()
+        && thread.len() <= 64
+        && thread.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    ok.then(|| format!("codex://threads/{thread}"))
+}
+
+/// Whether a window is the ChatGPT app's (its desktop file or window class).
+pub fn is_chatgpt(desktop_file: &str, class: &str) -> bool {
+    desktop_file.eq_ignore_ascii_case("chatgpt") || class.eq_ignore_ascii_case("chatgpt")
+}
+
 /// The link that opens a session in the Claude app: that very session when the app's note for it
 /// is found, else its list of sessions waiting for you.
 pub fn link(cli_session: &str) -> String {
@@ -120,6 +134,15 @@ mod tests {
         assert_eq!(id("c0ffee00-0000-4000-8000-000000000009"), None);
         std::fs::remove_dir_all(&dir).ok();
         assert!(is_desktop("claude-desktop") && is_desktop("local-agent"));
+        assert_eq!(
+            codex_link("019a0b83-d011-7452-9e37-7ded8e4d713c").as_deref(),
+            Some("codex://threads/019a0b83-d011-7452-9e37-7ded8e4d713c")
+        );
+        assert_eq!(codex_link("x/../settings"), None);
+        assert_eq!(codex_link(""), None);
+        assert!(
+            is_chatgpt("chatgpt", "") && is_chatgpt("", "ChatGPT") && !is_chatgpt("brave", "x")
+        );
         assert!(!is_desktop("cli") && !is_desktop("claude-vscode"));
     }
 }
