@@ -10,6 +10,7 @@ pub mod hermes;
 pub mod hyprland;
 pub mod idle;
 pub mod kwin;
+pub mod locker;
 pub mod media;
 pub mod opencode;
 pub mod running;

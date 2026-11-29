@@ -35,6 +35,8 @@ pub enum Event {
     },
     IdleUnavailable(String),
     Locked(bool),
+    /// A lock screen that tells nobody else (hyprlock, swaylock…) ended: see sources::locker.
+    LockerGone(u32),
     Sleep {
         going: bool,
         done: Option<oneshot::Sender<()>>,
@@ -193,6 +195,7 @@ async fn run_async() -> Result<()> {
 
     let mut tracker = Tracker::new(store, cfg.clone(), shared.clone(), conn.clone());
     tracker.set_wm(wm.clone());
+    tracker.set_events(tx.clone());
     tracker.set_config_error(cfg_error);
     tracker.start();
 

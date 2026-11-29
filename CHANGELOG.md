@@ -33,6 +33,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A locked screen on Hyprland, Sway and other desktops whose lock screens tell nobody (hyprlock,
+  swaylock, gtklock, waylock): a running one now counts as locked, not idle, and the unlock is
+  noticed the moment it ends.
 - Codex sessions on the overlay, with the same ranking, numbers, list and notices as Claude's: from
   what Codex's own background server says of each conversation (working, waiting for your approval
   or answer, done, stopped on an error, out of its plan's limit), over its local socket, read-only.

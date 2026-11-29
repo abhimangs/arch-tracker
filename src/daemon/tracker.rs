@@ -312,6 +312,10 @@ pub struct Tracker {
     kwin_backoff_ms: i64,
     /// The desktop the windows come from (the KWin script is reloaded only on Plasma).
     wm: crate::sources::wm::Wm,
+    /// Where the tracker's own events go (a lock screen's end is told through it).
+    events: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
+    /// A running lock screen that tells nobody else (hyprlock, swaylock…): its pid.
+    locker: Option<u32>,
     /// KWin's focused window and its caption, and when either last changed.
     focus_key: Option<(String, String)>,
     focus_changed_at: i64,
@@ -386,6 +390,11 @@ impl Tracker {
         self.wm = wm;
     }
 
+    /// Where the tracker's own events go.
+    pub fn set_events(&mut self, tx: tokio::sync::mpsc::UnboundedSender<Event>) {
+        self.events = Some(tx);
+    }
+
     fn build(store: Store, cfg: Config, shared: SharedRef, conn: Option<zbus::Connection>) -> Self {
         let now = now_ms();
         let paused = stored_pause(&store, now);
@@ -412,6 +421,8 @@ impl Tracker {
             kwin_retry_at: 0,
             kwin_backoff_ms: KWIN_RETRY_MIN_MS,
             wm: crate::sources::wm::Wm::Kwin,
+            events: None,
+            locker: None,
             focus_key: None,
             focus_changed_at: 0,
             regrace: false,
@@ -544,6 +555,14 @@ impl Tracker {
                     tracing::info!("screen {}", if l { "locked" } else { "unlocked" });
                 }
             }
+            Event::LockerGone(pid) => {
+                if self.locker == Some(pid) {
+                    self.locker = None;
+                    if !self.locked() {
+                        tracing::info!("screen unlocked");
+                    }
+                }
+            }
             Event::Sleep { going, done } => {
                 tracing::info!("{}", if going { "going to sleep" } else { "woke up" });
                 self.suspended = going;
@@ -601,7 +620,32 @@ impl Tracker {
     }
 
     fn locked(&self) -> bool {
-        self.screensaver_locked || self.logind_locked
+        self.screensaver_locked || self.logind_locked || self.locker.is_some()
+    }
+
+    /// On desktops whose lock screens tell nobody (all but Plasma and GNOME), a running one is
+    /// the lock, from this tick until it ends (told at once by its pidfd).
+    fn look_for_locker(&mut self, procs: Option<&ProcTable>) {
+        use crate::sources::{locker, wm::Wm};
+        if self.locker.is_some() || matches!(self.wm, Wm::Kwin | Wm::Gnome) {
+            return;
+        }
+        let (Some(procs), Some(tx)) = (procs, &self.events) else {
+            return;
+        };
+        let Some((pid, name)) = locker::find(procs) else {
+            return;
+        };
+        match locker::watch(pid, tx.clone()) {
+            Ok(()) => {
+                let was = self.locked();
+                self.locker = Some(pid);
+                if !was {
+                    tracing::info!("screen locked ({name})");
+                }
+            }
+            Err(e) => tracing::debug!("lock screen {pid} not watched: {e:#}"),
+        }
     }
 
     /// When the tracker wants to be woken without an event (see on_deadline).
@@ -729,6 +773,7 @@ impl Tracker {
         }
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
         let procs = (self.paused.is_none() && !self.suspended).then(ProcTable::read);
+        self.look_for_locker(procs.as_ref());
         // Locked or away, what the windows show doesn't change anything: they aren't looked into.
         if !(self.locked() || self.input_idle) {
             self.refresh_terminals(now, true, procs.as_ref()).await;
@@ -2018,6 +2063,49 @@ mod tests {
             (at + 1_000, at + 60_000),
             "the gap goes on after the jump"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lock_screen_process_locks_until_it_ends() {
+        use crate::sources::terminal::procfs::Stat;
+        let mut t = test_tracker();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set_events(tx);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let procs = ProcTable::from_procs(vec![Stat {
+            pid: child.id(),
+            comm: "swaylock".into(),
+            ppid: 1,
+            tty_nr: 0,
+            tpgid: -1,
+            utime: 0,
+            stime: 0,
+            cutime: 0,
+            cstime: 0,
+            start: 0,
+        }]);
+        // Plasma says so itself: a lock screen process isn't looked for there.
+        t.look_for_locker(Some(&procs));
+        assert!(!t.locked());
+        t.set_wm(crate::sources::wm::Wm::Sway(std::path::PathBuf::from(
+            "/nonexistent",
+        )));
+        t.look_for_locker(Some(&procs));
+        assert!(t.locked());
+        // Another process ending changes nothing.
+        t.handle(Event::LockerGone(child.id() + 1)).await;
+        assert!(t.locked());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("told in time")
+            .unwrap();
+        t.handle(ev).await;
+        assert!(!t.locked(), "unlocked the moment it ended");
     }
 
     #[tokio::test(flavor = "current_thread")]
