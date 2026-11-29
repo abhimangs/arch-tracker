@@ -556,12 +556,9 @@ impl Tracker {
                 }
             }
             Event::LockerGone(pid) => {
-                if self.locker == Some(pid) {
-                    self.locker = None;
-                    if !self.locked() {
-                        tracing::info!("screen unlocked");
-                    }
-                }
+                let procs = (self.locker == Some(pid) && self.paused.is_none() && !self.suspended)
+                    .then(ProcTable::read);
+                self.locker_gone(pid, procs.as_ref());
             }
             Event::Sleep { going, done } => {
                 tracing::info!("{}", if going { "going to sleep" } else { "woke up" });
@@ -645,6 +642,19 @@ impl Tracker {
                 }
             }
             Err(e) => tracing::debug!("lock screen {pid} not watched: {e:#}"),
+        }
+    }
+
+    /// The lock screen ended. Another one still running (two lock screens, or a new one already
+    /// started) keeps the screen locked: looked for at once, not on the next tick.
+    fn locker_gone(&mut self, pid: u32, procs: Option<&ProcTable>) {
+        if self.locker != Some(pid) {
+            return;
+        }
+        self.locker = None;
+        self.look_for_locker(procs);
+        if !self.locked() {
+            tracing::info!("screen unlocked");
         }
     }
 
@@ -2106,6 +2116,47 @@ mod tests {
             .unwrap();
         t.handle(ev).await;
         assert!(!t.locked(), "unlocked the moment it ended");
+    }
+
+    #[tokio::test]
+    async fn a_second_lock_screen_keeps_the_screen_locked_when_the_first_ends() {
+        use crate::sources::terminal::procfs::Stat;
+        let stat = |pid: u32| Stat {
+            pid,
+            comm: "hyprlock".into(),
+            ppid: 1,
+            tty_nr: 0,
+            tpgid: -1,
+            utime: 0,
+            stime: 0,
+            cutime: 0,
+            cstime: 0,
+            start: 0,
+        };
+        let mut t = test_tracker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set_events(tx);
+        t.set_wm(crate::sources::wm::Wm::Hyprland(std::path::PathBuf::from(
+            "/nonexistent",
+        )));
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let (mut a, mut b) = (spawn(), spawn());
+        t.look_for_locker(Some(&ProcTable::from_procs(vec![stat(a.id())])));
+        assert!(t.locked());
+        a.kill().unwrap();
+        a.wait().unwrap();
+        // The first ends while the second still runs: still locked, now on the second.
+        t.locker_gone(a.id(), Some(&ProcTable::from_procs(vec![stat(b.id())])));
+        assert!(t.locked());
+        b.kill().unwrap();
+        b.wait().unwrap();
+        t.locker_gone(b.id(), Some(&ProcTable::from_procs(vec![])));
+        assert!(!t.locked());
     }
 
     #[tokio::test(flavor = "current_thread")]

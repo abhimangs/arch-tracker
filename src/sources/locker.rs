@@ -6,7 +6,7 @@
 use crate::daemon::Event;
 use crate::sources::terminal::procfs::ProcTable;
 use anyhow::{Context, Result};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -35,10 +35,22 @@ pub fn watch(pid: u32, tx: UnboundedSender<Event>) -> Result<()> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("pidfd_open");
     }
-    // SAFETY: fd is a new descriptor owned by nothing else; the OwnedFd lives inside the AsyncFd
-    // and is neither replaced nor closed while registered.
-    let fd = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fd)) }
-        .context("watching the lock screen")?;
+    // SAFETY: fd is the new descriptor; taken over here so every return below closes it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Already ended (a lock screen that exited but isn't reaped yet still shows in /proc): not a
+    // lock, or the screen would flicker locked for a moment.
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polls one valid descriptor without waiting.
+    if unsafe { libc::poll(&mut p, 1, 0) } != 0 {
+        anyhow::bail!("it has ended already");
+    }
+    // SAFETY: the OwnedFd lives inside the AsyncFd and is neither replaced nor closed while
+    // registered.
+    let fd = unsafe { AsyncFd::register(fd) }.context("watching the lock screen")?;
     tokio::spawn(async move {
         // A pidfd turns readable when its process ends; an error means the same for us.
         let _ = fd.readable().await;
@@ -96,5 +108,19 @@ mod tests {
         assert!(matches!(ev, Some(Event::LockerGone(p)) if p == child.id()));
         // A process that is gone can't be watched.
         assert!(watch(child.id(), tokio::sync::mpsc::unbounded_channel().0).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lock_screen_that_ended_but_is_not_reaped_is_not_a_lock() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        child.kill().unwrap();
+        // Not waited for yet: a zombie, still in /proc.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(std::path::Path::new(&format!("/proc/{}", child.id())).exists());
+        assert!(watch(child.id(), tokio::sync::mpsc::unbounded_channel().0).is_err());
+        child.wait().unwrap();
     }
 }
