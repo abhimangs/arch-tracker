@@ -823,6 +823,9 @@ impl Runtime {
             Cmd::Codex(list) => {
                 if list != self.codex_procs {
                     self.codex_procs = list;
+                    // A process started, stopped or began or ended work: what its conversation
+                    // does is asked again (answers come in as they arrive).
+                    self.codex.relook();
                     self.sync_codex();
                 }
             }

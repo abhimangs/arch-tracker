@@ -64,6 +64,8 @@ pub struct Server {
     pub threads: HashMap<String, Thread>,
     /// When the plan's usage limits reset (ms), from the server's last report.
     resets: Option<i64>,
+    /// The server has answered the overlay's hello: questions can go out.
+    ready: bool,
 }
 
 /// Codex's home: $CODEX_HOME, else ~/.codex.
@@ -200,6 +202,7 @@ impl Server {
             reading: HashMap::new(),
             threads: HashMap::new(),
             resets: None,
+            ready: false,
         }
     }
 
@@ -231,8 +234,17 @@ impl Server {
         id
     }
 
+    /// Asks again which conversations are open and what each does (a Codex process started or
+    /// stopped working: in case a change wasn't announced to this connection).
+    pub fn relook(&mut self) {
+        if self.ready {
+            self.request("thread/loaded/list", serde_json::json!({}));
+        }
+    }
+
     fn down(&mut self) -> bool {
         let changed = !self.threads.is_empty();
+        self.ready = false;
         self.threads.clear();
         self.reading.clear();
         self.inbuf.clear();
@@ -374,12 +386,20 @@ impl Server {
             let result = &v["result"];
             if id == 1 {
                 // Initialized: then the conversations already open.
+                self.ready = true;
                 self.send(serde_json::json!({"method": "initialized"}));
                 self.request("thread/loaded/list", serde_json::json!({}));
                 self.request("account/rateLimits/read", serde_json::json!(null));
                 return false;
             }
             if let Some(ids) = result["data"].as_array() {
+                // A first page that doesn't name a conversation we know: it was closed unseen.
+                let open: Vec<&str> = ids.iter().filter_map(|t| t.as_str()).collect();
+                let gone = result["nextCursor"].is_null()
+                    && self.threads.keys().any(|k| !open.contains(&k.as_str()));
+                if gone {
+                    self.threads.retain(|k, _| open.contains(&k.as_str()));
+                }
                 for t in ids.iter().filter_map(|t| t.as_str()) {
                     let id = self.request("thread/read", serde_json::json!({"threadId": t}));
                     self.reading.insert(id, t.to_string());
@@ -387,7 +407,7 @@ impl Server {
                 if let Some(c) = result["nextCursor"].as_str() {
                     self.request("thread/loaded/list", serde_json::json!({"cursor": c}));
                 }
-                return false;
+                return gone;
             }
             if self.reading.remove(&id).is_some() {
                 return self.thread(&result["thread"]);
@@ -550,6 +570,38 @@ mod tests {
         assert!(s.message(
             &msg(r#"{"method":"thread/closed","params":{"threadId":"t1"}}"#),
             now
+        ));
+        assert!(s.threads.is_empty());
+    }
+
+    #[test]
+    fn looks_again_only_once_greeted() {
+        let mut s = server();
+        s.relook();
+        assert!(
+            s.outbuf.is_empty(),
+            "no question before the hello is answered"
+        );
+        let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        s.message(&msg(r#"{"id":1,"result":{}}"#), Instant::now());
+        s.outbuf.clear();
+        s.relook();
+        assert!(!s.outbuf.is_empty());
+        // A conversation known but no longer listed was closed unseen.
+        s.threads.insert(
+            "old".into(),
+            Thread {
+                cwd: "/x".into(),
+                status: Status::Idle,
+                limit: None,
+            },
+        );
+        let id = s.next_id - 1;
+        assert!(s.message(
+            &msg(&format!(
+                r#"{{"id":{id},"result":{{"data":[],"nextCursor":null}}}}"#
+            )),
+            Instant::now()
         ));
         assert!(s.threads.is_empty());
     }
