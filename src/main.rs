@@ -427,7 +427,9 @@ fn print_status(v: &serde_json::Value) {
     let desktop = src("kwin/desktop")
         .and_then(|d| d.as_str())
         .unwrap_or("KDE Plasma");
-    let windows = if flag("/sources/kwin/ok") {
+    let windows = if src("kwin/supported").and_then(|s| s.as_bool()) == Some(false) {
+        format!("can't be read on {desktop} (see arch-tracker doctor)")
+    } else if flag("/sources/kwin/ok") {
         let n = num("/sources/kwin/windows").unwrap_or(0);
         format!("ok, {n} from {desktop}")
     } else if desktop == "KDE Plasma" {

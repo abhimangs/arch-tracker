@@ -151,6 +151,11 @@ async fn run_async() -> Result<()> {
         Wm::Sway(sock) => crate::sources::sway::spawn(sock.clone(), tx.clone()),
         Wm::Niri(sock) => crate::sources::niri::spawn(sock.clone(), tx.clone()),
         Wm::Gnome => {}
+        Wm::Unsupported(name) => tracing::warn!(
+            "windows can't be read on {name}: arch-tracker reads them on {}; idle time, media, \
+             terminals and agents still work",
+            crate::sources::wm::SUPPORTED
+        ),
     }
 
     if wm == Wm::Gnome {

@@ -314,14 +314,25 @@ pub async fn run() -> anyhow::Result<()> {
             "The KWin script is reloaded automatically. If this persists: systemctl --user restart arch-tracker",
         ),
     };
-    r.line(
-        src["kwin"]["ok"].as_bool().unwrap_or(false),
-        &format!(
-            "{desktop} window tracking through {source} ({} windows)",
-            src["kwin"]["windows"]
-        ),
-        fix,
-    );
+    if src["kwin"]["supported"].as_bool() == Some(false) {
+        r.line(
+            false,
+            &format!("window tracking on {desktop}"),
+            &format!(
+                "Windows can't be read on {desktop}: arch-tracker reads them on {}.\nIdle time, media, terminals, agents and the browser extension still work.",
+                crate::sources::wm::SUPPORTED
+            ),
+        );
+    } else {
+        r.line(
+            src["kwin"]["ok"].as_bool().unwrap_or(false),
+            &format!(
+                "{desktop} window tracking through {source} ({} windows)",
+                src["kwin"]["windows"]
+            ),
+            fix,
+        );
+    }
     r.line(
         src["idle"]["ok"].as_bool().unwrap_or(false),
         &if desktop == "GNOME" {

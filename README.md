@@ -166,7 +166,9 @@ Screenshots use made-up data (`arch-tracker demo`) in the OLED theme; `node scri
 
 Requires Arch Linux (or a derivative) on x86_64 or aarch64 (ARM64), with KDE Plasma 6, GNOME
 45 to 51, Hyprland, Sway or niri on Wayland (see [GNOME](#gnome) and [Hyprland, Sway and
-niri](#hyprland-sway-and-niri) for what differs there).
+niri](#hyprland-sway-and-niri) for what differs there). On any other desktop (COSMIC, labwc,
+river, Wayfire, X11 sessions) windows can't be read, which `arch-tracker doctor` says; idle time,
+media, terminals and agents still work.
 
 **From a release:** download `arch-tracker-<version>-1-x86_64.pkg.tar.zst` (or `-1-aarch64.pkg.tar.zst` on
 ARM64) from [Releases](https://github.com/abhimangs/arch-tracker/releases) and install it:

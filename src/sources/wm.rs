@@ -13,19 +13,30 @@ pub enum Wm {
     Sway(PathBuf),
     /// niri's IPC socket.
     Niri(PathBuf),
+    /// A desktop whose windows can't be read (its name, as the session gives it): idle time,
+    /// media, terminals and agents still work, windows and focus don't.
+    Unsupported(String),
 }
 
 impl Wm {
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Wm::Kwin => "KDE Plasma",
             Wm::Gnome => "GNOME",
             Wm::Hyprland(_) => "Hyprland",
             Wm::Sway(_) => "Sway",
             Wm::Niri(_) => "niri",
+            Wm::Unsupported(name) => name,
         }
     }
+
+    pub fn supported(&self) -> bool {
+        !matches!(self, Wm::Unsupported(_))
+    }
 }
+
+/// What the daemon says about a desktop it can't read windows from.
+pub const SUPPORTED: &str = "KDE Plasma, GNOME, Hyprland, Sway and niri";
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -38,9 +49,15 @@ fn runtime_dir() -> PathBuf {
 }
 
 /// From what the compositor exported (its socket variables, then XDG_CURRENT_DESKTOP), else from
-/// the sockets it left in the runtime folder; KDE Plasma when nothing says otherwise.
+/// the sockets it left in the runtime folder. A desktop it names that none of those is, or an X11
+/// session, is unsupported; KDE Plasma when nothing says anything (a service started before the
+/// session handed over its variables).
 pub fn detect() -> Wm {
-    let run = runtime_dir();
+    detect_from(var, &runtime_dir())
+}
+
+fn detect_from(var: impl Fn(&str) -> Option<String>, run: &Path) -> Wm {
+    let run = run.to_path_buf();
     if let Some(sig) = var("HYPRLAND_INSTANCE_SIGNATURE")
         && let Some(d) = [
             run.join("hypr").join(&sig),
@@ -82,6 +99,16 @@ pub fn detect() -> Wm {
     }
     if let Some(s) = niri_socket(&run) {
         return Wm::Niri(s);
+    }
+    let named = var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    // "X-Cinnamon", "labwc:wlroots": the first name is the desktop's own.
+    let first = named.split(':').next().unwrap_or("").trim();
+    let first = first.strip_prefix("X-").unwrap_or(first);
+    if !first.is_empty() {
+        return Wm::Unsupported(first.chars().take(40).collect());
+    }
+    if var("XDG_SESSION_TYPE").is_some_and(|t| t.eq_ignore_ascii_case("x11")) {
+        return Wm::Unsupported("an X11 session".into());
     }
     Wm::Kwin
 }
@@ -145,6 +172,40 @@ pub fn pick<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_it_cant_read_is_named_not_taken_for_plasma() {
+        let empty = std::env::temp_dir().join(format!("at-wm-none-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let with = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let d = |pairs| detect_from(with(pairs), &empty);
+        assert_eq!(d(&[("XDG_CURRENT_DESKTOP", "KDE")]), Wm::Kwin);
+        assert_eq!(d(&[("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")]), Wm::Gnome);
+        assert_eq!(
+            d(&[("XDG_CURRENT_DESKTOP", "X-Cinnamon")]),
+            Wm::Unsupported("Cinnamon".into())
+        );
+        assert_eq!(
+            d(&[("XDG_CURRENT_DESKTOP", "labwc:wlroots")]),
+            Wm::Unsupported("labwc".into())
+        );
+        assert_eq!(
+            d(&[("XDG_SESSION_TYPE", "x11")]),
+            Wm::Unsupported("an X11 session".into())
+        );
+        // Nothing said at all (the service started before the session's variables): Plasma.
+        assert_eq!(d(&[]), Wm::Kwin);
+        assert!(!Wm::Unsupported("COSMIC".into()).supported() && Wm::Kwin.supported());
+        assert_eq!(Wm::Unsupported("COSMIC".into()).name(), "COSMIC");
+        std::fs::remove_dir_all(&empty).ok();
+    }
 
     #[test]
     fn the_nearest_process_with_a_window_wins_and_the_title_breaks_ties() {

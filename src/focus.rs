@@ -60,6 +60,7 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
         Wm::Sway(sock) => crate::sources::sway::focus(&sock, &chain, caption.as_deref()).await,
         Wm::Niri(sock) => crate::sources::niri::focus(&sock, &chain, caption.as_deref()).await,
         Wm::Gnome => crate::sources::gnome::activate(conn, &chain, caption.as_deref()).await,
+        Wm::Unsupported(name) => anyhow::bail!("windows can't be brought forward on {name}"),
     }
 }
 
