@@ -105,6 +105,11 @@ read by the Claude overlay; never written.
 Claude Code's small file for each subagent a session sends out (its type, its task, whether it
 finished), read by the Claude overlay to show it below the session's Clawd; never written.
 .TP
+.I ~/.claude/projects/*/<session>.jsonl
+The session's transcript: when a turn ends, the Claude overlay reads its last part for one thing,
+whether the last answer was the usage limit's error and when the limit resets; nothing else in it
+is read, and it is never written.
+.TP
 .I ~/.local/share/arch-tracker/dashboard.key
 The dashboard's sign-in key (mode 0600). Delete it and restart the daemon to sign
 every browser out.

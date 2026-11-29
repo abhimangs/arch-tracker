@@ -223,8 +223,6 @@
   const errorHtml = (e) =>
     `<p class="empty">Couldn't load this page: ${esc(e.message)}. Check that the tracker is running (systemctl --user status arch-tracker), then reload.</p>`;
 
-  // Claude Code's page links to its overlay's settings.
-  const overlayLink = (id) => (id === "claude" ? '<a class="btn" href="#/settings/overlay">Overlay settings</a>' : "");
   function head(title, meta = "", actions = "") {
     return `<div class="page-head"><div class="titles"><h1>${title}</h1>${meta ? `<span class="meta">${meta}</span>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
   }
@@ -1713,6 +1711,215 @@
     );
   }
 
+  // ---------- Claude Code: usage and Clawd ----------
+
+  // Claude Code's page has two tabs: its usage, and Clawd (the overlay) with all his settings.
+  const claudeTabs = (on) =>
+    '<nav class="tabs" aria-label="Claude Code">' +
+    [
+      ["usage", "Usage", agentHash("claude", "1")],
+      ["clawd", "Clawd", "#/agent/claude/clawd"],
+    ]
+      .map(([k, l, href]) => '<a href="' + href + '"' + (k === on ? ' aria-current="page"' : "") + ">" + l + "</a>")
+      .join("") +
+    "</nav>";
+  const agentHead = (id, n) =>
+    head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES)) + (id === "claude" ? claudeTabs("usage") : "");
+
+  // Clawd's states, each with a picture of its own. Those that suit a state come first in its list.
+  const CLAWD_STATES = [
+    ["working", "Working", "While Claude works on your prompt."],
+    ["waiting", "Needs you", "A permission, an answer or a dialog waits for you."],
+    ["done", "Done", "Its turn finished, until you look at that session."],
+    ["idle", "Asleep", "Open and seen, nothing happening."],
+    ["limit", "Waiting for the usage limit", "Its turn ran into your usage limit: until the limit resets or Claude goes on."],
+    ["agent", "A subagent at work", "The small Clawds below him, one for each subagent."],
+    ["agent_done", "A subagent done", "A subagent that finished, for a moment before it goes."],
+  ];
+  const CLAWD_WORK = ["working-building", "working-typing", "working-thinking", "working-tool-calling", "working-debugger", "working-deploying", "working-testing", "working-reviewing", "working-juggling", "working-carrying", "working-pushing", "working-merging", "working-pairing", "working-conducting", "working-sweeping", "working-rubber-duck", "working-firefighting", "working-wizard", "coding", "crafting", "studying", "reading", "painting", "lifting", "running", "chef", "gardening", "music"];
+  const CLAWD_DONE = ["celebrating", "trophy", "clapping", "happy", "dancing", "star", "flexing", "cool", "rocket", "shipping", "200", "201", "204", "new-year", "birthday", "king", "superhero", "laughing", "smile", "love", "money", "rainbow", "magic", "mindblown"];
+  const CLAWD_SUITS = {
+    working: CLAWD_WORK,
+    waiting: ["working-beacon", "notification", "mail", "waving", "peeking", "hopeful", "working-oncall", "confused", "working-confused", "surprised", "idea", "401", "403", "shrug", "praying", "telescope"],
+    done: CLAWD_DONE,
+    idle: ["sleeping", "yawning", "meditating", "idle-living", "bored", "coffee", "static-base", "reading", "fishing", "camping", "yoga", "umbrella", "winter", "snow", "gaming", "photography"],
+    limit: ["working-rollback", "504", "429", "408", "time-travel", "loading", "battery-low", "charging", "coffee", "bored", "yawning", "503", "disconnected"],
+    agent: CLAWD_WORK,
+    agent_done: CLAWD_DONE,
+  };
+  const HTTP_NAMES = { 200: "OK", 201: "Created", 204: "No content", 301: "Moved", 400: "Bad request", 401: "Unauthorized", 402: "Payment required", 403: "Forbidden", 404: "Not found", 408: "Timeout", 410: "Gone", 418: "Teapot", 429: "Too many requests", 451: "Unavailable", 500: "Server error", 502: "Bad gateway", 503: "Unavailable", 504: "Gateway timeout" };
+  const clawdName = (n) => (/^\d+$/.test(n) ? (n + " " + (HTTP_NAMES[n] || "")).trim() : cap(String(n).replace(/-/g, " ")));
+  // Previews show what the overlay shows: the part of each picture around Clawd (draw.rs AREA).
+  const clawdImg = (n, lazy) => '<img src="/clawd/' + encodeURIComponent(n) + '.svg#svgView(viewBox(-4,-6,29,23))" alt=""' + (lazy ? ' loading="lazy"' : "") + ' decoding="async">';
+  const clawdButton = (k, label, n) =>
+    '<button type="button" class="cpick" data-pick="' + k + '" aria-haspopup="dialog" aria-expanded="false" aria-label="' + esc(label + ": " + clawdName(n) + ". Change") + '">' + clawdImg(n) + "<span>" + esc(clawdName(n)) + '</span><i aria-hidden="true"></i></button>';
+
+  async function pageClawd(gen) {
+    const top = head(agentIcon("claude", "big") + esc(agentName("claude"))) + claudeTabs("clawd");
+    paint(top + '<p class="empty">Loading…</p>');
+    let s;
+    let names;
+    try {
+      const [loaded, list] = await Promise.all([loadSettings(), get("/api/clawd")]);
+      s = loaded;
+      names = list.pictures || [];
+    } catch (e) {
+      if (!stale(gen)) paint(errorHtml(e));
+      return;
+    }
+    if (stale(gen)) return;
+    const ov = s.config.overlay;
+    const pic = (k) => (ov.pictures || {})[k] || "";
+    const $ = (id) => document.getElementById(id);
+    paint(
+      top +
+        '<div class="grid clawd">' +
+        panel(
+          "Clawd",
+          field("Overlay", "Clawd stays on top of every window, fullscreen ones too, while a Claude Code session is open. Click him to jump to that session's tab; drag him anywhere; scroll over him to resize him. His × hides him until you show him again here or from the tray menu.", check("ovon", ov.enabled !== false, "Show Clawd while Claude Code runs")) +
+            '<div class="nsub" id="ovsub">' +
+            field("Sessions", "With several sessions open: one Clawd for the session that wants you most, or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]])) +
+            field("Size", "His height on screen.", '<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="' + esc(ov.size ?? 64) + '"><span class="unit" id="ovsizev">' + esc(ov.size ?? 64) + " px</span></div>") +
+            field("Label", "The project and what Claude is doing, beside him.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]])) +
+            field("Smoothness", "Frames per second while he moves; asleep, or waiting for the usage limit, he uses a third.", num("ovfps", ov.fps ?? 30, "frames per second", 5, 60)) +
+            "</div>" +
+            field("Where he is", "He hangs from the corner nearest to him and stays exactly where you leave him.", '<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button></div>') +
+            '<p class="msg" id="ovmsg" role="status"></p>',
+          { w: "w5", sub: "Changes apply at once." },
+        ) +
+        panel(
+          "Animations",
+          '<div class="cpicks">' +
+            CLAWD_STATES.map(([k, label, hint]) => '<div class="field"><span class="flabel">' + esc(label) + '<span class="hint">' + esc(hint) + "</span></span><div>" + clawdButton(k, label, pic(k)) + "</div></div>").join("") +
+            '</div><div class="cpanel" id="cpanel" popover></div>',
+          { w: "w7", sub: names.length + " animations, each playing as it will on screen. Pick one for each state; Clawd changes at once." },
+        ) +
+        "</div>" +
+        '<p class="foot">Clawd follows the status Claude Code itself keeps for each session (in ~/.claude/sessions) and for each subagent: nothing to install. Waiting for the usage limit comes from the end of the session\'s transcript, where Claude Code notes the limit and when it resets; nothing else there is read. Clawd is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).</p>',
+    );
+    const msg = $("ovmsg");
+    const say = (text, kind = "") => {
+      msg.textContent = text;
+      msg.dataset.kind = kind;
+    };
+    // Every change applies at once: the saved config as it is now, with this one change.
+    const save = async (change, done = "Saved.") => {
+      try {
+        const next = structuredClone((await get("/api/settings")).config);
+        change(next.overlay);
+        await send("PUT", "/api/settings", { config: next });
+        settings.config = next;
+        say(done);
+        return true;
+      } catch (err) {
+        say(err.message, "error");
+        return false;
+      }
+    };
+    const sync = () => {
+      const on = $("ovon").checked;
+      $("ovsub").dataset.off = String(!on);
+      $("ovsub").querySelectorAll("input, select").forEach((x) => (x.disabled = !on));
+    };
+    sync();
+    $("ovon").addEventListener("change", () => {
+      sync();
+      const on = $("ovon").checked;
+      save((o) => (o.enabled = on), on ? "On." : "Off: Clawd stays away until you switch him on again.");
+    });
+    $("ovlayout").addEventListener("change", () => save((o) => (o.layout = $("ovlayout").value)));
+    $("ovlabels").addEventListener("change", () => save((o) => (o.labels = $("ovlabels").value)));
+    $("ovfps").addEventListener("change", () => {
+      const v = Math.round(Number($("ovfps").value));
+      if (!(v >= 5 && v <= 60)) return say("Frames per second must be between 5 and 60.", "error");
+      save((o) => (o.fps = v));
+    });
+    // The size applies (and is saved) when the slider is let go, like a scroll over Clawd.
+    $("ovsize").addEventListener("input", () => ($("ovsizev").textContent = $("ovsize").value + " px"));
+    $("ovsize").addEventListener("change", async () => {
+      try {
+        await send("POST", "/api/overlay", { action: "size", size: Number($("ovsize").value) });
+        say("Saved.");
+      } catch (err) {
+        say(err.message, "error");
+      }
+    });
+    const act = async (action, done) => {
+      try {
+        await send("POST", "/api/overlay", { action });
+        say(done);
+      } catch (err) {
+        say(err.message, "error");
+      }
+    };
+    $("ovshow").disabled = !(status && status.overlay && status.overlay.hidden);
+    $("ovshow").addEventListener("click", () => act("show", "Shown (he appears while a Claude session is open)."));
+    $("ovreset").addEventListener("click", () => act("reset", "Back in the top-right corner."));
+
+    // The picker: one panel under the state's button, its pictures playing, the suited ones first.
+    const pop = $("cpanel");
+    let picking = null;
+    const draw = (k) => {
+      const label = CLAWD_STATES.find(([x]) => x === k)[1];
+      const cur = pic(k);
+      const suits = (CLAWD_SUITS[k] || []).filter((x) => names.includes(x));
+      const tile = (x) => '<button type="button" class="ctile" data-name="' + esc(x) + '" aria-pressed="' + (x === cur) + '">' + clawdImg(x, true) + "<span>" + esc(clawdName(x)) + "</span></button>";
+      pop.setAttribute("aria-label", "Animations for " + label);
+      pop.innerHTML =
+        '<div class="cpanel-head"><b>' + esc(label) + '</b><input type="search" id="csearch" placeholder="Search ' + names.length + ' animations" aria-label="Search the animations" autocomplete="off"></div>' +
+        '<div class="cpanel-body">' +
+        (suits.length ? '<h3 class="csec">Suited to this</h3><div class="cgrid">' + suits.map(tile).join("") + "</div>" : "") +
+        '<h3 class="csec">All ' + names.length + '</h3><div class="cgrid">' + names.map(tile).join("") + "</div>" +
+        '<p class="cnone" hidden>No animation by that name.</p></div>';
+    };
+    const open = (b) => {
+      const k = b.dataset.pick;
+      if (pop.matches(":popover-open") && picking === k) return pop.hidePopover();
+      picking = k;
+      view.querySelectorAll(".cpick").forEach((x) => {
+        x.style.anchorName = "";
+        x.setAttribute("aria-expanded", "false");
+      });
+      b.style.anchorName = "--cpick";
+      b.setAttribute("aria-expanded", "true");
+      draw(k);
+      if (!pop.matches(":popover-open")) pop.showPopover();
+      $("csearch").focus();
+    };
+    view.querySelector(".cpicks").addEventListener("click", (e) => {
+      const b = e.target.closest(".cpick");
+      if (b) open(b);
+    });
+    pop.addEventListener("toggle", (e) => {
+      if (e.newState === "closed") view.querySelectorAll(".cpick").forEach((x) => x.setAttribute("aria-expanded", "false"));
+    });
+    pop.addEventListener("input", (e) => {
+      if (e.target.id !== "csearch") return;
+      const q = e.target.value.trim().toLowerCase();
+      let any = false;
+      pop.querySelectorAll(".ctile").forEach((t) => {
+        const hit = !q || t.dataset.name.includes(q) || clawdName(t.dataset.name).toLowerCase().includes(q);
+        t.hidden = !hit;
+        any = any || hit;
+      });
+      pop.querySelectorAll(".csec").forEach((h) => (h.hidden = ![...h.nextElementSibling.children].some((t) => !t.hidden)));
+      pop.querySelector(".cnone").hidden = any;
+    });
+    pop.addEventListener("click", async (e) => {
+      const t = e.target.closest(".ctile");
+      if (!t || !picking) return;
+      const k = picking;
+      const name = t.dataset.name;
+      const label = CLAWD_STATES.find(([x]) => x === k)[1];
+      pop.hidePopover();
+      if (await save((o) => (o.pictures = { ...o.pictures, [k]: name }), label + ": " + clawdName(name) + ".")) {
+        ov.pictures = { ...ov.pictures, [k]: name };
+        view.querySelector('.cpick[data-pick="' + k + '"]').outerHTML = clawdButton(k, label, name);
+        view.querySelector('.cpick[data-pick="' + k + '"]').focus();
+      }
+    });
+  }
+
   async function pageAgent(id, n, date, gen, quiet) {
     const enc = encodeURIComponent(id);
     const isAll = id === AGENT_ALL;
@@ -1722,7 +1929,7 @@
     const costKind = entry ? entry.cost : null;
     const reuse = !quiet && aState && aState.id === id && aState.n === n && aState.r;
     if (!reuse && !quiet) {
-      paint(head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES) + overlayLink(id)) + '<p class="empty">Loading…</p>');
+      paint(agentHead(id, n) + '<p class="empty">Loading…</p>');
       bindRange("agent/" + enc);
     }
     let r;
@@ -1826,7 +2033,7 @@
       if (cc.unpriced.length) foot += " No price for " + cc.unpriced.map(esc).join(", ") + ": add one in config.toml under [agents.prices].";
     }
     paint(
-      head(agentIcon(id, "big") + esc(agentName(id)), esc(rangeLabel(n)), rangeBar(n, AGENT_RANGES) + overlayLink(id)) +
+      agentHead(id, n) +
         '<div id="alive"></div>' +
         (cc && cc.reading ? '<p class="note">Reading the history for the first time: the totals grow for a moment.</p>' : "") +
         '<div class="figures">' +
@@ -2237,7 +2444,6 @@
     ["rules", "When time counts"],
     ["goals", "Goals and sessions"],
     ["notify", "Notifications"],
-    ["overlay", "Claude overlay"],
     ["projects", "Projects"],
     ["tracking", "Tracking"],
     ["agents", "AI agents"],
@@ -2312,16 +2518,6 @@
         </div>
         ${field("Try it", "Shows a sample notice now, so you can see that they reach your desktop.", `<div class="inline"><button type="button" class="btn" id="ntest">Send a test notification</button><span class="msg" id="nmsg"></span></div>`)}
       `, "Plasma's Do Not Disturb holds these too. Each notice comes once a day; a Codex limit notice once per limit.")}
-      ${sec("overlay", "Claude overlay", `
-        ${field("Overlay", "Clawd stays on top of every window, fullscreen ones too, while a Claude Code session is open: asleep between turns, building while it works, a beacon when it needs you, celebrating when it is done (until you look at it). The subagents it sends out show as small Clawds below him. Click him to jump to that session's tab; drag him anywhere; his × hides him until you show him again from the tray menu.", check("ovon", ov.enabled !== false, "Show Clawd while Claude Code runs"))}
-        <div class="nsub" id="ovsub">
-        ${field("Sessions", "With several sessions open: one Clawd for the session that needs you most (a number says how many are open), or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]]))}
-        ${field("Size", "Clawd's height on screen. Applies as you let go, no Save needed. You can also scroll over Clawd (up makes him bigger), and right-click him to come back here.", `<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="${esc(ov.size ?? 64)}"><span class="unit" id="ovsizev">${esc(ov.size ?? 64)} px</span><span class="msg" id="ovsizemsg"></span></div>`)}
-        ${field("Label", "The project and what Claude is doing, beside Clawd.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]]))}
-        ${field("Smoothness", "Frames per second while he moves; asleep he uses a third. Repeating moves are drawn once and reused.", num("ovfps", ov.fps ?? 30, "frames per second", 5, 60))}
-        </div>
-        ${field("Where he is", "He hangs from the corner he is nearest to and remembers where you leave him.", `<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button><span class="msg" id="ovmsg"></span></div>`)}
-      `, "Clawd follows the status Claude Code itself keeps for each session (in ~/.claude/sessions) and for each subagent: nothing to install. He is the Claude Code mascot; these animated pictures are fan-made (clawd-pet, MIT).")}
       ${sec("projects", "Projects", `
         ${field("Code editors", "Apps whose window titles name the open project. One per line, by app id or name.", `<textarea id="editors">${esc(lines(c.projects.editors))}</textarea>`)}
         ${field("Rename or merge", "One per line as old=new. Old can be a folder (~/code/site) or a name.", `<textarea id="aliases" spellcheck="false">${esc(lines(c.projects.aliases))}</textarea>`)}
@@ -2424,40 +2620,7 @@
       }
     });
 
-    // Claude overlay: its switch greys out the rest; the buttons act at once (not on Save).
-    const ovSync = () => {
-      const on = $("ovon").checked;
-      $("ovsub").dataset.off = String(!on);
-      $("ovsub").querySelectorAll("input, select").forEach((x) => (x.disabled = !on));
-    };
-    $("ovon").addEventListener("change", ovSync);
-    ovSync();
-    // The size applies (and is saved) when the slider is let go, like a scroll over Clawd.
-    $("ovsize").addEventListener("input", () => ($("ovsizev").textContent = `${$("ovsize").value} px`));
-    $("ovsize").addEventListener("change", async () => {
-      $("ovsizemsg").dataset.kind = "";
-      try {
-        await send("POST", "/api/overlay", { action: "size", size: n("ovsize") });
-        $("ovsizemsg").textContent = "Saved.";
-      } catch (err) {
-        $("ovsizemsg").textContent = err.message;
-        $("ovsizemsg").dataset.kind = "error";
-      }
-    });
-    const ovAct = async (action, done) => {
-      $("ovmsg").dataset.kind = "";
-      try {
-        await send("POST", "/api/overlay", { action });
-        $("ovmsg").textContent = done;
-      } catch (err) {
-        $("ovmsg").textContent = err.message;
-        $("ovmsg").dataset.kind = "error";
-      }
-    };
-    $("ovshow").disabled = !(status && status.overlay && status.overlay.hidden);
-    $("ovshow").addEventListener("click", () => ovAct("show", "Shown (he appears while a Claude session is open)."));
-    $("ovreset").addEventListener("click", () => ovAct("reset", "Back in the top-right corner."));
-    // #/settings/<section> (the tray's and Clawd's "Claude overlay settings") opens at it.
+    // #/settings/<section> opens at it.
     if (section && SECTIONS.some(([id]) => id === section)) $(`s-${section}`)?.scrollIntoView({ block: "start" });
 
     // Parent folders and project folders are kept here until Save, like every other field.
@@ -2606,13 +2769,6 @@
         agents: $("nagents").checked,
         agent_quiet_secs: n("nagentq"),
       };
-      next.overlay = {
-        enabled: $("ovon").checked,
-        layout: $("ovlayout").value,
-        size: n("ovsize"),
-        labels: $("ovlabels").value,
-        fps: n("ovfps"),
-      };
       next.categories = cats.filter((x) => x.name);
       // Browsers not listed here (no longer seen) keep what they had.
       const listed = new Set([...view.querySelectorAll("[data-bname]")].map((x) => x.dataset.bname));
@@ -2679,10 +2835,6 @@
     "notifications.limit_5h_percent": "n5h",
     "notifications.limit_week_percent": "nweek",
     "notifications.agent_quiet_secs": "nagentq",
-    "overlay.layout": "ovlayout",
-    "overlay.labels": "ovlabels",
-    "overlay.size": "ovsize",
-    "overlay.fps": "ovfps",
     "projects.aliases": "aliases",
     "projects.folders": "pfolders",
     "projects.include": "pinclude",
@@ -3367,8 +3519,14 @@
       case "week":
         return pageWeek(date, gen);
       case "settings":
+        // Clawd's settings moved to the Claude Code page.
+        if (arg === "overlay") {
+          history.replaceState(null, "", "#/agent/claude/clawd");
+          return route(sameView);
+        }
         return pageSettings(gen, arg);
       case "agent": {
+        if (aid === "claude" && parts[2] === "clawd") return pageClawd(gen);
         const n = valid(parts[2], AGENT_RANGES) || "1";
         let d = /^\d{4}-\d{2}-\d{2}$/.test(parts[3] || "") ? parts[3] : today();
         if (d > today()) d = today();

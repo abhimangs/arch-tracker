@@ -14,8 +14,8 @@ All notable changes to this project are documented here. The format follows
   celebrates when it is done. Click him to jump to that exact session (kitty tab and split, tmux pane, Ghostty tab), drag
   him anywhere, scroll over him to resize him, right-click him for his settings, hide him with his ×
   and bring him back from the tray menu. One Clawd for all sessions or one each; his size (a
-  slider), label and frame rate are in Settings → Claude overlay, linked from the tray menu and the
-  Claude Code page.
+  slider), label, frame rate and animations are on the Claude Code page's Clawd tab, linked from the
+  tray menu and his right-click.
 - The overlay and Claude's notices follow the status Claude Code itself keeps for each session
   (`~/.claude/sessions`: busy, waiting for you and why, idle), watched with inotify: exact, within
   milliseconds, nothing to install, and nothing spent while nothing changes.
@@ -24,6 +24,16 @@ All notable changes to this project are documented here. The format follows
   done and fades; hover one for its task, and more than four show as "+n". From Claude Code's own
   file for each agent, watched with inotify like the status.
 - `arch-tracker overlay show|hide|reset|status`.
+- Clawd can play any of clawd-pet's 148 animations in each state (working, needs you, done, asleep,
+  waiting for the usage limit, a subagent at work or done). Pick them on the Clawd tab: every one
+  plays as it will on screen, cropped like the overlay, the ones that suit a state first, with a
+  search. Clawd changes at once. The overlay's player now also draws text, clip paths, CSS
+  variables and calc(), currentColor, round line caps and joins, animated sizes and transforms in an
+  element's own box, and matches Chromium's drawing of all 148 frame by frame.
+- Waiting for the usage limit: a session whose turn ran into your limit shows its own animation
+  (Clawd with a clock) until the limit resets, the label saying when; known from the note Claude
+  Code leaves at the end of the transcript.
+- The dashboard serves Clawd's pictures (`/clawd/<name>.svg`, `/api/clawd`).
 
 ### Changed
 
@@ -36,6 +46,12 @@ All notable changes to this project are documented here. The format follows
   stops or asks, saying what it needs (a permission, an answer), and never for a turn you stopped.
   Codex, opencode and other agents keep the check of their logs.
 - A click on an agent's notice also switches Ghostty to its tab.
+- Clawd's settings moved from Settings to a Clawd tab on the Claude Code page (the tray menu and a
+  right-click on him open it), and every change there applies at once.
+- Dropdowns across the dashboard are drawn in the theme, their open list too (in Chromium 135 and
+  later).
+- With several sessions open, Clawd shows the one that wants you most in this order: needs you,
+  done, working, waiting for the usage limit, asleep (working used to come before done).
 - Clawd costs less: only the part of him that moved goes to the compositor, a frame that changes
   nothing isn't sent, and the overlay wakes once a frame instead of three times (about 30 times a
   second while he builds, 15 asleep) and not at all while frames aren't shown (a locked screen).

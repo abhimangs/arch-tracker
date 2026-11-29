@@ -304,7 +304,7 @@ fn spawn_overlay(
                     });
                 }
                 Out::OpenSettings => {
-                    crate::tray::open_dashboard(&conn, &web, "settings/overlay", None).await;
+                    crate::tray::open_dashboard(&conn, &web, "agent/claude/clawd", None).await;
                 }
                 Out::Size(px) => {
                     size = Some((px, tokio::time::Instant::now() + Duration::from_millis(700)));

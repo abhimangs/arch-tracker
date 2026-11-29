@@ -498,7 +498,7 @@ fn items(paused: bool, head: &str, overlay: Option<bool>) -> Vec<(i32, Props)> {
         ),
         (
             M_OVERLAY_SETTINGS,
-            item("Claude overlay settings…", "configure", overlay.is_some()),
+            item("Clawd settings…", "configure", overlay.is_some()),
         ),
         (9, sep()),
         (M_SETTINGS, item("Settings", "configure", true)),
@@ -637,7 +637,7 @@ async fn click(st: &Arc<State>, id: i32) {
     match id {
         M_OPEN | M_HEAD => st.open("today").await,
         M_SETTINGS => st.open("settings").await,
-        M_OVERLAY_SETTINGS => st.open("settings/overlay").await,
+        M_OVERLAY_SETTINGS => st.open("agent/claude/clawd").await,
         M_PAUSE30 => st.pause(Some(30)).await,
         M_PAUSE60 => st.pause(Some(60)).await,
         M_PAUSE => st.pause(None).await,

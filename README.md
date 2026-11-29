@@ -67,29 +67,39 @@ fullscreen ones too, and shows what Claude is doing:
 | Building, hammer in hand | Working on your prompt |
 | Blinking a beacon | Needs you: a permission prompt, a question or plan to approve, an MCP form, or another dialog |
 | Celebrating | Finished, until you look at that session (its tab in front while you are at the computer; a restart doesn't forget it) |
+| Watching the clock | Its turn ran into your usage limit: until the limit resets (the label says when) or Claude goes on |
 | Small Clawds below him | Its subagents at work: each comes out of him, builds while it works, celebrates when it is done and goes |
+
+Those are the usual pictures: each state, and the small Clawds, can play any of clawd-pet's 148
+animations. Pick them on the Claude Code page's **Clawd** tab, where every one plays as it will on
+screen, the ones that suit a state first.
 
 - Click him to jump straight to that session: the kitty tab and split, the tmux window and pane, or
   the Ghostty tab, with its window raised.
-- Drag him anywhere; he remembers the place and hangs from the nearest corner. Scroll over him to make
-  him bigger or smaller, and right-click him for his settings. His × hides him until you pick
-  **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
-- With several sessions open he shows the one that needs you most, and the number on him says how
-  many are open. Hover over a small Clawd to see its task; more than four show as "+n". Settings →
-  Claude overlay can give each session its own Clawd instead, and sets his size, the label (on hover
-  by default) and the frame rate.
+- Drag him anywhere: he stays exactly where you leave him and hangs from the corner nearest to him.
+  Scroll over him to make him bigger or smaller, and right-click him for his settings. His × hides
+  him until you pick **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
+- With several sessions open he shows the one that wants you most (needs you, then done, then
+  working, then waiting for the usage limit, then asleep; the longest waiting first), and the number
+  on him says how many are open. Hover over a small Clawd to see its task; more than four show as
+  "+n". The Clawd tab can give each session its own Clawd instead, and sets his size, the label (on
+  hover by default), the frame rate and the animations; changes apply at once.
 
 Clawd follows the status Claude Code itself keeps for every session in `~/.claude/sessions`
 (busy, waiting for you and why, idle; the file goes away when the session ends). arch-tracker
 watches that folder, so there is nothing to install or set up, a change reaches Clawd within
 milliseconds, and nothing is spent while nothing changes. Subagents come from the small file Claude
 Code keeps for each one beside the session's transcript (`subagents/agent-<id>.meta.json`: its type,
-its task, finished or stopped), watched the same way. Sessions of a Claude Code too old to keep that
-status are shown asleep rather than guessed at.
+its task, finished or stopped), watched the same way. A turn that ran into the usage limit is known from the end of the session's
+transcript, where Claude Code notes the limit and when it resets: only those two fields of its last
+answer are read, when a turn ends. Sessions of a Claude Code too old to keep that status are shown
+asleep rather than guessed at.
 
 The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
-(MIT), played by a small built-in SVG animation player.
+(MIT), played by a small built-in SVG animation player, checked frame by frame against Chromium's
+drawing of all 148. It sends the compositor only the part of a frame that changed, wakes once a frame,
+and stops while frames aren't shown (a locked screen).
 
 ## How screen time is decided
 

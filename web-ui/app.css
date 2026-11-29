@@ -1148,3 +1148,66 @@ svg.bico.logo[data-agent="claude"] { color: #d97757; }
   }
 }
 
+
+/* ---------- Claude Code: tabs and Clawd ---------- */
+
+.tabs { display: flex; gap: 2px; margin: -4px 0 18px; border-bottom: 1px solid var(--hair); }
+.tabs a { padding: 8px 12px 9px; color: var(--mist); text-decoration: none; font-weight: 540; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tabs a:hover { color: var(--text); }
+.tabs a[aria-current="page"] { color: var(--text); border-bottom-color: var(--text); }
+.clawd .field { grid-template-columns: minmax(140px, 190px) minmax(0, 1fr); }
+.clawd .panel.w5 .field { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.clawd .panel.w5 select { max-width: 22rem; }
+.cpick {
+  display: inline-flex; align-items: center; gap: 10px; padding: 4px 14px 4px 4px;
+  font: inherit; color: var(--text); background: var(--raise); border: 1px solid var(--hair);
+  border-radius: var(--radius-s); cursor: pointer; max-width: 100%;
+}
+.cpick:hover { border-color: var(--line); }
+.cpick:focus-visible { outline: 2px solid var(--shu); outline-offset: 1px; }
+.cpick img { width: 58px; height: 46px; border-radius: 6px; background: var(--bg); flex: none; }
+.cpick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cpick i { flex: none; width: 7px; height: 7px; margin-left: 2px; border-right: 1.5px solid var(--mist); border-bottom: 1.5px solid var(--mist); transform: translateY(-2px) rotate(45deg); }
+.cpanel {
+  position-anchor: --cpick; position-area: block-end span-inline-end;
+  position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  margin: 6px 0; padding: 0; width: min(660px, 92vw); max-height: min(70vh, 640px);
+  color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 0.55); overflow: hidden;
+}
+.cpanel:popover-open { display: flex; flex-direction: column; }
+.cpanel-head { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-bottom: 1px solid var(--hair); }
+.cpanel-head b { font-weight: 560; white-space: nowrap; }
+.cpanel-head input { max-width: none; }
+.cpanel-body { overflow: auto; padding: 2px 14px 14px; overscroll-behavior: contain; }
+.csec { margin: 14px 0 8px; font-size: var(--t-xs); font-weight: 560; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mist); }
+.cgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 6px; }
+.ctile {
+  display: grid; justify-items: center; gap: 4px; padding: 6px 4px 7px; min-width: 0;
+  font: inherit; font-size: var(--t-xs); color: var(--mist); background: transparent;
+  border: 1px solid transparent; border-radius: var(--radius-s); cursor: pointer;
+  content-visibility: auto; contain-intrinsic-size: auto 82px;
+}
+.ctile img { width: 64px; height: 51px; }
+.ctile span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctile:hover, .ctile:focus-visible { color: var(--text); background: var(--raise); outline: none; }
+.ctile[aria-pressed="true"] { color: var(--text); background: var(--raise); border-color: var(--text); }
+.ctile[hidden], .csec[hidden] { display: none; }
+.cnone { color: var(--mist); font-size: var(--t-s); }
+
+/* Dropdowns drawn in the theme, their open list too (where the browser can: Chromium 135+). */
+@supports (appearance: base-select) {
+  select, ::picker(select) { appearance: base-select; }
+  select { display: inline-flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; }
+  select:hover:not(:disabled) { border-color: var(--line); }
+  select::picker-icon { color: var(--mist); transition: rotate 0.15s; }
+  select:open::picker-icon { rotate: 180deg; }
+  ::picker(select) {
+    margin-top: 4px; padding: 4px; color: var(--text); background: var(--panel);
+    border: 1px solid var(--line); border-radius: var(--radius-s); box-shadow: 0 14px 40px rgb(0 0 0 / 0.5);
+  }
+  select option { padding: 7px 10px; gap: 8px; border-radius: 6px; }
+  select option:hover, select option:focus-visible { background: var(--raise); outline: none; }
+  select option:checked { font-weight: 560; }
+  select option::checkmark { color: var(--text); }
+}
