@@ -488,7 +488,7 @@ impl Art {
         }
     }
 
-    /// "+n" in the last place, for subagents that don't fit.
+    /// "+n" in the last place, for subagents that don't fit (the badge alone without a font).
     fn more(
         &mut self,
         pm: &mut PixmapMut,
@@ -503,8 +503,9 @@ impl Art {
         );
         let text = format!("+{n}");
         let px = r * 1.1;
-        let Some(f) = self.font() else { return };
-        let tw = f.width(&text, px);
+        let tw = self
+            .font()
+            .map_or(px * 0.6 * text.len() as f32, |f| f.width(&text, px));
         let bw = (tw + r * 1.2).max(r * 2.0);
         pill(
             pm,
