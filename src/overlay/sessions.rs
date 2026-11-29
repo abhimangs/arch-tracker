@@ -342,6 +342,13 @@ impl Table {
             .collect()
     }
 
+    /// Every session, the one that wants you most first (the longest in its state first).
+    pub fn ranked(&self) -> Vec<&Session> {
+        let mut v: Vec<&Session> = self.sessions.values().collect();
+        v.sort_by(|a, b| (b.state.urgency().cmp(&a.state.urgency())).then(a.since.cmp(&b.since)));
+        v
+    }
+
     /// The session to show in one-logo mode: the most urgent, the longest in that state first.
     pub fn top(&self) -> Option<&Session> {
         self.sessions
@@ -388,6 +395,20 @@ mod tests {
         assert_eq!(t.top().unwrap().pid, 5);
         assert!(State::Limit.urgency() > State::Idle.urgency());
         assert!(State::Limit.urgency() < State::Working.urgency());
+    }
+
+    #[test]
+    fn the_list_runs_from_the_session_that_wants_you_most() {
+        let mut t = Table::default();
+        t.apply(&rec(11, "idle", None), 0);
+        t.apply(&rec(2, "busy", None), 5);
+        t.apply(&rec(3, "busy", None), 0);
+        t.apply(&rec(3, "idle", None), 10);
+        t.apply(&rec(4, "busy", None), 0);
+        t.apply(&rec(4, "waiting", Some("permission prompt")), 20);
+        let order: Vec<u32> = t.ranked().iter().map(|s| s.pid).collect();
+        assert_eq!(order, vec![4, 3, 2, 11]);
+        assert_eq!(t.top().map(|s| s.pid), Some(4));
     }
 
     #[test]

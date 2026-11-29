@@ -34,6 +34,10 @@ All notable changes to this project are documented here. The format follows
   (Clawd with a clock) until the limit resets, the label saying when; known from the note Claude
   Code leaves at the end of the transcript.
 - The dashboard serves Clawd's pictures (`/clawd/<name>.svg`, `/api/clawd`).
+- With one Clawd for several sessions, resting the pointer on him lists every session beside him,
+  the one that wants you most first: a small Clawd in its state, its project, what it does and for
+  how long, its agents. A click on a row opens that session's tab. A second, orange number on him
+  counts the sessions that want you (need you or are done); the grey one still counts those open.
 
 ### Changed
 

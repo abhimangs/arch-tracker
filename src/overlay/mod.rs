@@ -39,6 +39,8 @@ const SEEN_DONE: Duration = Duration::from_millis(2500);
 /// The longest the compositor's events wait for the next frame while the pointer is elsewhere
 /// (how late a pointer coming onto Clawd can be noticed).
 const BATCH_MAX: Duration = Duration::from_millis(250);
+/// The list of sessions stays this long after the pointer leaves it (a move across a gap).
+const LIST_LINGER: Duration = Duration::from_millis(350);
 /// A turn's end is looked at again this long after, for the usage limit's note.
 const LIMIT_RECHECK: Duration = Duration::from_millis(600);
 /// Clawd's height limits and the change per wheel notch, in pixels.
@@ -246,6 +248,10 @@ struct Runtime {
     shown_place: Option<Place>,
     /// Sessions whose transcript is looked at again for the usage limit, and when.
     limit_checks: HashMap<u32, Instant>,
+    /// The list of sessions on hover (one Clawd for several sessions), and when it goes once
+    /// the pointer has left.
+    rows: Vec<Cell>,
+    list_close_at: Option<Instant>,
     out: UnboundedSender<Out>,
     dirty: bool,
 }
@@ -399,6 +405,8 @@ impl Runtime {
             next_frame: None,
             shown_place: None,
             limit_checks: HashMap::new(),
+            rows: vec![],
+            list_close_at: None,
             out,
             dirty: true,
         };
@@ -476,6 +484,10 @@ impl Runtime {
                 self.dirty = true;
             }
             self.limits();
+            if self.list_close_at.is_some_and(|t| Instant::now() >= t) {
+                self.list_close_at = None;
+                self.dirty = true;
+            }
             if (ready(2) || batch)
                 && let Some(w) = &mut self.win
                 && let Err(e) = w.read()
@@ -527,6 +539,7 @@ impl Runtime {
             .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 3_600_000) as u64));
         for d in [
             frame,
+            self.list_close_at,
             limit_end,
             self.limit_checks.values().min().copied(),
             self.retry_at,
@@ -917,7 +930,29 @@ impl Runtime {
 
     /// The cells to show now.
     fn cells(&self) -> Vec<Cell> {
-        let cell = |s: &Session, count: usize| Cell {
+        if self.settings.stacked {
+            self.order
+                .iter()
+                .filter_map(|p| self.table.sessions.get(p))
+                .map(|s| self.cell(s, 1, 0))
+                .collect()
+        } else {
+            let wanting = self
+                .table
+                .sessions
+                .values()
+                .filter(|s| matches!(s.state, State::Waiting | State::Done))
+                .count();
+            self.table
+                .top()
+                .map(|s| self.cell(s, self.table.sessions.len(), wanting))
+                .into_iter()
+                .collect()
+        }
+    }
+
+    fn cell(&self, s: &Session, count: usize, wanting: usize) -> Cell {
+        Cell {
             pid: s.pid,
             state: s.state,
             need: s.need,
@@ -925,26 +960,29 @@ impl Runtime {
             turn_since: s.turn_since,
             project: project_name(&s.cwd),
             count,
+            wanting,
             minis: self
                 .agents
                 .crew(s.pid)
                 .map(|c| c.shown())
                 .unwrap_or_default(),
             limit_until: s.limit_until,
-        };
-        if self.settings.stacked {
-            self.order
-                .iter()
-                .filter_map(|p| self.table.sessions.get(p))
-                .map(|s| cell(s, 1))
-                .collect()
-        } else {
-            self.table
-                .top()
-                .map(|s| cell(s, self.table.sessions.len()))
-                .into_iter()
-                .collect()
         }
+    }
+
+    /// The list of sessions on hover: with one Clawd for several sessions, while the pointer is
+    /// on him or the list (and a moment after it leaves), every session, most wanted first.
+    fn list_rows(&self) -> Vec<Cell> {
+        let open = self.drag.is_none()
+            && (self.hover.is_some() || self.list_close_at.is_some_and(|t| Instant::now() < t));
+        if self.settings.stacked || !open || self.table.sessions.len() < 2 {
+            return vec![];
+        }
+        self.table
+            .ranked()
+            .into_iter()
+            .map(|s| self.cell(s, 1, 0))
+            .collect()
     }
 
     /// The layout of the current cells hung from `corner`: no label area while Clawd is
@@ -973,7 +1011,8 @@ impl Runtime {
             return;
         }
         let corner = self.saved.place.corner;
-        let geo = self.geometry(corner);
+        self.rows = self.list_rows();
+        let geo = self.geometry(corner).with_list(self.rows.len());
         let (nx, ny, _, _) = geo.cell_rect(0);
         // Clawd stays put on screen when the label area (or a wider row of agents) comes or
         // goes around him: the pointer's place on the surface moves instead.
@@ -1027,8 +1066,15 @@ impl Runtime {
                 UiEvent::Hover(at) => {
                     let was = self.hover.is_some();
                     self.hover = at;
-                    if was != at.is_some() && self.settings.labels == Labels::Hover {
-                        self.dirty = true; // the label area comes or goes
+                    // The list goes a moment after the pointer leaves (it may be crossing a gap).
+                    if at.is_some() {
+                        self.list_close_at = None;
+                    } else if was && !self.rows.is_empty() {
+                        self.list_close_at = Some(Instant::now() + LIST_LINGER);
+                    }
+                    let listed = !self.settings.stacked && self.table.sessions.len() > 1;
+                    if was != at.is_some() && (self.settings.labels == Labels::Hover || listed) {
+                        self.dirty = true; // the label area (or the list) comes or goes
                     }
                     self.next_frame = Some(Instant::now());
                 }
@@ -1037,6 +1083,19 @@ impl Runtime {
                         continue;
                     };
                     // A click on Clawd or on one of his agents brings the session forward.
+                    if let Part::Row(k) = part {
+                        // A session in the list: its tab comes forward.
+                        if let Some(pid) = self.rows.get(k).map(|c| c.pid) {
+                            let _ = self.out.send(Out::Jump(pid));
+                            if self.table.looking_at(pid, now_ms()) {
+                                self.dirty = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if part == Part::List {
+                        continue;
+                    }
                     if part == Part::Close {
                         self.saved.hidden = true;
                         self.status.hidden = true;
@@ -1147,15 +1206,23 @@ impl Runtime {
         let fps = self.settings.fps;
         let now = now_ms();
         let cells = &self.cells;
-        let drawn = w.draw(|pm, scale| art.paint(pm, scale, geo, cells, hover, labels, fps, now));
+        let rows: &[Cell] = if geo.list > 0 { &self.rows } else { &[] };
+        let drawn =
+            w.draw(|pm, scale| art.paint(pm, scale, geo, cells, rows, hover, labels, fps, now));
         if let Err(e) = drawn {
             self.window_failed(format!("{e:#}"));
             return;
         }
         // Agents (coming, building, celebrating, going) move at the full rate.
+        let listed = if self.geo.as_ref().is_some_and(|g| g.list > 0) {
+            &self.rows[..]
+        } else {
+            &[]
+        };
         let fastest = self
             .cells
             .iter()
+            .chain(listed)
             .map(|c| {
                 if c.minis.is_empty() {
                     Art::fps(c.state, fps)

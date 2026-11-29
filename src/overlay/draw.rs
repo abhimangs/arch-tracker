@@ -59,6 +59,12 @@ pub const MINIS_MAX: usize = 4;
 pub const SPAWN_MS: i64 = 450;
 /// The label area's width, beside the Clawds.
 const LABEL_W: u32 = 300;
+/// The list of sessions on hover (in the label area): its header, each row, its padding, and the
+/// most rows it shows.
+const LIST_HEAD: u32 = 26;
+const LIST_ROW: u32 = 30;
+const LIST_PAD: u32 = 6;
+pub const LIST_MAX: usize = 8;
 
 /// Where labels go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +88,8 @@ pub struct Cell {
     pub project: String,
     /// Sessions open (shown as a badge when above one, in one-logo mode).
     pub count: usize,
+    /// Of those, the ones that want you: need you or are done (the second badge).
+    pub wanting: usize,
     /// Its subagents on screen, in the order they started.
     pub minis: Vec<Agent>,
     /// When the usage limit it waits for resets (ms).
@@ -95,6 +103,9 @@ pub enum Part {
     Close,
     /// A subagent's place under him.
     Agent(usize),
+    /// The list of sessions on hover, and row k in it.
+    List,
+    Row(usize),
 }
 
 /// The layout, in logical px: a column of cells (a Clawd, and under him a row of places for his
@@ -110,6 +121,8 @@ pub struct Geometry {
     pub labels_left: bool,
     /// Cells stack upwards (the overlay hangs from a bottom corner): subagents go above him.
     pub upwards: bool,
+    /// Rows in the list of sessions beside the column (0: no list).
+    pub list: usize,
 }
 
 impl Geometry {
@@ -138,7 +151,67 @@ impl Geometry {
             label_w: if labels == Labels::Never { 0 } else { LABEL_W },
             labels_left,
             upwards,
+            list: 0,
         }
+    }
+
+    /// With the list of sessions (`rows` of them, at most LIST_MAX) in the label area.
+    pub fn with_list(mut self, rows: usize) -> Geometry {
+        self.list = rows.min(LIST_MAX);
+        if self.list > 0 {
+            self.label_w = LABEL_W;
+        }
+        self
+    }
+
+    /// The Clawds' blocks, one above the other.
+    fn blocks_h(&self) -> u32 {
+        let n = self.n();
+        (0..n).map(|i| self.block_h(i)).sum::<u32>() + self.gap * (n as u32 - 1)
+    }
+
+    fn list_h(&self) -> u32 {
+        if self.list == 0 {
+            0
+        } else {
+            LIST_PAD * 2 + LIST_HEAD + self.list as u32 * LIST_ROW
+        }
+    }
+
+    /// Where the column starts: at the top, or (from a bottom corner) as low as it goes.
+    fn col_y(&self) -> i32 {
+        if self.upwards {
+            (self.size().1 - self.blocks_h()) as i32
+        } else {
+            0
+        }
+    }
+
+    /// The list's panel: in the label area, level with Clawd's top (his bottom from a bottom
+    /// corner).
+    pub fn list_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.list == 0 {
+            return None;
+        }
+        let h = self.list_h();
+        let x = if self.labels_left {
+            0
+        } else {
+            self.col_w() as i32
+        };
+        let y = if self.upwards {
+            (self.size().1 - h) as i32
+        } else {
+            0
+        };
+        Some((x, y, self.label_w as i32, h as i32))
+    }
+
+    /// Row k of the list.
+    pub fn row_rect(&self, k: usize) -> (i32, i32, i32, i32) {
+        let (x, y, w, _) = self.list_rect().unwrap_or_default();
+        let top = (LIST_PAD + LIST_HEAD + k as u32 * LIST_ROW) as i32;
+        (x, y + top, w, LIST_ROW as i32)
     }
 
     pub fn n(&self) -> usize {
@@ -171,9 +244,10 @@ impl Geometry {
     }
 
     pub fn size(&self) -> (u32, u32) {
-        let n = self.n();
-        let h = (0..n).map(|i| self.block_h(i)).sum::<u32>() + self.gap * (n as u32 - 1);
-        (self.col_w() + self.label_w, h)
+        (
+            self.col_w() + self.label_w,
+            self.blocks_h().max(self.list_h()),
+        )
     }
 
     /// Cell i's Clawd: (x, y, w, h). He keeps to the side the overlay hangs from, so a row of
@@ -198,7 +272,7 @@ impl Geometry {
         };
         (
             x,
-            (before + above) as i32,
+            self.col_y() + (before + above) as i32,
             self.cell.0 as i32,
             self.cell.1 as i32,
         )
@@ -247,6 +321,7 @@ impl Geometry {
                 v.push(self.mini_rect(i, j));
             }
         }
+        v.extend(self.list_rect());
         v
     }
 
@@ -255,6 +330,17 @@ impl Geometry {
         let inside = |(rx, ry, rw, rh): (i32, i32, i32, i32)| {
             x >= rx as f64 && x < (rx + rw) as f64 && y >= ry as f64 && y < (ry + rh) as f64
         };
+        if let Some(r) = self.list_rect()
+            && inside(r)
+        {
+            let k = (y.floor() as i32 - r.1 - (LIST_PAD + LIST_HEAD) as i32)
+                .div_euclid(LIST_ROW as i32);
+            let part = match usize::try_from(k) {
+                Ok(k) if k < self.list => Part::Row(k),
+                _ => Part::List,
+            };
+            return Some((0, part));
+        }
         for i in 0..self.n() {
             if inside(self.cell_rect(i)) {
                 let part = if inside(self.close_rect(i)) {
@@ -286,6 +372,28 @@ fn close_size(cell_h: u32) -> u32 {
 
 /// "arch-tracker · working 4m · 2 agents · 3 sessions"
 pub fn label(c: &Cell, now: i64) -> String {
+    let mut parts = vec![];
+    if !c.project.is_empty() {
+        parts.push(c.project.clone());
+    }
+    parts.push(what(c, now));
+    match c.minis.iter().filter(|a| a.end.is_none()).count() {
+        0 => {}
+        1 => parts.push("1 agent".into()),
+        n => parts.push(format!("{n} agents")),
+    }
+    // The badges' numbers, said.
+    if c.count > 1 {
+        parts.push(format!("{} sessions", c.count));
+    }
+    if c.count > 1 && c.wanting > 0 {
+        parts.push(format!("{} want you", c.wanting));
+    }
+    parts.join(" · ")
+}
+
+/// What a session is doing: "working 4m", "needs your permission".
+pub fn what(c: &Cell, now: i64) -> String {
     let what = match (c.state, c.need) {
         (State::Idle, _) => "idle".to_string(),
         (State::Limit, _) => match c.limit_until {
@@ -299,21 +407,7 @@ pub fn label(c: &Cell, now: i64) -> String {
         (State::Waiting, Some(Need::Dialog)) => "has a dialog open".into(),
         (State::Waiting, _) => "needs you".into(),
     };
-    let mut parts = vec![];
-    if !c.project.is_empty() {
-        parts.push(c.project.clone());
-    }
-    parts.push(what.trim_end().to_string());
-    match c.minis.iter().filter(|a| a.end.is_none()).count() {
-        0 => {}
-        1 => parts.push("1 agent".into()),
-        n => parts.push(format!("{n} agents")),
-    }
-    // The badge's number, said.
-    if c.count > 1 {
-        parts.push(format!("{} sessions", c.count));
-    }
-    parts.join(" · ")
+    what.trim_end().to_string()
 }
 
 /// A subagent: "Count to ten · working 12s" (its task, else its type).
@@ -424,11 +518,19 @@ impl Art {
         scale: f32,
         geo: &Geometry,
         cells: &[Cell],
+        rows: &[Cell],
         hover: Option<(usize, Part)>,
         labels: Labels,
         fps: u32,
         now: i64,
     ) {
+        if geo.list > 0 {
+            let lit = match hover {
+                Some((_, Part::Row(k))) => Some(k),
+                _ => None,
+            };
+            self.list(pm, scale, geo, rows, lit, fps, now);
+        }
         for (i, c) in cells.iter().enumerate().take(geo.n()) {
             let (x, y, w, h) = geo.cell_rect(i);
             let (pw, ph) = (
@@ -456,15 +558,20 @@ impl Art {
                 },
             );
             self.minis(pm, scale, geo, i, c, fps, now);
-            if c.count > 1 {
-                self.badge(pm, scale, (x, y), h, c.count);
-            }
             let part = hover.filter(|(hi, _)| *hi == i).map(|(_, p)| p);
             let on_him = matches!(part, Some(Part::Clawd | Part::Close));
+            // Grey: sessions open. Orange: those that want you (the × takes its place on hover).
+            if c.count > 1 {
+                self.badge(pm, scale, (x, y, w, h), c.count, false);
+                if c.wanting > 0 && !on_him {
+                    self.badge(pm, scale, (x, y, w, h), c.wanting, true);
+                }
+            }
             if on_him {
                 draw_close(pm, scale, geo.close_rect(i), part == Some(Part::Close));
             }
-            if labels == Labels::Always || (labels == Labels::Hover && on_him) {
+            // The list of sessions takes the label's place.
+            if geo.list == 0 && (labels == Labels::Always || (labels == Labels::Hover && on_him)) {
                 self.label(pm, scale, geo, (x, y, w, h), &label(c, now));
             }
             if labels != Labels::Never
@@ -654,20 +761,140 @@ impl Art {
         self.sprite = None;
     }
 
-    fn badge(&mut self, pm: &mut PixmapMut, scale: f32, (x, y): (i32, i32), cell_h: i32, n: usize) {
-        let r = (cell_h as f32 / 7.0).clamp(7.0, 12.0) * scale;
-        let (cx, cy) = (x as f32 * scale + r + 1.0, y as f32 * scale + r + 1.0);
+    /// The list of sessions on hover: a small Clawd in each one's state, its project and what it
+    /// does, the one that wants you most first; the row under the pointer lit.
+    #[allow(clippy::too_many_arguments)]
+    fn list(
+        &mut self,
+        pm: &mut PixmapMut,
+        scale: f32,
+        geo: &Geometry,
+        rows: &[Cell],
+        lit: Option<usize>,
+        fps: u32,
+        now: i64,
+    ) {
+        let Some((lx, ly, lw, lh)) = geo.list_rect() else {
+            return;
+        };
+        let s = |v: f32| v * scale;
+        // Kept clear of the column by the label's gap.
+        let gap = 6.0;
+        let bx = if geo.labels_left {
+            lx as f32
+        } else {
+            lx as f32 + gap
+        };
+        let bw = lw as f32 - gap;
         pill(
             pm,
-            cx - r,
-            cy - r,
-            r * 2.0,
-            r * 2.0,
-            r,
-            [22, 22, 22, 240],
-            [70, 70, 70, 255],
+            s(bx),
+            s(ly as f32),
+            s(bw),
+            s(lh as f32),
+            s(11.0),
+            [11, 11, 11, 240],
+            [44, 44, 44, 255],
             scale,
         );
+        let want = rows
+            .iter()
+            .filter(|c| matches!(c.state, State::Waiting | State::Done))
+            .count();
+        let head = match want {
+            0 => format!("{} open", rows.len()),
+            n => format!("{} open · {n} want you", rows.len()),
+        };
+        let px = s(11.5);
+        if let Some(f) = self.font() {
+            let y = s(ly as f32 + LIST_PAD as f32 + 17.0);
+            f.draw(pm, &head, s(bx + 12.0), y, px, [150, 150, 150, 255]);
+        }
+        for (k, c) in rows.iter().take(geo.list).enumerate() {
+            let (_, ry, _, rh) = geo.row_rect(k);
+            if lit == Some(k) {
+                pill(
+                    pm,
+                    s(bx + 4.0),
+                    s(ry as f32 + 1.0),
+                    s(bw - 8.0),
+                    s(rh as f32 - 2.0),
+                    s(8.0),
+                    [32, 32, 32, 255],
+                    [32, 32, 32, 255],
+                    scale,
+                );
+            }
+            // His picture for that state, at the row's height.
+            let sh = rh as f32 - 4.0;
+            let sw = sh * AREA.w / AREA.h;
+            let (pw, ph) = (s(sw).round() as u32, s(sh).round() as u32);
+            let (px0, py0) = (
+                s(bx + 8.0).round() as i32,
+                s(ry as f32 + 2.0).round() as i32,
+            );
+            self.sprite(Role::Session(c.state), c.since, pw, ph, fps, now, |sp| {
+                pm.draw_pixmap(
+                    px0,
+                    py0,
+                    sp.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            });
+            let tx = bx + 8.0 + sw + 8.0;
+            let max = s(bx + bw - 10.0 - tx);
+            let base = s(ry as f32 + rh as f32 / 2.0 + 4.5);
+            let px = s(12.5);
+            let agents = c.minis.iter().filter(|a| a.end.is_none()).count();
+            let mut doing = what(c, now);
+            if agents > 0 {
+                doing += &format!(" · {agents} agent{}", if agents == 1 { "" } else { "s" });
+            }
+            let Some(f) = self.font() else { continue };
+            let name = if c.project.is_empty() {
+                "Claude".to_string()
+            } else {
+                c.project.clone()
+            };
+            let name = f.fit(&name, px, max * 0.55);
+            let nw = f.width(&name, px);
+            f.draw(pm, &name, s(tx), base, px, [236, 236, 236, 255]);
+            let rest = f.fit(&format!("  {doing}"), px, (max - nw).max(0.0));
+            let warm = matches!(c.state, State::Waiting | State::Done);
+            let tone = if warm {
+                [232, 160, 130, 255]
+            } else {
+                [150, 150, 150, 255]
+            };
+            f.draw(pm, &rest, s(tx) + nw, base, px, tone);
+        }
+    }
+
+    /// A number in a dot on a cell's top corner: grey on the left (sessions open), Claude's orange
+    /// on the right (`warm`: sessions that want you).
+    fn badge(
+        &mut self,
+        pm: &mut PixmapMut,
+        scale: f32,
+        (x, y, w, h): (i32, i32, i32, i32),
+        n: usize,
+        warm: bool,
+    ) {
+        let r = (h as f32 / 7.0).clamp(7.0, 12.0) * scale;
+        let cx = if warm {
+            (x + w) as f32 * scale - r - 1.0
+        } else {
+            x as f32 * scale + r + 1.0
+        };
+        let cy = y as f32 * scale + r + 1.0;
+        let (fill, line) = if warm {
+            ([217, 119, 87, 255], [240, 168, 140, 255])
+        } else {
+            ([22, 22, 22, 240], [70, 70, 70, 255])
+        };
+        pill(pm, cx - r, cy - r, r * 2.0, r * 2.0, r, fill, line, scale);
         let text = if n > 9 {
             "9+".to_string()
         } else {
@@ -818,6 +1045,7 @@ mod tests {
             turn_since: Some(0),
             project: "demo".into(),
             count: 1,
+            wanting: 0,
             minis: vec![],
             limit_until: None,
         }
@@ -880,6 +1108,128 @@ mod tests {
             assert_eq!(place_for(Labels::Hover, &[4]), p);
             assert_eq!(place_for(Labels::Never, &[3]), p);
         }
+    }
+
+    #[test]
+    fn the_list_of_sessions_sits_beside_clawd() {
+        // From a top-right corner: the list on his left, level with his top.
+        let g = Geometry::new(64, &[0], Labels::Never, true, false).with_list(3);
+        let (w, h) = g.size();
+        assert_eq!(w, 81 + LABEL_W);
+        assert_eq!(h, LIST_PAD * 2 + LIST_HEAD + 3 * LIST_ROW);
+        let (lx, ly, lw, lh) = g.list_rect().unwrap();
+        assert_eq!((lx, ly, lw, lh as u32), (0, 0, LABEL_W as i32, h));
+        let (cx, cy, _, _) = g.cell_rect(0);
+        assert_eq!((cx, cy), (LABEL_W as i32, 0));
+        // A row under the pointer; the header and the edges are the list itself.
+        let (_, ry, _, rh) = g.row_rect(1);
+        assert_eq!(g.hit(10.0, (ry + rh / 2) as f64), Some((0, Part::Row(1))));
+        assert_eq!(g.hit(10.0, 3.0), Some((0, Part::List)));
+        assert_eq!(g.hit(cx as f64 + 5.0, 30.0), Some((0, Part::Clawd)));
+        assert!(g.input_rects().contains(&(lx, ly, lw, lh)));
+        // From a bottom-left corner: on his right, level with his bottom, where he stays.
+        let g = Geometry::new(64, &[0], Labels::Never, false, true).with_list(5);
+        let (_, h) = g.size();
+        let (lx, ly, _, lh) = g.list_rect().unwrap();
+        assert_eq!(lx, 81);
+        assert_eq!((ly + lh) as u32, h);
+        let (_, cy, _, ch) = g.cell_rect(0);
+        assert_eq!((cy + ch) as u32, h);
+        // Opening the list never moves him: hung from his corner at the same distance.
+        use super::super::window::{Corner, Place};
+        let out = (1920, 1200);
+        for (left, up, corner) in [
+            (true, false, Corner::TopRight),
+            (false, true, Corner::BottomLeft),
+            (true, true, Corner::BottomRight),
+        ] {
+            let place = |g: &Geometry| {
+                let (cx, cy, _, _) = g.cell_rect(0);
+                let (sw, sh) = g.size();
+                Place::keeping((900, 500), (cx, cy), corner, out, (sw as i32, sh as i32))
+            };
+            let plain = Geometry::new(64, &[2], Labels::Never, left, up);
+            assert_eq!(place(&plain), place(&plain.clone().with_list(6)));
+        }
+        assert_eq!(
+            Geometry::new(64, &[0], Labels::Never, false, false)
+                .with_list(20)
+                .list,
+            LIST_MAX
+        );
+    }
+
+    /// The list of sessions as it looks, raw RGBA at scale 2:
+    /// AT_FRAMES=/tmp/frames cargo test render_list -- --ignored
+    #[test]
+    #[ignore]
+    fn render_list() {
+        let dir = std::path::PathBuf::from(std::env::var("AT_FRAMES").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut art = Art::new(&Pictures::default());
+        let mut top = cell(State::Waiting);
+        top.count = 4;
+        top.wanting = 2;
+        top.project = "arch-tracker".into();
+        let mut rows = vec![top.clone()];
+        for (state, project, since) in [
+            (State::Done, "website", -300_000),
+            (State::Working, "api", -720_000),
+            (State::Idle, "dotfiles", -60_000),
+        ] {
+            let mut c = cell(state);
+            c.project = project.into();
+            c.since = since;
+            c.turn_since = Some(since);
+            rows.push(c);
+        }
+        rows[0].need = Some(Need::Permission);
+        for (name, left, hover) in [
+            ("list-right-corner", true, Some((0, Part::Row(1)))),
+            ("list-left-corner", false, None),
+        ] {
+            let g = Geometry::new(64, &[0], Labels::Hover, left, false).with_list(rows.len());
+            let (w, h) = g.size();
+            let mut p = Pixmap::new(w * 2, h * 2).unwrap();
+            for t in [0, 400] {
+                art.paint(
+                    &mut p.as_mut(),
+                    2.0,
+                    &g,
+                    std::slice::from_ref(&top),
+                    &rows,
+                    hover,
+                    Labels::Hover,
+                    30,
+                    t,
+                );
+            }
+            std::fs::write(
+                dir.join(format!("{name}-{}x{}.rgba", w * 2, h * 2)),
+                p.data(),
+            )
+            .unwrap();
+        }
+        // The badges without the list: grey (open) and orange (want you).
+        let g = Geometry::new(64, &[0], Labels::Hover, true, false);
+        let (w, h) = g.size();
+        let mut p = Pixmap::new(w * 2, h * 2).unwrap();
+        art.paint(
+            &mut p.as_mut(),
+            2.0,
+            &g,
+            std::slice::from_ref(&top),
+            &[],
+            None,
+            Labels::Hover,
+            30,
+            0,
+        );
+        std::fs::write(
+            dir.join(format!("badges-{}x{}.rgba", w * 2, h * 2)),
+            p.data(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -990,6 +1340,7 @@ mod tests {
                 1.0,
                 &g,
                 std::slice::from_ref(&c),
+                &[],
                 Some((0, Part::Agent(0))),
                 Labels::Never,
                 30,
@@ -1018,6 +1369,7 @@ mod tests {
             1.0,
             &g1,
             std::slice::from_ref(&c),
+            &[],
             None,
             Labels::Never,
             30,
@@ -1042,6 +1394,7 @@ mod tests {
                 1.0,
                 &g,
                 &[cell(state)],
+                &[],
                 Some((0, Part::Clawd)),
                 Labels::Never,
                 30,
@@ -1060,6 +1413,7 @@ mod tests {
             1.0,
             &g,
             &[cell(State::Working)],
+            &[],
             None,
             Labels::Never,
             30,
@@ -1126,6 +1480,7 @@ mod tests {
                 2.0,
                 &g,
                 std::slice::from_ref(&c),
+                &[],
                 hover,
                 labels,
                 30,
@@ -1156,6 +1511,7 @@ mod tests {
                     1.0,
                     &g,
                     &[cell(state)],
+                    &[],
                     None,
                     Labels::Never,
                     30,
@@ -1171,6 +1527,7 @@ mod tests {
                     1.0,
                     &g,
                     &[cell(state)],
+                    &[],
                     None,
                     Labels::Never,
                     30,
@@ -1193,6 +1550,7 @@ mod tests {
                 1.0,
                 &g,
                 cells,
+                &[],
                 None,
                 Labels::Never,
                 30,
@@ -1208,6 +1566,7 @@ mod tests {
                 1.0,
                 &g,
                 cells,
+                &[],
                 None,
                 Labels::Never,
                 30,

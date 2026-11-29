@@ -80,10 +80,13 @@ screen, the ones that suit a state first.
   Scroll over him to make him bigger or smaller, and right-click him for his settings. His × hides
   him until you pick **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
 - With several sessions open he shows the one that wants you most (needs you, then done, then
-  working, then waiting for the usage limit, then asleep; the longest waiting first), and the number
-  on him says how many are open. Hover over a small Clawd to see its task; more than four show as
-  "+n". The Clawd tab can give each session its own Clawd instead, and sets his size, the label (on
-  hover by default), the frame rate and the animations; changes apply at once.
+  working, then waiting for the usage limit, then asleep; the longest waiting first) and a click
+  opens it. His grey number says how many sessions are open, the orange one how many want you (need
+  you or are done). Rest the pointer on him for a list of every session, each with a small Clawd in
+  its state, its project and what it is doing; click one to open that exact tab. Hover over a small
+  Clawd below him to see a subagent's task; more than four show as "+n". The Clawd tab can give each
+  session its own Clawd instead, and sets his size, the label (on hover by default), the frame rate
+  and the animations; changes apply at once.
 
 Clawd follows the status Claude Code itself keeps for every session in `~/.claude/sessions`
 (busy, waiting for you and why, idle; the file goes away when the session ends). arch-tracker
