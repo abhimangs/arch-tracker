@@ -38,6 +38,8 @@ All notable changes to this project are documented here. The format follows
   noticed the moment it ends.
 - Arm64 (aarch64) Arch Linux: the packages build for ARM64 as well as x86_64, and CI builds and
   tests on an arm64 runner.
+- A Nix flake: `nix build`, `nix run` and `nix develop` for x86_64 and aarch64 Linux, installing the
+  same files as the Arch package.
 - Codex sessions on the overlay, with the same ranking, numbers, list and notices as Claude's: from
   what Codex's own background server says of each conversation (working, waiting for your approval
   or answer, done, stopped on an error, out of its plan's limit), over its local socket, read-only.
