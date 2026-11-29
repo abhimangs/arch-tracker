@@ -2,6 +2,7 @@
 //! (an extension), Hyprland, Sway or niri (their IPC sockets). All of them produce the same snapshots.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wm {
@@ -42,7 +43,7 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-fn runtime_dir() -> PathBuf {
+pub(super) fn runtime_dir() -> PathBuf {
     var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
@@ -100,6 +101,15 @@ fn detect_from(var: impl Fn(&str) -> Option<String>, run: &Path) -> Wm {
     if let Some(s) = niri_socket(&run) {
         return Wm::Niri(s);
     }
+    // A compositor the session names whose socket isn't there (yet) is still that compositor: its
+    // source keeps trying and `doctor` says what to export, instead of calling it unsupported.
+    if desktop.split(':').any(|d| d == "hyprland") {
+        let dir = var("HYPRLAND_INSTANCE_SIGNATURE").map(|sig| run.join("hypr").join(sig));
+        return Wm::Hyprland(dir.unwrap_or_default());
+    }
+    if desktop.split(':').any(|d| d == "sway") {
+        return Wm::Sway(var("SWAYSOCK").map(PathBuf::from).unwrap_or_default());
+    }
     let named = var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     // "X-Cinnamon", "labwc:wlroots": the first name is the desktop's own.
     let first = named.split(':').next().unwrap_or("").trim();
@@ -139,7 +149,7 @@ fn sway_socket(run: &Path) -> Option<PathBuf> {
 }
 
 /// niri's socket, "niri.<wayland display>.<pid>.sock", of a niri that still runs.
-fn niri_socket(run: &Path) -> Option<PathBuf> {
+pub(super) fn niri_socket(run: &Path) -> Option<PathBuf> {
     std::fs::read_dir(run).ok()?.flatten().find_map(|e| {
         let name = e.file_name().to_string_lossy().to_string();
         let pid = name
@@ -150,6 +160,18 @@ fn niri_socket(run: &Path) -> Option<PathBuf> {
         let alive = pid.parse::<u32>().is_ok() && Path::new("/proc").join(pid).exists();
         alive.then(|| e.path())
     })
+}
+
+/// How long a window source waits before connecting again after its connection failed: it backs
+/// off from one second to half a minute, and starts over at one second once a connection held for
+/// `held_for` (a long healthy one that then drops is not a source that keeps failing).
+pub fn retry_wait(wait: Duration, held_for: Duration) -> Duration {
+    const MIN: Duration = Duration::from_secs(1);
+    if held_for >= Duration::from_secs(60) {
+        MIN
+    } else {
+        wait.max(MIN)
+    }
 }
 
 /// The window to bring forward for a process: one of the nearest of `pids` (a process, then its
@@ -200,6 +222,18 @@ mod tests {
             d(&[("XDG_SESSION_TYPE", "x11")]),
             Wm::Unsupported("an X11 session".into())
         );
+        // A compositor named whose socket is not there yet stays that compositor.
+        assert_eq!(
+            d(&[("XDG_CURRENT_DESKTOP", "Hyprland")]),
+            Wm::Hyprland(PathBuf::new())
+        );
+        assert_eq!(
+            d(&[
+                ("XDG_CURRENT_DESKTOP", "sway"),
+                ("SWAYSOCK", "/gone/sway.sock")
+            ]),
+            Wm::Sway(PathBuf::from("/gone/sway.sock"))
+        );
         // Nothing said at all (the service started before the session's variables): Plasma.
         assert_eq!(d(&[]), Wm::Kwin);
         assert!(!Wm::Unsupported("COSMIC".into()).supported() && Wm::Kwin.supported());
@@ -235,6 +269,15 @@ mod tests {
             Some(d.join(format!("sway-ipc.1000.{me}.sock")))
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_connection_that_held_a_while_starts_the_backoff_over() {
+        let s = Duration::from_secs;
+        assert_eq!(retry_wait(s(30), s(2)), s(30));
+        assert_eq!(retry_wait(s(30), s(59)), s(30));
+        assert_eq!(retry_wait(s(30), s(3600)), s(1));
+        assert_eq!(retry_wait(s(0), s(0)), s(1));
     }
 
     #[test]

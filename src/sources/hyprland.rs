@@ -73,10 +73,12 @@ pub fn spawn(dir: PathBuf, tx: UnboundedSender<Event>) {
     tokio::spawn(async move {
         let mut wait = Duration::from_secs(1);
         loop {
+            let started = tokio::time::Instant::now();
             match run(&dir, &tx).await {
                 Ok(()) => return,
                 Err(e) => tracing::warn!("Hyprland window tracking: {e:#}"),
             }
+            wait = super::wm::retry_wait(wait, started.elapsed());
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
         }

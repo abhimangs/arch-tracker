@@ -235,14 +235,26 @@ pub fn spawn(sock: PathBuf, tx: UnboundedSender<Event>) {
     tokio::spawn(async move {
         let mut wait = Duration::from_secs(1);
         loop {
-            match run(&sock, &tx).await {
+            let started = tokio::time::Instant::now();
+            let now = socket_now(&sock, &super::wm::runtime_dir());
+            match run(&now, &tx).await {
                 Ok(()) => return,
                 Err(e) => tracing::warn!("niri window tracking: {e:#}"),
             }
+            wait = super::wm::retry_wait(wait, started.elapsed());
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
         }
     });
+}
+
+/// The socket to connect to: the one found at start, or, when there was none (niri came up after
+/// the service) or it has gone, the one a niri that runs has left in `run` since.
+fn socket_now(sock: &Path, run: &Path) -> PathBuf {
+    if sock.exists() {
+        return sock.to_path_buf();
+    }
+    super::wm::niri_socket(run).unwrap_or_else(|| sock.to_path_buf())
 }
 
 /// One request on its own connection: the "Ok" answer, or the error niri gave.
@@ -606,6 +618,22 @@ mod tests {
         // A request with an error is reported.
         let err = request(&sock, &json!({"Action": {"Nope": {}}})).await;
         assert!(err.unwrap_err().to_string().contains("no such action"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_socket_found_late_replaces_the_one_that_was_not_there() {
+        let dir = std::env::temp_dir().join(format!("at-niri-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No socket at start (an empty path), and none yet in the folder.
+        assert_eq!(socket_now(Path::new(""), &dir), PathBuf::new());
+        let live = dir.join(format!("niri.wayland-1.{}.sock", std::process::id()));
+        std::fs::write(&live, "").unwrap();
+        assert_eq!(socket_now(Path::new(""), &dir), live);
+        assert_eq!(socket_now(Path::new("/gone/niri.sock"), &dir), live);
+        // One that is there is kept.
+        assert_eq!(socket_now(&live, &dir), live);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
