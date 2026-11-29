@@ -23,10 +23,13 @@ pub fn spawn(sock: PathBuf, tx: UnboundedSender<Event>) {
     tokio::spawn(async move {
         let mut wait = Duration::from_secs(1);
         loop {
-            match run(&sock, &tx).await {
+            let started = tokio::time::Instant::now();
+            let now = super::wm::sway_now(&sock, &super::wm::runtime_dir());
+            match run(&now, &tx).await {
                 Ok(()) => return,
                 Err(e) => tracing::warn!("Sway window tracking: {e:#}"),
             }
+            wait = super::wm::retry_wait(wait, started.elapsed());
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
         }

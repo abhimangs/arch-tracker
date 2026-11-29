@@ -162,6 +162,23 @@ pub(super) fn niri_socket(run: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The Hyprland folder to connect to: the one found at start, or, when there was none (Hyprland
+/// came up after the service) or it has gone, the newest one a running Hyprland has left in `run`.
+pub(super) fn hyprland_now(dir: &Path, run: &Path) -> PathBuf {
+    if dir.join(".socket2.sock").exists() {
+        return dir.to_path_buf();
+    }
+    hyprland_instance(&run.join("hypr")).unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// Sway's socket to connect to: as for `hyprland_now`.
+pub(super) fn sway_now(sock: &Path, run: &Path) -> PathBuf {
+    if sock.exists() {
+        return sock.to_path_buf();
+    }
+    sway_socket(run).unwrap_or_else(|| sock.to_path_buf())
+}
+
 /// How long a window source waits before connecting again after its connection failed: it backs
 /// off from one second to half a minute, and starts over at one second once a connection held for
 /// `held_for` (a long healthy one that then drops is not a source that keeps failing).
@@ -268,6 +285,29 @@ mod tests {
             sway_socket(&d),
             Some(d.join(format!("sway-ipc.1000.{me}.sock")))
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_compositor_that_came_up_late_is_found_by_its_source() {
+        let d = std::env::temp_dir().join(format!("at-wm-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (none_h, none_s) = (PathBuf::new(), PathBuf::new());
+        assert_eq!(hyprland_now(&none_h, &d), none_h);
+        assert_eq!(sway_now(&none_s, &d), none_s);
+        let inst = d.join("hypr/abc_1");
+        std::fs::create_dir_all(&inst).unwrap();
+        std::fs::write(inst.join(".socket.sock"), "").unwrap();
+        std::fs::write(inst.join(".socket2.sock"), "").unwrap();
+        let sway = d.join(format!("sway-ipc.1000.{}.sock", std::process::id()));
+        std::fs::write(&sway, "").unwrap();
+        assert_eq!(hyprland_now(&none_h, &d), inst);
+        assert_eq!(hyprland_now(Path::new("/gone/hypr/x"), &d), inst);
+        assert_eq!(hyprland_now(&inst, &d), inst);
+        assert_eq!(sway_now(&none_s, &d), sway);
+        assert_eq!(sway_now(Path::new("/gone/sway.sock"), &d), sway);
+        assert_eq!(sway_now(&sway, &d), sway);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -74,7 +74,8 @@ pub fn spawn(dir: PathBuf, tx: UnboundedSender<Event>) {
         let mut wait = Duration::from_secs(1);
         loop {
             let started = tokio::time::Instant::now();
-            match run(&dir, &tx).await {
+            let now = super::wm::hyprland_now(&dir, &super::wm::runtime_dir());
+            match run(&now, &tx).await {
                 Ok(()) => return,
                 Err(e) => tracing::warn!("Hyprland window tracking: {e:#}"),
             }
