@@ -27,6 +27,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Clicking an agent's notice on Hyprland did not bring its window forward on Hyprland 0.57 and later,
+  which read only a Lua config and refuse the old focus command. The Lua form is asked first now,
+  and the old one still covers the versions before it.
 - Clawd could vanish until the daemon restarted: when he changed size while the compositor still
   held a frame of the old size, copying the next frame ran past that buffer and stopped his thread.
   Such a buffer is now filled whole, and if the overlay ever fails it starts over by itself.
