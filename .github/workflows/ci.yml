@@ -112,6 +112,30 @@ jobs:
       - name: Check the flake
         run: nix flake check --print-build-logs
 
+  hyprland:
+    name: Window tracking on Hyprland
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Load the virtual DRM card Hyprland draws on
+        # Hyprland's renderer opens a DRM device even for headless outputs. Runners have no GPU,
+        # so the vkms module stands in for one (Mesa draws on it in software).
+        run: |
+          sudo modprobe vkms || { echo "::error::vkms is not available on this runner, so Hyprland cannot start"; exit 1; }
+          sudo chmod 666 /dev/dri/card*
+          ls -l /dev/dri
+      - name: Run the tracker under a headless Hyprland
+        # Hyprland is in Arch's repositories; the container runs as root to build, and the
+        # compositor runs as an ordinary user, as Hyprland insists.
+        run: |
+          docker run --rm --privileged -v "$GITHUB_WORKSPACE:/work" -w /work archlinux:base-devel \
+            bash -c 'set -euo pipefail
+              pacman -Syu --noconfirm --needed hyprland foot jq dbus rust sqlite ttf-dejavu util-linux
+              useradd -m builder
+              CARGO_TARGET_DIR=/tmp/target cargo build --locked
+              runuser -u builder -- env ARCH_TRACKER_BIN=/tmp/target/debug/arch-tracker bash /work/scripts/desktop-smoke.sh hyprland'
+
   aur:
     name: AUR packages
     runs-on: ubuntu-latest

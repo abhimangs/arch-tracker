@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- CI runs the tracker under a headless Hyprland as well as Sway and GNOME: it opens two terminals,
+  focuses one through Hyprland's own dispatch, and checks that the tracker follows each change.
 - The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
   The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
   draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
