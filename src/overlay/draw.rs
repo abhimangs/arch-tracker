@@ -1,11 +1,14 @@
-//! One frame of the overlay: each session's Clawd, the count badge, and on hover a label and
-//! the × that hides the overlay.
+//! One frame of the overlay: each session's Clawd with the subagents it sent out below him, the
+//! count badge, and on hover a label and the × that hides the overlay.
 
+use super::agents::{Agent, CELEBRATE_MS, End, FADE_MS};
 use super::anim::{Area, Doc, Scratch};
 use super::font::Font;
 use super::sessions::{Need, State};
 use std::collections::HashMap;
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
+use tiny_skia::{
+    FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform,
+};
 
 /// The part of Clawd's pictures each cell shows (picture units): his body with room for the
 /// hammer, the anvil, the beacon's light and the Zzz.
@@ -32,6 +35,15 @@ fn picture(state: State) -> usize {
     }
 }
 
+/// A subagent's size next to Clawd's.
+const MINI_SCALE: f32 = 0.5;
+/// Subagents shown under a Clawd; with more, the last place says "+n".
+pub const MINIS_MAX: usize = 4;
+/// How long a new subagent takes to come out of Clawd and reach its place (ms).
+pub const SPAWN_MS: i64 = 450;
+/// The label area's width, beside the Clawds.
+const LABEL_W: u32 = 300;
+
 /// Where labels go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Labels {
@@ -54,45 +66,150 @@ pub struct Cell {
     pub project: String,
     /// Sessions open (shown as a badge when above one, in one-logo mode).
     pub count: usize,
+    /// Its subagents on screen, in the order they started.
+    pub minis: Vec<Agent>,
 }
 
-/// The layout, in logical px.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What is under the pointer in a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Clawd,
+    Close,
+    /// A subagent's place under him.
+    Agent(usize),
+}
+
+/// The layout, in logical px: a column of cells (a Clawd, and under him a row of places for his
+/// subagents), with the label area beside it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Geometry {
     pub cell: (u32, u32),
-    pub n: usize,
+    pub mini: (u32, u32),
+    /// Per cell: places for subagents (MINIS_MAX at most).
+    pub rows: Vec<usize>,
     pub gap: u32,
     pub label_w: u32,
     pub labels_left: bool,
-    /// Cells stack upwards (the overlay hangs from a bottom corner).
+    /// Cells stack upwards (the overlay hangs from a bottom corner): subagents go above him.
     pub upwards: bool,
 }
 
 impl Geometry {
-    pub fn new(size: u32, n: usize, labels: Labels, labels_left: bool, upwards: bool) -> Geometry {
+    /// minis: subagents on screen per cell.
+    pub fn new(
+        size: u32,
+        minis: &[usize],
+        labels: Labels,
+        labels_left: bool,
+        upwards: bool,
+    ) -> Geometry {
         let h = size.clamp(24, 256);
         let w = (h as f32 * AREA.w / AREA.h).round() as u32;
+        let mh = ((h as f32 * MINI_SCALE).round() as u32).max(14);
+        let mw = (mh as f32 * AREA.w / AREA.h).round() as u32;
+        let rows = if minis.is_empty() {
+            vec![0]
+        } else {
+            minis.iter().map(|n| (*n).min(MINIS_MAX)).collect()
+        };
         Geometry {
             cell: (w, h),
-            n: n.max(1),
+            mini: (mw, mh),
+            rows,
             gap: 2,
-            label_w: if labels == Labels::Never { 0 } else { 240 },
+            label_w: if labels == Labels::Never { 0 } else { LABEL_W },
             labels_left,
             upwards,
         }
     }
 
-    pub fn size(&self) -> (u32, u32) {
-        let h = self.cell.1 * self.n as u32 + self.gap * (self.n as u32 - 1);
-        (self.cell.0 + self.label_w, h)
+    pub fn n(&self) -> usize {
+        self.rows.len()
     }
 
-    /// Cell i: (x, y, w, h).
+    fn row_w(&self, k: usize) -> u32 {
+        k as u32 * self.mini.0
+    }
+
+    fn col_w(&self) -> u32 {
+        self.rows
+            .iter()
+            .map(|k| self.row_w(*k))
+            .max()
+            .unwrap_or(0)
+            .max(self.cell.0)
+    }
+
+    fn col_x(&self) -> i32 {
+        if self.labels_left {
+            self.label_w as i32
+        } else {
+            0
+        }
+    }
+
+    fn block_h(&self, i: usize) -> u32 {
+        self.cell.1 + if self.rows[i] > 0 { self.mini.1 } else { 0 }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        let n = self.n();
+        let h = (0..n).map(|i| self.block_h(i)).sum::<u32>() + self.gap * (n as u32 - 1);
+        (self.col_w() + self.label_w, h)
+    }
+
+    /// Cell i's Clawd: (x, y, w, h). He keeps to the side the overlay hangs from, so a row of
+    /// subagents wider than him grows toward the screen's middle.
     pub fn cell_rect(&self, i: usize) -> (i32, i32, i32, i32) {
-        let x = if self.labels_left { self.label_w } else { 0 } as i32;
-        let slot = if self.upwards { self.n - 1 - i } else { i };
-        let y = (slot as u32 * (self.cell.1 + self.gap)) as i32;
-        (x, y, self.cell.0 as i32, self.cell.1 as i32)
+        let x = if self.labels_left {
+            self.col_x() + (self.col_w() - self.cell.0) as i32
+        } else {
+            self.col_x()
+        };
+        let before: u32 = if self.upwards {
+            ((i + 1)..self.n())
+                .map(|j| self.block_h(j) + self.gap)
+                .sum()
+        } else {
+            (0..i).map(|j| self.block_h(j) + self.gap).sum()
+        };
+        let above = if self.upwards && self.rows[i] > 0 {
+            self.mini.1
+        } else {
+            0
+        };
+        (
+            x,
+            (before + above) as i32,
+            self.cell.0 as i32,
+            self.cell.1 as i32,
+        )
+    }
+
+    /// Place j for cell i's subagents: under him (over him from a bottom corner), centred when
+    /// the row fits his width.
+    pub fn mini_rect(&self, i: usize, j: usize) -> (i32, i32, i32, i32) {
+        let (cx, cy, cw, ch) = self.cell_rect(i);
+        let rw = self.row_w(self.rows[i]) as i32;
+        let x0 = if rw <= cw {
+            cx + (cw - rw) / 2
+        } else if self.labels_left {
+            cx + cw - rw
+        } else {
+            cx
+        };
+        let y = if self.upwards {
+            cy - self.mini.1 as i32
+        } else {
+            cy + ch
+        };
+        let (mw, mh) = (self.mini.0 as i32, self.mini.1 as i32);
+        (x0 + j as i32 * mw, y, mw, mh)
+    }
+
+    /// The column's span at height y..y+h, for a subagent's label beside it.
+    fn column_rect(&self, y: i32, h: i32) -> (i32, i32, i32, i32) {
+        (self.col_x(), y, self.col_w() as i32, h)
     }
 
     /// The × on cell i.
@@ -102,22 +219,54 @@ impl Geometry {
         (x + w - d - 1, y + 1, d, d)
     }
 
-    /// The cell at (x, y), and whether the point is on its ×.
-    pub fn hit(&self, x: f64, y: f64) -> Option<(usize, bool)> {
+    /// What takes the pointer: each Clawd and each place for a subagent (the rest lets clicks
+    /// through to the windows below).
+    pub fn input_rects(&self) -> Vec<(i32, i32, i32, i32)> {
+        let mut v = vec![];
+        for i in 0..self.n() {
+            v.push(self.cell_rect(i));
+            for j in 0..self.rows[i] {
+                v.push(self.mini_rect(i, j));
+            }
+        }
+        v
+    }
+
+    /// The cell at (x, y) and the part of it there.
+    pub fn hit(&self, x: f64, y: f64) -> Option<(usize, Part)> {
         let inside = |(rx, ry, rw, rh): (i32, i32, i32, i32)| {
             x >= rx as f64 && x < (rx + rw) as f64 && y >= ry as f64 && y < (ry + rh) as f64
         };
-        (0..self.n)
-            .find(|i| inside(self.cell_rect(*i)))
-            .map(|i| (i, inside(self.close_rect(i))))
+        for i in 0..self.n() {
+            if inside(self.cell_rect(i)) {
+                let part = if inside(self.close_rect(i)) {
+                    Part::Close
+                } else {
+                    Part::Clawd
+                };
+                return Some((i, part));
+            }
+            if let Some(j) = (0..self.rows[i]).find(|j| inside(self.mini_rect(i, *j))) {
+                return Some((i, Part::Agent(j)));
+            }
+        }
+        None
     }
+}
+
+/// The subagent in place j (None: the "+n" place).
+fn shown_agent(c: &Cell, j: usize) -> Option<&Agent> {
+    if c.minis.len() > MINIS_MAX && j == MINIS_MAX - 1 {
+        return None;
+    }
+    c.minis.get(j)
 }
 
 fn close_size(cell_h: u32) -> u32 {
     (cell_h / 4).clamp(12, 22)
 }
 
-/// "arch-tracker · working 4m"
+/// "arch-tracker · working 4m · 2 agents · 3 sessions"
 pub fn label(c: &Cell, now: i64) -> String {
     let what = match (c.state, c.need) {
         (State::Idle, _) => "idle".to_string(),
@@ -128,12 +277,37 @@ pub fn label(c: &Cell, now: i64) -> String {
         (State::Waiting, Some(Need::Dialog)) => "has a dialog open".into(),
         (State::Waiting, _) => "needs you".into(),
     };
-    let what = what.trim_end().to_string();
-    if c.project.is_empty() {
-        what
-    } else {
-        format!("{} · {what}", c.project)
+    let mut parts = vec![];
+    if !c.project.is_empty() {
+        parts.push(c.project.clone());
     }
+    parts.push(what.trim_end().to_string());
+    match c.minis.iter().filter(|a| a.end.is_none()).count() {
+        0 => {}
+        1 => parts.push("1 agent".into()),
+        n => parts.push(format!("{n} agents")),
+    }
+    // The badge's number, said.
+    if c.count > 1 {
+        parts.push(format!("{} sessions", c.count));
+    }
+    parts.join(" · ")
+}
+
+/// A subagent: "Count to ten · working 12s" (its task, else its type).
+pub fn agent_label(a: &Agent, now: i64) -> String {
+    let who = if a.what.trim().is_empty() {
+        a.kind.trim()
+    } else {
+        a.what.trim()
+    };
+    let what = match a.end {
+        None => format!("working {}", ago(now - a.since)),
+        Some((End::Finished, _)) => "done".into(),
+        Some((End::Stopped, _)) => "stopped".into(),
+    };
+    let who = if who.is_empty() { "agent" } else { who };
+    format!("{who} · {what}")
 }
 
 fn ago(ms: i64) -> String {
@@ -199,12 +373,12 @@ impl Art {
         scale: f32,
         geo: &Geometry,
         cells: &[Cell],
-        hover: Option<(usize, bool)>,
+        hover: Option<(usize, Part)>,
         labels: Labels,
         fps: u32,
         now: i64,
     ) {
-        for (i, c) in cells.iter().enumerate().take(geo.n) {
+        for (i, c) in cells.iter().enumerate().take(geo.n()) {
             let (x, y, w, h) = geo.cell_rect(i);
             let (pw, ph) = (
                 ((w as f32) * scale).round() as u32,
@@ -212,7 +386,7 @@ impl Art {
             );
             let px = (x as f32 * scale).round() as i32;
             let py = (y as f32 * scale).round() as i32;
-            self.sprite(c, pw, ph, fps, now, |sprite| {
+            self.sprite(c.state, c.since, pw, ph, fps, now, |sprite| {
                 pm.draw_pixmap(
                     px,
                     py,
@@ -222,33 +396,155 @@ impl Art {
                     None,
                 );
             });
+            self.minis(pm, scale, geo, i, c, fps, now);
             if c.count > 1 {
                 self.badge(pm, scale, (x, y), h, c.count);
             }
-            let hovered = hover.map(|(hi, _)| hi) == Some(i);
-            if hovered {
-                let on_close = hover.is_some_and(|(_, close)| close);
-                draw_close(pm, scale, geo.close_rect(i), on_close);
+            let part = hover.filter(|(hi, _)| *hi == i).map(|(_, p)| p);
+            let on_him = matches!(part, Some(Part::Clawd | Part::Close));
+            if on_him {
+                draw_close(pm, scale, geo.close_rect(i), part == Some(Part::Close));
             }
-            if labels == Labels::Always || (labels == Labels::Hover && hovered) {
+            if labels == Labels::Always || (labels == Labels::Hover && on_him) {
                 self.label(pm, scale, geo, (x, y, w, h), &label(c, now));
+            }
+            if labels != Labels::Never
+                && let Some(Part::Agent(j)) = part
+                && let Some(a) = shown_agent(c, j)
+            {
+                let (_, my, _, mh) = geo.mini_rect(i, j);
+                self.label(
+                    pm,
+                    scale,
+                    geo,
+                    geo.column_rect(my, mh),
+                    &agent_label(a, now),
+                );
             }
         }
     }
 
+    /// Cell i's subagents: each comes out of Clawd and drops to its place, builds while it
+    /// works, celebrates when done and fades away (a stopped one only fades).
+    #[allow(clippy::too_many_arguments)]
+    fn minis(
+        &mut self,
+        pm: &mut PixmapMut,
+        scale: f32,
+        geo: &Geometry,
+        i: usize,
+        c: &Cell,
+        fps: u32,
+        now: i64,
+    ) {
+        let (cx, cy, cw, ch) = geo.cell_rect(i);
+        for j in 0..geo.rows[i] {
+            let (sx, sy, sw, sh) = geo.mini_rect(i, j);
+            let Some(a) = shown_agent(c, j) else {
+                // More than fit: the last place counts the rest.
+                let more = c.minis.len() + 1 - MINIS_MAX;
+                self.more(pm, scale, (sx, sy, sw, sh), more);
+                continue;
+            };
+            let t = ((now - a.since) as f32 / SPAWN_MS as f32).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            let from = (
+                cx as f32 + (cw - sw) as f32 / 2.0,
+                cy as f32 + (ch - sh) as f32 / 2.0,
+            );
+            let grow = 0.35 + 0.65 * e;
+            let x = from.0 + (sx as f32 - from.0) * e + sw as f32 * (1.0 - grow) / 2.0;
+            let y = from.1 + (sy as f32 - from.1) * e + sh as f32 * (1.0 - grow) / 2.0;
+            let fade = |ms: i64| 1.0 - (ms as f32 / FADE_MS as f32).clamp(0.0, 1.0);
+            let (state, since, alpha) = match a.end {
+                Some((End::Finished, at)) => (State::Done, at, fade(now - at - CELEBRATE_MS)),
+                Some((End::Stopped, at)) => (State::Working, a.since, fade(now - at)),
+                None => (State::Working, a.since, 1.0),
+            };
+            let alpha = alpha * (0.2 + 0.8 * e);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let (pw, ph) = (
+                ((sw as f32) * scale).round() as u32,
+                ((sh as f32) * scale).round() as u32,
+            );
+            let paint = PixmapPaint {
+                opacity: alpha,
+                quality: FilterQuality::Nearest,
+                ..Default::default()
+            };
+            let (tx, ty) = ((x * scale).round(), (y * scale).round());
+            self.sprite(state, since, pw, ph, fps, now, |sprite| {
+                if e < 1.0 {
+                    let at = Transform::from_row(grow, 0.0, 0.0, grow, tx, ty);
+                    pm.draw_pixmap(0, 0, sprite.as_ref(), &paint, at, None);
+                } else {
+                    // In its place: a plain copy, like Clawd's own.
+                    let at = Transform::identity();
+                    pm.draw_pixmap(tx as i32, ty as i32, sprite.as_ref(), &paint, at, None);
+                }
+            });
+        }
+    }
+
+    /// "+n" in the last place, for subagents that don't fit.
+    fn more(
+        &mut self,
+        pm: &mut PixmapMut,
+        scale: f32,
+        (x, y, w, h): (i32, i32, i32, i32),
+        n: usize,
+    ) {
+        let r = (h as f32 / 4.0).clamp(7.0, 14.0) * scale;
+        let (cx, cy) = (
+            (x as f32 + w as f32 / 2.0) * scale,
+            (y as f32 + h as f32 / 2.0) * scale,
+        );
+        let text = format!("+{n}");
+        let px = r * 1.1;
+        let Some(f) = self.font() else { return };
+        let tw = f.width(&text, px);
+        let bw = (tw + r * 1.2).max(r * 2.0);
+        pill(
+            pm,
+            cx - bw / 2.0,
+            cy - r,
+            bw,
+            r * 2.0,
+            r,
+            [22, 22, 22, 240],
+            [70, 70, 70, 255],
+            scale,
+        );
+        if let Some(f) = self.font() {
+            let asc = f.ascent(px);
+            f.draw(
+                pm,
+                &text,
+                cx - tw / 2.0,
+                cy + asc * 0.36,
+                px,
+                [236, 236, 236, 255],
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn sprite(
         &mut self,
-        c: &Cell,
+        state: State,
+        since: i64,
         w: u32,
         h: u32,
         fps: u32,
         now: i64,
         use_it: impl FnOnce(&Pixmap),
     ) {
-        let pic = picture(c.state);
+        let pic = picture(state);
         let doc = &self.docs[pic];
-        let t = (now - c.since).max(0) as f64 + doc.warmup_ms() as f64;
-        let fps = Art::fps(c.state, fps).max(1);
+        let t = (now - since).max(0) as f64 + doc.warmup_ms() as f64;
+        let fps = Art::fps(state, fps).max(1);
         if let Some(period) = doc.period_ms(2000) {
             let frames = (period * fps as u64 / 1000).max(1);
             let frame = ((t as u64 % period) * fps as u64 / 1000) as u32 % frames as u32;
@@ -459,21 +755,33 @@ mod tests {
             turn_since: Some(0),
             project: "demo".into(),
             count: 1,
+            minis: vec![],
+        }
+    }
+
+    fn agent(id: &str, since: i64, end: Option<(End, i64)>) -> Agent {
+        Agent {
+            id: id.into(),
+            kind: "general-purpose".into(),
+            what: format!("Task {id}"),
+            depth: 1,
+            since,
+            end,
         }
     }
 
     #[test]
     fn geometry_hits_cells_and_their_close_button() {
-        let g = Geometry::new(64, 3, Labels::Hover, true, false);
+        let g = Geometry::new(64, &[0, 0, 0], Labels::Hover, true, false);
         assert_eq!(g.cell, (81, 64));
-        assert_eq!(g.size(), (81 + 240, 64 * 3 + 4));
-        assert_eq!(g.cell_rect(0), (240, 0, 81, 64));
-        assert_eq!(g.cell_rect(2), (240, 132, 81, 64));
-        assert_eq!(g.hit(250.0, 140.0), Some((2, false)));
+        assert_eq!(g.size(), (81 + 300, 64 * 3 + 4));
+        assert_eq!(g.cell_rect(0), (300, 0, 81, 64));
+        assert_eq!(g.cell_rect(2), (300, 132, 81, 64));
+        assert_eq!(g.hit(310.0, 140.0), Some((2, Part::Clawd)));
         let (cx, cy, cw, _) = g.close_rect(1);
         assert_eq!(
             g.hit((cx + cw / 2) as f64, (cy + 2) as f64),
-            Some((1, true))
+            Some((1, Part::Close))
         );
         assert_eq!(
             g.hit(10.0, 10.0),
@@ -481,9 +789,48 @@ mod tests {
             "the label area lets clicks through"
         );
         // Hung from a bottom corner, the first cell sits at the bottom.
-        let up = Geometry::new(64, 3, Labels::Never, false, true);
+        let up = Geometry::new(64, &[0, 0, 0], Labels::Never, false, true);
         assert_eq!(up.cell_rect(0), (0, 132, 81, 64));
         assert_eq!(up.size().0, 81);
+    }
+
+    #[test]
+    fn subagents_line_up_below_clawd() {
+        // Two fit under him, centred.
+        let g = Geometry::new(64, &[2], Labels::Never, true, false);
+        assert_eq!(g.mini, (40, 32));
+        assert_eq!(g.size(), (81, 96));
+        assert_eq!(g.cell_rect(0), (0, 0, 81, 64));
+        assert_eq!(g.mini_rect(0, 0), (0, 64, 40, 32));
+        assert_eq!(g.mini_rect(0, 1), (40, 64, 40, 32));
+        assert_eq!(g.hit(45.0, 70.0), Some((0, Part::Agent(1))));
+        assert_eq!(g.input_rects().len(), 3);
+        // Four are wider than him: from a right corner he stays at the edge and the row grows
+        // toward the middle of the screen.
+        let g = Geometry::new(64, &[7], Labels::Hover, true, false);
+        assert_eq!(g.rows, vec![MINIS_MAX]);
+        assert_eq!(g.size(), (160 + 300, 96));
+        assert_eq!(g.cell_rect(0), (300 + 160 - 81, 0, 81, 64));
+        assert_eq!(g.mini_rect(0, 0), (300, 64, 40, 32));
+        assert_eq!(g.mini_rect(0, 3), (420, 64, 40, 32));
+        // From a left corner, toward the right.
+        let g = Geometry::new(64, &[4], Labels::Hover, false, false);
+        assert_eq!(g.cell_rect(0), (0, 0, 81, 64));
+        assert_eq!(g.mini_rect(0, 3), (120, 64, 40, 32));
+        // Hung from a bottom corner: they go above him, and he stays at the bottom.
+        let g = Geometry::new(64, &[1, 0], Labels::Never, false, true);
+        assert_eq!(g.size(), (81, 96 + 2 + 64));
+        assert_eq!(g.cell_rect(0), (0, 98, 81, 64));
+        assert_eq!(g.mini_rect(0, 0), (20, 66, 40, 32));
+        assert_eq!(g.cell_rect(1), (0, 0, 81, 64));
+        // Stacked, a row pushes the next session down.
+        let g = Geometry::new(64, &[1, 0], Labels::Never, false, false);
+        assert_eq!(g.cell_rect(1), (0, 98, 81, 64));
+        // The smallest Clawd still has visible helpers.
+        assert_eq!(
+            Geometry::new(24, &[1], Labels::Never, false, false).mini.1,
+            14
+        );
     }
 
     #[test]
@@ -499,12 +846,106 @@ mod tests {
         c.project.clear();
         c.state = State::Idle;
         assert_eq!(label(&c, 0), "idle");
+        // Its helpers at work and, in one-logo mode, what the badge counts.
+        let mut c = cell(State::Working);
+        c.minis = vec![
+            agent("a", 0, None),
+            agent("b", 0, None),
+            agent("c", 0, Some((End::Finished, 9))),
+        ];
+        c.count = 2;
+        assert_eq!(
+            label(&c, 65_000),
+            "demo · working 1m · 2 agents · 2 sessions"
+        );
+        c.minis.truncate(1);
+        c.count = 1;
+        assert_eq!(label(&c, 5_000), "demo · working 5s · 1 agent");
+        let mut a = agent("a", 1_000, None);
+        assert_eq!(agent_label(&a, 13_000), "Task a · working 12s");
+        a.what = " ".into();
+        a.end = Some((End::Finished, 2));
+        assert_eq!(agent_label(&a, 0), "general-purpose · done");
+        a.kind.clear();
+        a.end = Some((End::Stopped, 2));
+        assert_eq!(agent_label(&a, 0), "agent · stopped");
+    }
+
+    #[test]
+    fn subagents_come_out_work_celebrate_and_fade() {
+        let mut art = Art::new();
+        let g = Geometry::new(64, &[4], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let mut c = cell(State::Working);
+        // Five: three shown, "+2" in the last place.
+        c.minis = vec![
+            agent("a", 0, None),
+            agent("b", 0, Some((End::Finished, 1_000))),
+            agent("c", 0, Some((End::Stopped, 1_000))),
+            agent("d", 0, None),
+            agent("e", 0, None),
+        ];
+        assert_eq!(shown_agent(&c, 3).map(|a| a.id.as_str()), None);
+        assert_eq!(shown_agent(&c, 2).map(|a| a.id.as_str()), Some("c"));
+        let inked = |p: &Pixmap, (x, y, w, h): (i32, i32, i32, i32)| {
+            (y..y + h).any(|yy| {
+                (x..x + w).any(|xx| {
+                    p.pixel(xx as u32, yy as u32)
+                        .is_some_and(|px| px.alpha() > 0)
+                })
+            })
+        };
+        let frame = |art: &mut Art, now: i64| {
+            let mut p = Pixmap::new(w, h).unwrap();
+            art.paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                std::slice::from_ref(&c),
+                Some((0, Part::Agent(0))),
+                Labels::Never,
+                30,
+                now,
+            );
+            p
+        };
+        // In place once out: working, celebrating, fading (stopped), and "+2".
+        let p = frame(&mut art, 1_200);
+        assert!(inked(&p, g.mini_rect(0, 0)), "working");
+        assert!(inked(&p, g.mini_rect(0, 1)), "celebrating");
+        assert!(inked(&p, g.mini_rect(0, 2)), "fading");
+        assert!(inked(&p, g.mini_rect(0, 3)), "+2");
+        let p = frame(&mut art, 1_000 + FADE_MS);
+        assert!(!inked(&p, g.mini_rect(0, 2)), "stopped and gone");
+        assert!(inked(&p, g.mini_rect(0, 1)), "still celebrating");
+        // Later the finished one has faded too.
+        let p = frame(&mut art, 1_000 + CELEBRATE_MS + FADE_MS);
+        assert!(!inked(&p, g.mini_rect(0, 1)));
+        // Just born: still inside Clawd, not yet in its place.
+        c.minis = vec![agent("a", 10_000, None)];
+        let g1 = Geometry::new(64, &[1], Labels::Never, false, false);
+        let mut p = Pixmap::new(g1.size().0, g1.size().1).unwrap();
+        art.paint(
+            &mut p.as_mut(),
+            1.0,
+            &g1,
+            std::slice::from_ref(&c),
+            None,
+            Labels::Never,
+            30,
+            10_000,
+        );
+        let (mx, my, mw, mh) = g1.mini_rect(0, 0);
+        assert!(
+            !inked(&p, (mx, my + mh / 2, mw, mh / 2)),
+            "starts from his middle"
+        );
     }
 
     #[test]
     fn every_state_draws_and_loops_come_from_the_cache() {
         let mut art = Art::new();
-        let g = Geometry::new(64, 1, Labels::Never, false, false);
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
         let (w, h) = g.size();
         for state in [State::Idle, State::Working, State::Waiting, State::Done] {
             let mut p = Pixmap::new(w, h).unwrap();
@@ -513,7 +954,7 @@ mod tests {
                 1.0,
                 &g,
                 &[cell(state)],
-                Some((0, false)),
+                Some((0, Part::Clawd)),
                 Labels::Never,
                 30,
                 400,
@@ -539,13 +980,84 @@ mod tests {
         assert_eq!(art.cache.len(), before);
     }
 
+    /// The whole overlay with subagents at a few moments, as raw RGBA at scale 2:
+    /// AT_FRAMES=/tmp/frames cargo test render_overlay -- --ignored
+    #[test]
+    #[ignore]
+    fn render_overlay() {
+        let dir = std::path::PathBuf::from(std::env::var("AT_FRAMES").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut art = Art::new();
+        let working = |n: usize| {
+            (0..n)
+                .map(|i| agent(&format!("{i}"), 0, None))
+                .collect::<Vec<_>>()
+        };
+        let mut celebrating = working(2);
+        celebrating.push(agent("x", 0, Some((End::Finished, 1_500))));
+        #[allow(clippy::type_complexity)]
+        let moments: Vec<(&str, Vec<Agent>, Labels, Option<(usize, Part)>, bool, i64)> = vec![
+            (
+                "spawn",
+                vec![agent("a", 0, None)],
+                Labels::Never,
+                None,
+                false,
+                180,
+            ),
+            ("two", working(2), Labels::Never, None, false, 2_000),
+            ("celebrate", celebrating, Labels::Never, None, false, 2_000),
+            ("more", working(6), Labels::Never, None, false, 3_000),
+            (
+                "hover-agent",
+                working(2),
+                Labels::Hover,
+                Some((0, Part::Agent(1))),
+                false,
+                9_000,
+            ),
+            (
+                "hover-clawd",
+                working(3),
+                Labels::Hover,
+                Some((0, Part::Clawd)),
+                false,
+                9_000,
+            ),
+            ("bottom", working(2), Labels::Never, None, true, 2_000),
+        ];
+        for (name, minis, labels, hover, up, now) in moments {
+            let mut c = cell(State::Working);
+            c.count = 2;
+            c.minis = minis;
+            let g = Geometry::new(64, &[c.minis.len()], labels, true, up);
+            let (w, h) = g.size();
+            let mut p = Pixmap::new(w * 2, h * 2).unwrap();
+            art.paint(
+                &mut p.as_mut(),
+                2.0,
+                &g,
+                std::slice::from_ref(&c),
+                hover,
+                labels,
+                30,
+                now,
+            );
+            std::fs::write(
+                dir.join(format!("{name}-{}x{}.rgba", w * 2, h * 2)),
+                p.data(),
+            )
+            .unwrap();
+        }
+    }
+
     /// How long a frame takes to paint, per state:
     /// cargo test --release bench_paint -- --ignored --nocapture
     #[test]
     #[ignore]
     fn bench_paint() {
         let mut art = Art::new();
-        let g = Geometry::new(64, 1, Labels::Never, false, false);
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
         let (w, h) = g.size();
         let mut p = Pixmap::new(w, h).unwrap();
         for state in [State::Working, State::Waiting, State::Idle, State::Done] {
@@ -580,5 +1092,41 @@ mod tests {
             let per = t.elapsed().as_secs_f64() * 1e6 / n as f64;
             println!("{state:?}: {per:.1} µs per frame");
         }
+        // Building with three agents building below him.
+        let mut c = cell(State::Working);
+        c.minis = (0..3).map(|i| agent(&i.to_string(), 0, None)).collect();
+        let g = Geometry::new(64, &[3], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let mut p = Pixmap::new(w, h).unwrap();
+        let cells = std::slice::from_ref(&c);
+        for i in 0..60 {
+            art.paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                cells,
+                None,
+                Labels::Never,
+                30,
+                1000 + i * 33,
+            );
+        }
+        let t = std::time::Instant::now();
+        let n = 600;
+        for i in 0..n {
+            p.fill(tiny_skia::Color::TRANSPARENT);
+            art.paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                cells,
+                None,
+                Labels::Never,
+                30,
+                3000 + i * 33,
+            );
+        }
+        let per = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("Working + 3 agents: {per:.1} µs per frame");
     }
 }

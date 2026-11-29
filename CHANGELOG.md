@@ -19,10 +19,19 @@ All notable changes to this project are documented here. The format follows
 - The overlay and Claude's notices follow the status Claude Code itself keeps for each session
   (`~/.claude/sessions`: busy, waiting for you and why, idle), watched with inotify: exact, within
   milliseconds, nothing to install, and nothing spent while nothing changes.
+- Subagents on the overlay: every agent a session sends out (an agent's own agents too) shows as a
+  small Clawd below its session's: it comes out of him, builds while it works, celebrates when it is
+  done and fades; hover one for its task, and more than four show as "+n". From Claude Code's own
+  file for each agent, watched with inotify like the status.
 - `arch-tracker overlay show|hide|reset|status`.
 
 ### Changed
 
+- Clawd sleeps only once you have looked at the finished session: a wait that ends while you are
+  elsewhere is "done" too, a "done" survives a restart of the daemon, and a tab in front of you
+  counts only while you are at the computer. The tab in front is noticed within two seconds even
+  when terminal titles change quickly.
+- The label on hover says what the number on Clawd counts, and how many agents work.
 - Claude Code's "finished" and "waiting for you" notices come from that status: the moment it
   stops or asks, saying what it needs (a permission, an answer), and never for a turn you stopped.
   Codex, opencode and other agents keep the check of their logs.

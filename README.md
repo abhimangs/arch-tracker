@@ -66,22 +66,26 @@ fullscreen ones too, and shows what Claude is doing:
 | Asleep | The session is open, between turns |
 | Building, hammer in hand | Working on your prompt |
 | Blinking a beacon | Needs you: a permission prompt, a question or plan to approve, an MCP form, or another dialog |
-| Celebrating | Finished, until you look at that session |
+| Celebrating | Finished, until you look at that session (its tab in front while you are at the computer; a restart doesn't forget it) |
+| Small Clawds below him | Its subagents at work: each comes out of him, builds while it works, celebrates when it is done and goes |
 
 - Click him to jump straight to that session: the kitty tab and split, the tmux window and pane, or
   the Ghostty tab, with its window raised.
 - Drag him anywhere; he remembers the place and hangs from the nearest corner. Scroll over him to make
   him bigger or smaller, and right-click him for his settings. His × hides him until you pick
   **Show Claude overlay** in the tray menu (or run `arch-tracker overlay show`).
-- With several sessions open he shows the one that needs you most and how many are open. Settings →
+- With several sessions open he shows the one that needs you most, and the number on him says how
+  many are open. Hover over a small Clawd to see its task; more than four show as "+n". Settings →
   Claude overlay can give each session its own Clawd instead, and sets his size, the label (on hover
   by default) and the frame rate.
 
 Clawd follows the status Claude Code itself keeps for every session in `~/.claude/sessions`
 (busy, waiting for you and why, idle; the file goes away when the session ends). arch-tracker
 watches that folder, so there is nothing to install or set up, a change reaches Clawd within
-milliseconds, and nothing is spent while nothing changes. Sessions of a Claude Code too old to
-keep that status are shown asleep rather than guessed at.
+milliseconds, and nothing is spent while nothing changes. Subagents come from the small file Claude
+Code keeps for each one beside the session's transcript (`subagents/agent-<id>.meta.json`: its type,
+its task, finished or stopped), watched the same way. Sessions of a Claude Code too old to keep that
+status are shown asleep rather than guessed at.
 
 The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
@@ -292,7 +296,9 @@ are picked up live. You can change:
   deletes transcripts after 30 days by default (`cleanupPeriodDays`); arch-tracker keeps the
   counts. Switch it off under Settings → AI agents.
 - The Claude overlay reads only each session's status, kind and folder from Claude Code's
-  `~/.claude/sessions` (read-only, nothing stored), never what a session says. To jump to a
+  `~/.claude/sessions`, and each subagent's type, task title and whether it finished from its
+  `.meta.json` (read-only; only what each session shows is kept, to survive a restart), never what
+  a session or an agent says. To jump to a
   Ghostty tab, Ghostty's surface id is read from Claude's environment at the click and forgotten.
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.

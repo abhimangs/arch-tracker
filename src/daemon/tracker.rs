@@ -346,6 +346,9 @@ pub struct Tracker {
     agents: Vec<agents::AgentState>,
     /// What the Claude overlay was last told: (pid in front of you, Claude processes).
     overlay_fed: Option<OverlayFeed>,
+    /// A terminal's new title came too soon after the last look inside it: look again then
+    /// (ms), so the tab in front is never stale for long.
+    term_retry_at: Option<i64>,
     running: Vec<Subject>,
     /// When running apps were last scanned (they change slowly; see RUNNING_EVERY).
     running_at: Option<Instant>,
@@ -430,6 +433,7 @@ impl Tracker {
             agent_scanner: agents::Scanner::default(),
             agents: vec![],
             overlay_fed: None,
+            term_retry_at: None,
             running: vec![],
             running_at: None,
             ext: HashMap::new(),
@@ -450,6 +454,12 @@ impl Tracker {
     }
 
     pub async fn handle(&mut self, ev: Event) {
+        self.handle_event(ev).await;
+        // The overlay hears at once which tab is in front (and whether you are there).
+        self.feed_overlay();
+    }
+
+    async fn handle_event(&mut self, ev: Event) {
         let now = now_ms();
         match ev {
             Event::Control(req, reply) => {
@@ -597,14 +607,19 @@ impl Tracker {
             Some(t) => tokio::time::Instant::from_std(t + STATUS_EVERY),
             None => now,
         });
-        match (grace, status) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let term = self.term_retry_at.map(|at| {
+            now + std::time::Duration::from_millis((at - now_ms()).clamp(0, TERM_MIN_GAP_MS) as u64)
+        });
+        [grace, status, term].into_iter().flatten().min()
     }
 
-    pub fn on_deadline(&mut self) {
+    pub async fn on_deadline(&mut self) {
         let now = now_ms();
+        if self.term_retry_at.is_some_and(|at| at <= now) {
+            self.term_retry_at = None;
+            self.refresh_terminals(now, false, None).await;
+            self.feed_overlay();
+        }
         let grace_over =
             now >= self.focus_changed_at + FOCUS_GRACE_MS || now < self.focus_changed_at;
         if self.regrace && grace_over {
@@ -970,6 +985,7 @@ impl Tracker {
         let focused_id = snap.focused().map(|w| w.id.clone());
         let mut targets: Vec<(String, String, i64, bool, String, String)> = vec![];
         let interval = self.cfg.general.sample_interval_secs as i64 * 1000;
+        let mut retry: Option<i64> = None;
         for w in snap.focused().into_iter().chain(self.visible_wins()) {
             let (app, _) = self.desktop.identify(&w.df, &w.cls, w.pid);
             if self.kind_of(&app, &w.cls) != AppKind::Terminal {
@@ -980,6 +996,10 @@ impl Tracker {
                 None => true,
                 Some((cap, at, _)) => {
                     let age = now - at;
+                    if *cap != key && age < TERM_MIN_GAP_MS {
+                        let due = at + TERM_MIN_GAP_MS;
+                        retry = Some(retry.map_or(due, |t: i64| t.min(due)));
+                    }
                     (*cap != key && age >= TERM_MIN_GAP_MS) || (periodic && age >= interval - 500)
                 }
             };
@@ -994,6 +1014,9 @@ impl Tracker {
                     key,
                 ));
             }
+        }
+        if let Some(due) = retry {
+            self.term_retry_at = Some(self.term_retry_at.map_or(due, |t| t.min(due)));
         }
         let alive: std::collections::HashSet<String> =
             snap.windows.iter().map(|w| w.id.clone()).collect();
@@ -1581,10 +1604,19 @@ impl Tracker {
             .filter(|p| *p > 0)
     }
 
+    /// The session you are looking at: the one in the focused terminal tab, while you are
+    /// there (not locked, asleep, or away from the keyboard and mouse).
+    fn looking_pid(&self) -> Option<u32> {
+        if self.locked() || self.suspended || self.input_idle {
+            return None;
+        }
+        self.focused_pid()
+    }
+
     /// Tells the Claude overlay which session is in front of you and which Claude processes
-    /// run (it already knows those that send hooks), when that changed.
+    /// run, when that changed.
     fn feed_overlay(&mut self) {
-        let looking = self.focused_pid();
+        let looking = self.looking_pid();
         let running: Vec<(u32, bool, String)> = self
             .agents
             .iter()
@@ -1790,6 +1822,29 @@ mod tests {
             .collect()
     }
 
+    /// The overlay hears which session you look at only while you are there: a "done" stays
+    /// done while you are away, even with its tab in front.
+    #[test]
+    fn looking_needs_you_there() {
+        let mut t = test_tracker();
+        t.kwin = Some(one_window("kitty", "claude"));
+        let info = TermInfo {
+            pid: 4242,
+            ..Default::default()
+        };
+        t.term_cache.insert("w1".into(), ("claude".into(), 0, info));
+        assert_eq!(t.looking_pid(), Some(4242));
+        t.input_idle = true;
+        assert_eq!(t.looking_pid(), None, "away from the keyboard and mouse");
+        assert_eq!(t.focused_pid(), Some(4242), "still the tab in front");
+        t.input_idle = false;
+        t.logind_locked = true;
+        assert_eq!(t.looking_pid(), None, "locked");
+        t.logind_locked = false;
+        t.suspended = true;
+        assert_eq!(t.looking_pid(), None, "asleep");
+    }
+
     #[test]
     fn sleep_and_pause_end_agent_and_running_spans() {
         let mut t = test_tracker();
@@ -1976,8 +2031,8 @@ mod tests {
         assert_eq!(t.status_json(0)["config_error"], "again");
     }
 
-    #[test]
-    fn status_is_rebuilt_at_most_once_a_second() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_is_rebuilt_at_most_once_a_second() {
         let mut t = test_tracker();
         let published = |t: &Tracker| t.shared.lock().unwrap().status["now_ms"].as_i64();
         t.reconcile(1_000);
@@ -1986,7 +2041,7 @@ mod tests {
         assert_eq!(published(&t), Some(1_000), "held back");
         assert!(t.deadline().is_some());
         t.status_at = Instant::now().checked_sub(STATUS_EVERY * 2);
-        t.on_deadline();
+        t.on_deadline().await;
         assert_ne!(published(&t), Some(1_000));
         assert!(t.deadline().is_none());
         // A control request always gets (and publishes) a fresh status.

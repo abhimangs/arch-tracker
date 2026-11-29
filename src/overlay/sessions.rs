@@ -6,8 +6,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// A turn that ends and goes straight on within this long is one turn (a background agent's
+/// report comes in: Claude Code is idle for a few milliseconds in between).
+const RESUME_MS: i64 = 1000;
+
 /// What a session is doing. Ordered by urgency: in one-logo mode the most urgent one shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// Open, between turns (Clawd sleeps).
@@ -60,6 +64,8 @@ pub struct Record {
     pub status_updated_at: Option<i64>,
     /// The process's start time (clock ticks since boot), to tell a reused pid apart.
     pub proc_start: Option<String>,
+    /// When the process started (ms).
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +81,17 @@ pub struct Session {
     pub turn_since: Option<i64>,
     /// Its state comes from Claude Code's own status (else it is only known to run).
     pub live: bool,
+    /// Its subagents at work (filled in when the sessions are sent out).
+    pub agents: usize,
+    /// Claude Code's id for the conversation (a new one after /clear).
+    #[serde(skip)]
+    pub session_id: String,
+    /// When Claude Code last changed its status (ms).
+    #[serde(skip)]
+    pub status_at: Option<i64>,
+    /// The turn a "done" ended, while it could still go on (see RESUME_MS).
+    #[serde(skip)]
+    resumable: Option<(i64, Option<i64>)>,
 }
 
 impl Session {
@@ -87,6 +104,10 @@ impl Session {
             since: now,
             turn_since: None,
             live: false,
+            agents: 0,
+            session_id: String::new(),
+            status_at: None,
+            resumable: None,
         }
     }
 
@@ -96,6 +117,7 @@ impl Session {
         }
         if state != self.state {
             self.since = now;
+            self.resumable = None;
         }
         if state == State::Idle {
             self.turn_since = None;
@@ -117,6 +139,18 @@ pub struct Applied {
 #[derive(Debug, Default)]
 pub struct Table {
     pub sessions: BTreeMap<u32, Session>,
+    /// The session in front of you (its terminal tab), as last told.
+    pub focus: Option<u32>,
+}
+
+/// What a session showed when the overlay last ran, kept across restarts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Remembered {
+    pub session: String,
+    pub state: State,
+    pub since: i64,
+    /// Claude Code's status time then (ms).
+    pub status_at: i64,
 }
 
 impl Table {
@@ -126,6 +160,7 @@ impl Table {
         if r.pid <= 1 || r.kind.as_deref().is_some_and(|k| k != "interactive") {
             return a;
         }
+        let focused = self.focus == Some(r.pid);
         let s = self.sessions.entry(r.pid).or_insert_with(|| {
             a.created = true;
             Session::new(r.pid, now)
@@ -136,24 +171,45 @@ impl Table {
             s.cwd = r.cwd.clone();
             a.changed = true;
         }
+        if !r.session_id.is_empty() && s.session_id != r.session_id {
+            s.session_id = r.session_id.clone();
+        }
+        if r.status_updated_at.is_some() {
+            s.status_at = r.status_updated_at;
+        }
         let changed = match r.status.as_deref() {
             // "shell": a command of yours (or one being stopped) runs.
-            Some("busy" | "shell") => {
-                if s.state != State::Working && s.state != State::Waiting {
-                    s.turn_since = Some(now);
+            Some("busy" | "shell") => match s.resumable.take() {
+                // Done a moment ago and at it again: the same turn goes on, as if never done.
+                Some((since, turn)) if s.state == State::Done && now - s.since <= RESUME_MS => {
+                    s.state = State::Working;
+                    s.need = None;
+                    s.since = since;
+                    s.turn_since = turn;
+                    true
                 }
-                s.set(State::Working, None, now)
-            }
+                _ => {
+                    if s.state != State::Working && s.state != State::Waiting {
+                        s.turn_since = Some(now);
+                    }
+                    s.set(State::Working, None, now)
+                }
+            },
             Some("waiting") => s.set(
                 State::Waiting,
                 Some(Need::from_waiting_for(r.waiting_for.as_deref())),
                 now,
             ),
-            // A turn that ends from work is done; one that ends from a wait was turned down or
-            // stopped (Esc), which you saw happen.
+            // A turn that ends is done until you look at it. One that ends from a wait while
+            // you look at it was turned down or stopped there (Esc): nothing left to see.
             Some("idle") => match s.state {
-                State::Working => s.set(State::Done, None, now),
-                State::Waiting => s.set(State::Idle, None, now),
+                State::Waiting if focused => s.set(State::Idle, None, now),
+                State::Working | State::Waiting => {
+                    let turn = (s.state == State::Working).then_some((s.since, s.turn_since));
+                    let changed = s.set(State::Done, None, now);
+                    s.resumable = turn;
+                    changed
+                }
                 _ => false,
             },
             _ => false,
@@ -189,6 +245,41 @@ impl Table {
             a.changed = true;
         }
         a
+    }
+
+    /// After a restart: a session idle now that had finished unseen, or that worked (or waited)
+    /// while the overlay was away, is done; it sleeps only once you have looked.
+    pub fn resume(&mut self, pid: u32, was: &Remembered) -> bool {
+        let Some(s) = self.sessions.get_mut(&pid) else {
+            return false;
+        };
+        if s.state != State::Idle || s.session_id != was.session {
+            return false;
+        }
+        let at = s.status_at.unwrap_or(0);
+        let moved = at > was.status_at;
+        s.since = match was.state {
+            State::Idle if !moved => return false,
+            State::Done if !moved => was.since,
+            _ => at.max(was.since),
+        };
+        s.state = State::Done;
+        s.need = None;
+        true
+    }
+
+    /// What to remember of each session with Claude Code's own status.
+    pub fn remembered(&self) -> Vec<Remembered> {
+        self.sessions
+            .values()
+            .filter(|s| s.live && !s.session_id.is_empty())
+            .map(|s| Remembered {
+                session: s.session_id.clone(),
+                state: s.state,
+                since: s.since,
+                status_at: s.status_at.unwrap_or(0),
+            })
+            .collect()
     }
 
     /// The session to show in one-logo mode: the most urgent, the longest in that state first.
@@ -259,14 +350,95 @@ mod tests {
         assert_eq!(state(&t, 7), (State::Working, None));
         t.apply(&rec(7, "idle", None), 53);
         assert_eq!(state(&t, 7), (State::Done, None));
-        // Esc on a permission prompt: straight back to idle, nothing to celebrate.
+        // Esc on a permission prompt, in front of you: straight back to idle.
+        t.focus = Some(7);
         t.apply(&rec(7, "busy", None), 60);
         t.apply(&rec(7, "waiting", Some("permission prompt")), 61);
         t.apply(&rec(7, "idle", None), 62);
         assert_eq!(state(&t, 7), (State::Idle, None));
+        // The same wait ended while you were elsewhere: done until you look.
+        t.focus = Some(99);
+        t.apply(&rec(7, "busy", None), 70);
+        t.apply(&rec(7, "waiting", Some("permission prompt")), 71);
+        t.apply(&rec(7, "idle", None), 72);
+        assert_eq!(state(&t, 7), (State::Done, None));
+        assert!(t.looking_at(7, 80));
+        assert_eq!(state(&t, 7), (State::Idle, None));
         // /exit: the file goes.
         assert!(t.ended(7));
         assert!(t.sessions.is_empty());
+    }
+
+    /// A background agent reports back: idle for 10 ms, then busy again. One turn, never done.
+    #[test]
+    fn a_turn_that_goes_straight_on_stays_one_turn() {
+        let mut t = Table::default();
+        t.apply(&rec(7, "busy", None), 1_000);
+        t.apply(&rec(7, "idle", None), 9_000);
+        assert_eq!(state(&t, 7), (State::Done, None));
+        t.apply(&rec(7, "busy", None), 9_010);
+        assert_eq!(state(&t, 7), (State::Working, None));
+        let s = &t.sessions[&7];
+        assert_eq!(
+            (s.since, s.turn_since),
+            (1_000, Some(1_000)),
+            "the animation and the clock go on"
+        );
+        // A real end, then a new prompt later: a new turn.
+        t.apply(&rec(7, "idle", None), 20_000);
+        t.apply(&rec(7, "busy", None), 25_000);
+        assert_eq!(t.sessions[&7].turn_since, Some(25_000));
+        // Seen in between: also a new turn.
+        t.apply(&rec(7, "idle", None), 30_000);
+        assert!(t.looking_at(7, 30_001));
+        t.apply(&rec(7, "busy", None), 30_002);
+        assert_eq!(t.sessions[&7].turn_since, Some(30_002));
+    }
+
+    /// After a restart, "done" is remembered until you look.
+    #[test]
+    fn done_survives_a_restart() {
+        let at = |sid: &str, status: &str, status_at: i64| Record {
+            status_updated_at: Some(status_at),
+            session_id: sid.into(),
+            ..rec(7, status, None)
+        };
+        let was = |state: State, status_at: i64| Remembered {
+            session: "s1".into(),
+            state,
+            since: 500,
+            status_at,
+        };
+        let fresh = |r: &Record| {
+            let mut t = Table::default();
+            t.apply(r, 10_000);
+            t
+        };
+        // Done and unseen, nothing since: still done, since then.
+        let mut t = fresh(&at("s1", "idle", 400));
+        assert!(t.resume(7, &was(State::Done, 400)));
+        assert_eq!((state(&t, 7).0, t.sessions[&7].since), (State::Done, 500));
+        // Working when the overlay went away, idle now: finished meanwhile.
+        let mut t = fresh(&at("s1", "idle", 900));
+        assert!(t.resume(7, &was(State::Working, 400)));
+        assert_eq!((state(&t, 7).0, t.sessions[&7].since), (State::Done, 900));
+        // Idle and seen, then a turn while away: done.
+        let mut t = fresh(&at("s1", "idle", 900));
+        assert!(t.resume(7, &was(State::Idle, 400)));
+        // Idle and seen, nothing since: asleep.
+        let mut t = fresh(&at("s1", "idle", 400));
+        assert!(!t.resume(7, &was(State::Idle, 400)));
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // Another conversation now (/clear), or busy again: its own status says.
+        let mut t = fresh(&at("s2", "idle", 900));
+        assert!(!t.resume(7, &was(State::Done, 400)));
+        let mut t = fresh(&at("s1", "busy", 900));
+        assert!(!t.resume(7, &was(State::Done, 400)));
+        assert_eq!(state(&t, 7).0, State::Working);
+        // What is kept: sessions with their own status.
+        let t = fresh(&at("s1", "idle", 400));
+        assert_eq!(t.remembered().len(), 1);
+        assert_eq!(t.remembered()[0].session, "s1");
     }
 
     #[test]

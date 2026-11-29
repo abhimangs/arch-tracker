@@ -231,7 +231,7 @@ async fn run_async() -> Result<()> {
                 }
             }
             _ = tick.tick() => tracker.tick().await,
-            _ = sleep_until_opt(tracker.deadline()) => tracker.on_deadline(),
+            _ = sleep_until_opt(tracker.deadline()) => tracker.on_deadline().await,
             _ = hup.recv() => {
                 match Config::load() {
                     Ok(c) => {

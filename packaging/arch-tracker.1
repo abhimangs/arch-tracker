@@ -93,12 +93,17 @@ Extra CSS loaded by the dashboard.
 The recorded intervals.
 .TP
 .I ~/.local/share/arch-tracker/overlay.json
-Where the Claude overlay was left, and whether its \(mu hid it.
+Where the Claude overlay was left, whether its \(mu hid it, and what each session showed (a
+finished turn you have not looked at stays finished after a restart).
 .TP
 .I ~/.claude/sessions/
 Claude Code's status for each running session (or
 .IR $CLAUDE_CONFIG_DIR/sessions/ ),
 read by the Claude overlay; never written.
+.TP
+.I ~/.claude/projects/*/<session>/subagents/agent-*.meta.json
+Claude Code's small file for each subagent a session sends out (its type, its task, whether it
+finished), read by the Claude overlay to show it below the session's Clawd; never written.
 .TP
 .I ~/.local/share/arch-tracker/dashboard.key
 The dashboard's sign-in key (mode 0600). Delete it and restart the daemon to sign

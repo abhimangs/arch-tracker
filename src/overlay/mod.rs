@@ -7,19 +7,23 @@
 //! install, no cost while nothing changes) and reads only that status, the folder and the kind
 //! of session; never anything a session says.
 //!
-//! One thread runs everything with a single poll(): the folder watch, the daemon's commands (an
-//! eventfd wakes it), a pidfd per session (it ended) and the Wayland connection. Its only timer
-//! is the next animation frame while Clawd is on screen.
+//! The subagents a session sends out show as small Clawds below its own (agents.rs: the files
+//! Claude Code keeps for each agent, watched the same way).
+//!
+//! One thread runs everything with a single poll(): the folder watches, the daemon's commands (an
+//! eventfd wakes it), a pidfd per session (it ended) and the Wayland connection. Its only timers
+//! are the next animation frame while Clawd is on screen, and an agent leaving it.
 
+pub mod agents;
 pub mod anim;
 pub mod draw;
 pub mod font;
 pub mod sessions;
 pub mod window;
 
-use draw::{Art, Cell, Geometry, Labels};
+use draw::{Art, Cell, Geometry, Labels, Part};
 use serde::{Deserialize, Serialize};
-use sessions::{Record, Session, State, Table};
+use sessions::{Record, Remembered, Session, State, Table};
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -109,6 +113,8 @@ pub struct Status {
     pub updates: u64,
     pub last_update_ms: i64,
     pub delay_ms: i64,
+    /// Subagents at work across the sessions.
+    pub agents: usize,
 }
 
 #[derive(Clone)]
@@ -133,13 +139,16 @@ impl Handle {
     }
 }
 
-/// What is remembered across restarts: hidden with ×, and where it was dragged.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+/// What is remembered across restarts: hidden with ×, where it was dragged, and what each session
+/// showed (a "done" you haven't looked at stays done after a restart).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
     pub place: Place,
+    #[serde(default)]
+    pub sessions: Vec<Remembered>,
 }
 
 pub fn saved_path() -> PathBuf {
@@ -200,7 +209,10 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
 struct Runtime {
     settings: Settings,
     saved: Saved,
+    /// What the sessions showed when the overlay last ran, until each is read again.
+    was: HashMap<String, Remembered>,
     table: Table,
+    agents: agents::Watcher,
     order: Vec<u32>,
     pidfds: HashMap<u32, OwnedFd>,
     inotify: Option<OwnedFd>,
@@ -296,6 +308,39 @@ fn read_record(path: &Path) -> Option<Record> {
     (named == Some(r.pid)).then_some(r)
 }
 
+/// Reads what an inotify descriptor has: (watch, mask, name) for each event.
+pub(crate) fn read_inotify(fd: RawFd) -> Vec<(i32, u32, String)> {
+    let mut out = vec![];
+    let mut buf = [0u8; 8192];
+    loop {
+        // SAFETY: reads inotify events into a buffer we own.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let mut i = 0usize;
+        while i + 16 <= n as usize {
+            let wd = i32::from_ne_bytes(buf[i..i + 4].try_into().unwrap_or_default());
+            let mask = u32::from_ne_bytes(buf[i + 4..i + 8].try_into().unwrap_or_default());
+            let len =
+                u32::from_ne_bytes(buf[i + 12..i + 16].try_into().unwrap_or_default()) as usize;
+            let end = (i + 16 + len).min(n as usize);
+            let name = std::str::from_utf8(&buf[i + 16..end])
+                .unwrap_or("")
+                .trim_end_matches('\0')
+                .to_string();
+            out.push((wd, mask, name));
+            i += 16 + len;
+        }
+    }
+    out
+}
+
+/// The projects folder of the Claude config a session file belongs to (<config>/sessions/x.json).
+fn projects_of(session_file: &Path) -> Option<PathBuf> {
+    Some(session_file.parent()?.parent()?.join("projects"))
+}
+
 fn project_name(cwd: &str) -> String {
     let p = cwd.trim_end_matches('/');
     if p.is_empty() {
@@ -317,8 +362,10 @@ impl Runtime {
                 ..Default::default()
             },
             settings,
-            saved: load_saved(),
+            saved: Saved::default(),
+            was: HashMap::new(),
             table: Table::default(),
+            agents: agents::Watcher::new(),
             order: vec![],
             pidfds: HashMap::new(),
             inotify: (ino >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ino) }),
@@ -339,6 +386,13 @@ impl Runtime {
             out,
             dirty: true,
         };
+        rt.saved = load_saved();
+        rt.was = rt
+            .saved
+            .sessions
+            .iter()
+            .map(|r| (r.session.clone(), r.clone()))
+            .collect();
         rt.status.hidden = rt.saved.hidden;
         for d in session_dirs() {
             rt.watch_dir(d);
@@ -357,6 +411,7 @@ impl Runtime {
             let mut fds: Vec<libc::pollfd> = vec![pollfd(wake)];
             fds.push(pollfd(self.inotify.as_ref().map_or(-1, |f| f.as_raw_fd())));
             fds.push(pollfd(self.win.as_ref().map_or(-1, |w| w.fd())));
+            fds.push(pollfd(self.agents.fd()));
             let pids: Vec<u32> = self.pidfds.keys().copied().collect();
             for p in &pids {
                 fds.push(pollfd(self.pidfds[p].as_raw_fd()));
@@ -384,10 +439,16 @@ impl Runtime {
             if ready(1) {
                 self.dir_events();
             }
+            if ready(3) && self.agents.events(now_ms()) {
+                self.dirty = true;
+            }
             for (i, p) in pids.iter().enumerate() {
-                if ready(3 + i) {
+                if ready(4 + i) {
                     self.end(*p);
                 }
+            }
+            if self.agents.prune(now_ms()) {
+                self.dirty = true;
             }
             if ready(2)
                 && let Some(w) = &mut self.win
@@ -399,9 +460,19 @@ impl Runtime {
             self.check_seen();
             if self.dirty {
                 self.dirty = false;
-                let _ = self.out.send(Out::Sessions(
-                    self.table.sessions.values().cloned().collect(),
-                ));
+                let sessions: Vec<Session> = self
+                    .table
+                    .sessions
+                    .values()
+                    .map(|s| {
+                        let mut s = s.clone();
+                        s.agents = self.agents.crew(s.pid).map_or(0, |c| c.working());
+                        s
+                    })
+                    .collect();
+                let _ = self.out.send(Out::Sessions(sessions));
+                self.status.agents = self.agents.working();
+                self.remember();
                 self.ensure_window();
                 self.layout();
             }
@@ -417,10 +488,15 @@ impl Runtime {
         }
         let now = Instant::now();
         let mut t: Option<Instant> = None;
+        let gone = self
+            .agents
+            .next_gone()
+            .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 60_000) as u64));
         for d in [
             self.next_frame,
             self.retry_at,
             self.seen_at.values().min().copied(),
+            gone,
         ]
         .into_iter()
         .flatten()
@@ -476,6 +552,7 @@ impl Runtime {
                 self.dirty = true;
             }
             Cmd::Looking(pid) => {
+                self.table.focus = pid;
                 if pid != self.looking {
                     self.looking = pid;
                     if let Some(p) = pid
@@ -556,38 +633,18 @@ impl Runtime {
 
     fn dir_events(&mut self) {
         let Some(ino) = &self.inotify else { return };
-        let fd = ino.as_raw_fd();
-        let mut buf = [0u8; 8192];
         let mut changed: Vec<(PathBuf, bool)> = vec![];
-        loop {
-            // SAFETY: reads inotify events into a buffer we own.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n <= 0 {
-                break;
-            }
-            let mut i = 0usize;
-            while i + 16 <= n as usize {
-                let wd = i32::from_ne_bytes(buf[i..i + 4].try_into().unwrap_or_default());
-                let mask = u32::from_ne_bytes(buf[i + 4..i + 8].try_into().unwrap_or_default());
-                let len =
-                    u32::from_ne_bytes(buf[i + 12..i + 16].try_into().unwrap_or_default()) as usize;
-                let end = (i + 16 + len).min(n as usize);
-                let name = std::str::from_utf8(&buf[i + 16..end])
-                    .unwrap_or("")
-                    .trim_end_matches('\0')
-                    .to_string();
-                if mask & libc::IN_IGNORED != 0 {
-                    // The folder itself went away: watch it again if it comes back.
-                    self.dirs.remove(&wd);
-                } else if let Some(dir) = self.dirs.get(&wd)
-                    && file_pid(&name).is_some()
-                {
-                    let gone = mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0;
-                    let p = dir.join(&name);
-                    changed.retain(|(q, _)| *q != p);
-                    changed.push((p, gone));
-                }
-                i += 16 + len;
+        for (wd, mask, name) in read_inotify(ino.as_raw_fd()) {
+            if mask & libc::IN_IGNORED != 0 {
+                // The folder itself went away: watch it again if it comes back.
+                self.dirs.remove(&wd);
+            } else if let Some(dir) = self.dirs.get(&wd)
+                && file_pid(&name).is_some()
+            {
+                let gone = mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0;
+                let p = dir.join(&name);
+                changed.retain(|(q, _)| *q != p);
+                changed.push((p, gone));
             }
         }
         for (path, gone) in changed {
@@ -611,7 +668,16 @@ impl Runtime {
             return;
         }
         let now = now_ms();
-        let a = self.table.apply(&r, now);
+        let mut a = self.table.apply(&r, now);
+        // The first look after a restart: what it showed then (a "done" stays done).
+        if let Some(was) = self.was.remove(&r.session_id) {
+            a.changed |= self.table.resume(r.pid, &was);
+        }
+        if self.table.sessions.contains_key(&r.pid)
+            && let Some(root) = projects_of(path)
+        {
+            a.changed |= self.agents.track(&r, root, live, now);
+        }
         self.status.updates += 1;
         self.status.last_update_ms = now;
         if live && let Some(at) = r.updated_at.or(r.status_updated_at) {
@@ -653,6 +719,7 @@ impl Runtime {
     /// The session is over (its file went away, or its process did).
     fn end(&mut self, pid: u32) {
         self.table.ended(pid);
+        self.agents.forget(pid);
         self.order.retain(|p| *p != pid);
         self.seen_at.remove(&pid);
         self.pidfds.remove(&pid);
@@ -740,6 +807,16 @@ impl Runtime {
         self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
     }
 
+    /// Keeps what each session shows for the next start (written only when it changed).
+    fn remember(&mut self) {
+        let mut now = self.table.remembered();
+        now.sort_by(|a, b| a.session.cmp(&b.session));
+        if now != self.saved.sessions {
+            self.saved.sessions = now;
+            store_saved(&self.saved);
+        }
+    }
+
     /// The cells to show now.
     fn cells(&self) -> Vec<Cell> {
         let cell = |s: &Session, count: usize| Cell {
@@ -750,6 +827,11 @@ impl Runtime {
             turn_since: s.turn_since,
             project: project_name(&s.cwd),
             count,
+            minis: self
+                .agents
+                .crew(s.pid)
+                .map(|c| c.shown())
+                .unwrap_or_default(),
         };
         if self.settings.stacked {
             self.order
@@ -786,17 +868,20 @@ impl Runtime {
             }
             l => l,
         };
+        let minis: Vec<usize> = self.cells.iter().map(|c| c.minis.len()).collect();
         let geo = Geometry::new(
             self.settings.size,
-            self.cells.len(),
+            &minis,
             labels,
             place.corner.right(),
             place.corner.bottom(),
         );
-        // Keep the pointer on the same cell when the label area appears or goes.
-        if let (Some(old), Some((x, y))) = (self.geo, self.hover) {
-            let shift = geo.cell_rect(0).0 - old.cell_rect(0).0;
-            self.hover = Some((x + shift as f64, y));
+        // Keep the pointer on the same cell when the label area (or a wider row of agents)
+        // appears or goes.
+        if let (Some(old), Some((x, y))) = (&self.geo, self.hover) {
+            let (nx, ny, _, _) = geo.cell_rect(0);
+            let (ox, oy, _, _) = old.cell_rect(0);
+            self.hover = Some((x + (nx - ox) as f64, y + (ny - oy) as f64));
         }
         let (sw, sh) = geo.size();
         let out = w.output_size();
@@ -807,8 +892,7 @@ impl Runtime {
         if self.drag.is_none() {
             w.show(Some(((sw, sh), place)));
         }
-        let rects: Vec<(i32, i32, i32, i32)> = (0..geo.n).map(|i| geo.cell_rect(i)).collect();
-        w.set_input(&rects);
+        w.set_input(&geo.input_rects());
         self.geo = Some(geo);
         self.status.shown = true;
         self.next_frame = Some(Instant::now());
@@ -831,10 +915,11 @@ impl Runtime {
                     self.next_frame = Some(Instant::now());
                 }
                 UiEvent::Click(x, y) => {
-                    let Some((i, close)) = self.geo.and_then(|g| g.hit(x, y)) else {
+                    let Some((i, part)) = self.geo.as_ref().and_then(|g| g.hit(x, y)) else {
                         continue;
                     };
-                    if close {
+                    // A click on Clawd or on one of his agents brings the session forward.
+                    if part == Part::Close {
                         self.saved.hidden = true;
                         self.status.hidden = true;
                         store_saved(&self.saved);
@@ -848,7 +933,7 @@ impl Runtime {
                 }
                 UiEvent::DragStart => {
                     let Some(w) = &self.win else { continue };
-                    let Some(geo) = self.geo else { continue };
+                    let Some(geo) = &self.geo else { continue };
                     let out = w.output_size();
                     let (sw, sh) = geo.size();
                     let (x, y) = self.saved.place.top_left(out, (sw as i32, sh as i32));
@@ -856,7 +941,7 @@ impl Runtime {
                     w.set_cursor(true);
                 }
                 UiEvent::DragBy(dx, dy) => {
-                    let (Some(w), Some(geo), Some((x, y))) = (&mut self.win, self.geo, self.drag)
+                    let (Some(w), Some(geo), Some((x, y))) = (&mut self.win, &self.geo, self.drag)
                     else {
                         continue;
                     };
@@ -873,7 +958,7 @@ impl Runtime {
                 }
                 UiEvent::DragEnd => {
                     if let (Some(w), Some(geo), Some((x, y))) =
-                        (&self.win, self.geo, self.drag.take())
+                        (&self.win, &self.geo, self.drag.take())
                     {
                         let out = w.output_size();
                         let (sw, sh) = geo.size();
@@ -909,7 +994,7 @@ impl Runtime {
         if Instant::now() < at || !self.want_shown() {
             return;
         }
-        let (Some(w), Some(geo)) = (&mut self.win, self.geo) else {
+        let (Some(w), Some(geo)) = (&mut self.win, &self.geo) else {
             return;
         };
         if !w.ready() {
@@ -928,15 +1013,22 @@ impl Runtime {
         let fps = self.settings.fps;
         let now = now_ms();
         let cells = &self.cells;
-        let drawn = w.draw(|pm, scale| art.paint(pm, scale, &geo, cells, hover, labels, fps, now));
+        let drawn = w.draw(|pm, scale| art.paint(pm, scale, geo, cells, hover, labels, fps, now));
         if let Err(e) = drawn {
             self.window_failed(format!("{e:#}"));
             return;
         }
+        // Agents (coming, building, celebrating, going) move at the full rate.
         let fastest = self
             .cells
             .iter()
-            .map(|c| Art::fps(c.state, fps))
+            .map(|c| {
+                if c.minis.is_empty() {
+                    Art::fps(c.state, fps)
+                } else {
+                    Art::fps(State::Working, fps)
+                }
+            })
             .max()
             .unwrap_or(fps)
             .max(1);

@@ -280,9 +280,15 @@ fn print_overlay(v: &serde_json::Value) {
     println!("Overlay  {state}");
     let sessions = v["sessions"].as_array().cloned().unwrap_or_default();
     let live = sessions.iter().filter(|s| s["live"] == true).count();
+    let agents: u64 = sessions.iter().filter_map(|s| s["agents"].as_u64()).sum();
     println!(
-        "Sessions {} open ({live} with their status from Claude Code)",
-        sessions.len()
+        "Sessions {} open ({live} with their status from Claude Code){}",
+        sessions.len(),
+        match agents {
+            0 => String::new(),
+            1 => ", 1 subagent at work".into(),
+            n => format!(", {n} subagents at work"),
+        }
     );
     let dirs: Vec<&str> = o["watching"]
         .as_array()
@@ -304,7 +310,8 @@ fn print_overlay(v: &serde_json::Value) {
     }
 }
 
-/// The overlay alone, in the foreground: hook events in, Clawd on screen, its messages printed.
+/// The overlay alone, in the foreground: Claude Code's status in, Clawd on screen, its messages
+/// printed.
 fn overlay_run() -> Result<()> {
     let cfg = config::Config::load().unwrap_or_default();
     let mut settings = overlay::Settings::from_config(&cfg.overlay);
@@ -319,10 +326,15 @@ fn overlay_run() -> Result<()> {
                     .iter()
                     .map(|x| {
                         format!(
-                            "{} {:?}{}",
+                            "{} {:?}{}{}",
                             x.pid,
                             x.state,
-                            x.need.map(|n| format!(" ({n:?})")).unwrap_or_default()
+                            x.need.map(|n| format!(" ({n:?})")).unwrap_or_default(),
+                            match x.agents {
+                                0 => String::new(),
+                                1 => " +1 agent".into(),
+                                n => format!(" +{n} agents"),
+                            }
                         )
                     })
                     .collect();
