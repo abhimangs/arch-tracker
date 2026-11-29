@@ -767,8 +767,13 @@ fn missed(pending: Option<Rect>, dirty: Rect, own: (u32, u32), frame: (u32, u32)
 fn copy_region(src: &[u8], dst: &mut [u8], width: u32, r: Rect, abgr: bool) {
     let stride = width as usize * 4;
     let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
+    // Never past either end, whatever asks (a bad rectangle loses a frame, not the overlay).
+    let w = w.min((width as usize).saturating_sub(x));
     for row in y..y + h {
         let at = row * stride + x * 4;
+        if w == 0 || at + w * 4 > src.len().min(dst.len()) {
+            break;
+        }
         let (from, to) = (&src[at..at + w * 4], &mut dst[at..at + w * 4]);
         if abgr {
             to.copy_from_slice(from);
