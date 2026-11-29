@@ -23,7 +23,7 @@ mod web;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-/// Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway (Wayland).
+/// Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri (Wayland).
 #[derive(Parser)]
 #[command(name = "arch-tracker", version, about)]
 struct Cli {

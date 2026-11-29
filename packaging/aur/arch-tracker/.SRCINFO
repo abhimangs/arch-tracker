@@ -1,5 +1,5 @@
 pkgbase = arch-tracker
-	pkgdesc = Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway on Wayland
+	pkgdesc = Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland
 	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/abhimangs/arch-tracker

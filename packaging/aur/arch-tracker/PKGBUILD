@@ -5,7 +5,7 @@
 pkgname=arch-tracker
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway on Wayland"
+pkgdesc="Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland"
 arch=('x86_64' 'aarch64')
 url="https://github.com/abhimangs/arch-tracker"
 license=('MIT')

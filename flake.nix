@@ -1,5 +1,5 @@
 {
-  description = "Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway on Wayland";
+  description = "Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -54,7 +54,7 @@
           '';
 
           meta = {
-            description = "Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway on Wayland";
+            description = "Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland";
             homepage = "https://github.com/abhimangs/arch-tracker";
             license = lib.licenses.mit;
             platforms = systems;
