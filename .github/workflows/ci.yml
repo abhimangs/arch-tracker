@@ -131,10 +131,23 @@ jobs:
         run: |
           docker run --rm --privileged -v "$GITHUB_WORKSPACE:/work" -w /work archlinux:base-devel \
             bash -c 'set -euo pipefail
-              pacman -Syu --noconfirm --needed hyprland foot jq dbus rust sqlite ttf-dejavu util-linux
+              pacman -Syu --noconfirm --needed hyprland foot jq dbus rust sqlite ttf-dejavu util-linux seatd mesa
               useradd -m builder
               CARGO_TARGET_DIR=/tmp/target cargo build --locked
-              runuser -u builder -- env ARCH_TRACKER_BIN=/tmp/target/debug/arch-tracker bash /work/scripts/desktop-smoke.sh hyprland'
+              # Hyprland opens the DRM card through a seat: seatd hands it to the test user, and
+              # only the vkms card is offered (a runner may have others it cannot draw on).
+              card=
+              for c in /sys/class/drm/card[0-9]*; do
+                case "$c" in *-*) continue;; esac  # connectors, not cards
+                case "$(basename "$(readlink -f "$c/device/driver")")" in vkms) card=/dev/dri/$(basename "$c");; esac
+              done
+              [ -n "$card" ] || { echo "FAILED: no vkms card in /sys/class/drm"; ls -l /sys/class/drm; exit 1; }
+              echo "vkms card: $card"
+              seatd -u builder -l info &
+              for _ in $(seq 50); do [ -S /run/seatd.sock ] && break; sleep 0.1; done
+              [ -S /run/seatd.sock ] || { echo "FAILED: seatd did not start"; exit 1; }
+              runuser -u builder -- env LIBSEAT_BACKEND=seatd AQ_DRM_DEVICES="$card" \
+                ARCH_TRACKER_BIN=/tmp/target/debug/arch-tracker bash /work/scripts/desktop-smoke.sh hyprland'
 
   aur:
     name: AUR packages
