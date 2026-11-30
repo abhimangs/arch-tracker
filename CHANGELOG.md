@@ -211,7 +211,6 @@ All notable changes to this project are documented here. The format follows
 - The AUR files for 0.2.0 match that release: no aarch64 tarball for arch-tracker-bin (aur-bump
   adds it for a release that has one), and the install note mentions the autostart entry only
   when the package installed it.
-||||||| 875d1cc
 - A turn that finished in the tab in front went to sleep after 10 seconds even when you had turned
   away just before (you count as at the computer for 30 seconds after your last input). It now
   sleeps only once you have used the keyboard or mouse after it finished; until then it stays done,

@@ -1031,7 +1031,9 @@ impl Runtime {
                 }
             }
             Cmd::Input(i) => {
-                let back = i.is_some_and(|i| i.active) && self.input.is_some_and(|w| !w.active);
+                // From no word at all (the idle source starting again after a compositor restart)
+                // counts as coming back too.
+                let back = i.is_some_and(|i| i.active) && self.input.is_none_or(|w| !w.active);
                 self.input = i;
                 // Back at the keyboard or mouse after a pause: finished turns in front of you
                 // show from now (you may not have seen them yet), then sleep.

@@ -222,7 +222,12 @@ async fn run_async() -> Result<()> {
     let mut hup = signal(SignalKind::hangup())?;
     // Without systemd nothing stops a daemon that the session's autostart or the compositor
     // started: it ends with its session instead (a signal still ends it everywhere).
-    let gone = session_gone(conn.clone(), wayland_socket());
+    // A unit systemd started is stopped with the session already: no guess about its end there.
+    let gone = session_gone(
+        conn.clone(),
+        wayland_socket(),
+        std::env::var_os("INVOCATION_ID").is_some(),
+    );
     tokio::pin!(gone);
 
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
@@ -449,7 +454,14 @@ async fn serve_dashboard(web: &std::sync::Arc<crate::web::Web>, port: u16) {
 /// the daemon lock (the next login's copy exits ALREADY_RUNNING_EXIT) with a bus that is gone.
 /// Under systemd the unit is stopped with the session first; the exit status is 0, which
 /// Restart=on-failure does not restart.
-async fn session_gone(conn: zbus::Connection, wayland: Option<std::path::PathBuf>) -> &'static str {
+async fn session_gone(
+    conn: zbus::Connection,
+    wayland: Option<std::path::PathBuf>,
+    under_systemd: bool,
+) -> &'static str {
+    if under_systemd {
+        return std::future::pending().await;
+    }
     tokio::select! {
         _ = conn.closed() => "the session bus closed",
         _ = wayland_gone(wayland) => "its Wayland display went away",
@@ -470,6 +482,8 @@ fn wayland_socket() -> Option<std::path::PathBuf> {
 
 /// How long to wait before trying the display again after it closed the connection.
 const WAYLAND_RECONNECT: Duration = Duration::from_millis(500);
+/// How many times in a row the display must be gone before the session counts as ended.
+const WAYLAND_GONE_TRIES: u32 = 3;
 
 /// Resolves when the Wayland display at `sock` has gone: a client connection that asks for
 /// nothing (so the compositor sends nothing) is read until it ends, which costs no wakeups while
@@ -490,14 +504,30 @@ async fn wayland_gone(sock: Option<std::path::PathBuf>) {
         if matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
             continue;
         }
-        tokio::time::sleep(WAYLAND_RECONNECT).await;
-        match tokio::net::UnixStream::connect(&sock).await {
-            Ok(c) => {
-                tracing::info!("the Wayland display closed its connection but is still there");
-                conn = c;
+        // Gone only when the socket is gone or nobody listens on it, a few times over: a full
+        // backlog while a compositor restarts (EAGAIN) or out of descriptors is not an end.
+        let mut tries = 0;
+        conn = loop {
+            tokio::time::sleep(WAYLAND_RECONNECT).await;
+            match tokio::net::UnixStream::connect(&sock).await {
+                Ok(c) => {
+                    tracing::info!("the Wayland display closed its connection but is still there");
+                    break c;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tries += 1;
+                    if tries >= WAYLAND_GONE_TRIES {
+                        return;
+                    }
+                }
+                Err(e) => tracing::debug!("the Wayland display can't be reached now: {e}"),
             }
-            Err(_) => return,
-        }
+        };
     }
 }
 

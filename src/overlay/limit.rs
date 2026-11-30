@@ -21,7 +21,8 @@ pub fn resets_at(transcript: &Path, now_ms: i64) -> Option<i64> {
 /// can't be read.
 pub fn answered_since(transcript: &Path, since: i64) -> Option<bool> {
     let (buf, cut) = tail(transcript)?;
-    Some(last_answer(&buf, cut).is_some_and(|at| at > since))
+    // No answer in the tail (one longer than it, say): no reason to doubt the turn.
+    Some(last_answer(&buf, cut).is_none_or(|at| at > since))
 }
 
 /// The end of a transcript, and whether it starts inside a line.
