@@ -214,9 +214,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let prog = dir.join("swaylock");
-        let sleep = std::fs::canonicalize("/usr/bin/sleep")
-            .or_else(|_| std::fs::canonicalize("/bin/sleep"))
-            .unwrap();
+        // From PATH: a build sandbox (Nix) has no /usr/bin.
+        let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("sleep"))
+            .find(|p| p.is_file())
+            .expect("sleep on PATH");
         std::fs::copy(&sleep, &prog).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         assert_eq!(watch_programs(std::slice::from_ref(&prog), tx).unwrap(), 1);
