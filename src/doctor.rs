@@ -20,6 +20,11 @@ impl Report {
         }
     }
 
+    /// No FIX line was printed.
+    fn all_clear(&self) -> bool {
+        self.bad == 0
+    }
+
     fn line(&mut self, good: bool, what: &str, fix: &str) {
         if good {
             self.ok += 1;
@@ -256,6 +261,30 @@ fn process_label(pid: u64) -> String {
     format!("{} (pid {pid})", label.trim_end_matches("-bin"))
 }
 
+/// Like `sh`, but a command that failed and printed nothing to stdout is an error with what it
+/// said on stderr (`systemctl --user` without a user bus), not an empty answer.
+fn sh_checked(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() && !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("{cmd} {}", out.status)
+        } else {
+            err
+        });
+    }
+    Ok(text)
+}
+
+/// The doctor line for a user manager that can't be reached.
+fn manager_unreachable(err: &str) -> String {
+    format!("can't reach the systemd user manager: {}", err.trim())
+}
+
 fn sh(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd).args(args).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -328,14 +357,26 @@ fn restart_advice(fix: &str, systemd: bool) -> String {
 /// The advice when there is no systemd: the daemon has to be started by the session.
 const NO_SYSTEMD_FIX: &str = "This system has no systemd, so there is no user service. Start `arch-tracker daemon` from your session:\nthe package's /etc/xdg/autostart/arch-tracker.desktop does it at login in desktops that run autostart entries; otherwise add `arch-tracker daemon` to your compositor's startup.\nIt must start inside the session, so it has WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS in its own environment.";
 
-pub async fn run() -> anyhow::Result<()> {
+/// Prints the report; true when nothing needs fixing (the command exits 1 otherwise).
+pub async fn run() -> anyhow::Result<bool> {
     let mut r = Report { ok: 0, bad: 0 };
     println!("arch-tracker doctor\n");
 
     let systemd = has_systemd();
     let wm = crate::sources::wm::detect();
-    if systemd {
-        let unit = sh("systemctl", &["--user", "is-active", "arch-tracker"]).unwrap_or_default();
+    let unit = if systemd {
+        sh_checked("systemctl", &["--user", "is-active", "arch-tracker"])
+    } else {
+        Ok(String::new())
+    };
+    if let (true, Err(e)) = (systemd, &unit) {
+        r.line(
+            false,
+            &manager_unreachable(e),
+            "Run doctor from inside your graphical session: the user manager needs XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS.",
+        );
+    } else if systemd {
+        let unit = unit.unwrap_or_default();
         let enabled =
             sh("systemctl", &["--user", "is-enabled", "arch-tracker"]).unwrap_or_default();
         let target = (unit != "active")
@@ -377,7 +418,7 @@ pub async fn run() -> anyhow::Result<()> {
             },
         );
         println!("\n{} ok, {} to fix", r.ok, r.bad);
-        return Ok(());
+        return Ok(false);
     };
     r.line(true, "daemon answers on the control socket", "");
     let src = &s["sources"];
@@ -544,12 +585,44 @@ pub async fn run() -> anyhow::Result<()> {
     }
     claude_checks(&mut r, &s);
     println!("\n{} ok, {} to fix", r.ok, r.bad);
-    Ok(())
+    Ok(r.all_clear())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fix_line_means_not_all_clear() {
+        let mut r = Report { ok: 0, bad: 0 };
+        r.note("x", "y");
+        r.line(true, "fine", "");
+        assert!(r.all_clear());
+        r.line(false, "broken", "");
+        assert!(!r.all_clear());
+    }
+
+    #[test]
+    fn an_unreachable_manager_is_said_not_printed_as_empty_parentheses() {
+        assert_eq!(
+            sh_checked("sh", &["-c", "echo no bus >&2; exit 1"]),
+            Err("no bus".to_string())
+        );
+        assert!(
+            sh_checked("sh", &["-c", "exit 1"])
+                .unwrap_err()
+                .contains("exit")
+        );
+        // A unit that is merely inactive answers on stdout with a non-zero exit: not an error.
+        assert_eq!(
+            sh_checked("sh", &["-c", "echo inactive; exit 3"]),
+            Ok("inactive".to_string())
+        );
+        assert_eq!(
+            manager_unreachable("Failed to connect to bus\n"),
+            "can't reach the systemd user manager: Failed to connect to bus"
+        );
+    }
 
     #[test]
     fn bridge_states() {

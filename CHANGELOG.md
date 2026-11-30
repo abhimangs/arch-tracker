@@ -101,6 +101,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `arch-tracker doctor` says when it can't reach the systemd user manager instead of printing empty
+  parentheses, and exits 1 when it printed any FIX line.
 - `arch-tracker doctor` no longer sends you in a circle when the service is enabled but never runs
   because the compositor was started from a tty or a plain login-manager session (so
   graphical-session.target never starts): it says so and prints the line to add to the compositor's

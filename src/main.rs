@@ -61,7 +61,7 @@ enum Cmd {
     Resume,
     /// Unpack the Brave extension and register the native-messaging host.
     Setup,
-    /// Check every data source and explain how to fix problems.
+    /// Check every data source and explain how to fix problems (exits 1 if anything needs fixing).
     Doctor,
     /// Open the dashboard in your browser, signed in (e.g. "open settings").
     Open {
@@ -232,7 +232,11 @@ fn real_main() -> Result<()> {
             println!("Opening the dashboard…");
             web::auth::open_in_browser(url)
         }
-        Cmd::Doctor => block_on(doctor::run()),
+        Cmd::Doctor => block_on(doctor::run()).map(|clear| {
+            if !clear {
+                std::process::exit(1);
+            }
+        }),
         Cmd::Serve { db, port } => {
             init_logging(false);
             block_on(serve(db.unwrap_or_else(util::db_path), port))
