@@ -1891,6 +1891,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Writes a session's status file the way Claude Code does, and reads it.
+    fn write_status(rt: &mut Runtime, dir: &Path, pid: u32, status: &str) {
+        let path = dir.join("sessions").join(format!("{pid}.json"));
+        let now = now_ms();
+        let text = format!(
+            r#"{{"pid":{pid},"kind":"interactive","status":"{status}","cwd":"/p/demo","sessionId":"s{pid}","statusUpdatedAt":{now},"updatedAt":{now}}}"#
+        );
+        std::fs::write(&path, text).unwrap();
+        rt.read_file(&path, true);
+    }
+
+    #[test]
+    fn a_finished_turn_shows_whatever_the_screen_and_the_tabs_do() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kids: Vec<std::process::Child> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let (a, b) = (kids[0].id(), kids[1].id());
+        let state = |rt: &Runtime, p: u32| rt.table.sessions.get(&p).map(|s| s.state);
+
+        // In front: done, a moment of celebration, then asleep.
+        rt.command(Cmd::Looking(Some(a)));
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert!(rt.seen_at.contains_key(&a));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Idle));
+
+        // Away (locked): nobody saw it; it stays done, however long, and is seen on return.
+        rt.command(Cmd::Quiet {
+            freeze: true,
+            hide: false,
+        });
+        rt.command(Cmd::Looking(None));
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert!(!rt.seen_at.contains_key(&a));
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.command(Cmd::Quiet {
+            freeze: false,
+            hide: false,
+        });
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert!(rt.next_frame.is_some());
+
+        // Another tab in front: the finished one stays done.
+        rt.command(Cmd::Looking(Some(b)));
+        write_status(&mut rt, &dir, b, "busy");
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert_eq!(state(&rt, b), Some(State::Working));
+
+        // It ends: it goes, the other stays.
+        let path = dir.join("sessions").join(format!("{a}.json"));
+        std::fs::remove_file(&path).unwrap();
+        rt.end(a);
+        assert_eq!(state(&rt, a), None);
+        assert_eq!(state(&rt, b), Some(State::Working));
+        for k in &mut kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_failing_overlay_comes_back_later_each_time_but_always() {
         let waits: Vec<u64> = (1..=6).map(|n| restart_wait(n).as_secs()).collect();

@@ -101,6 +101,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Changing Clawd's pictures in the settings left every Clawd after the first in the stacked layout showing
+  its old picture until something else made him redraw.
 - hyprlock, swaylock and the other lock screens are seen the moment they start (the tracker watches
   their programs being run), not at the next look at running programs up to 10 seconds later.
 - `doctor`, `status` and the dashboard no longer call window tracking healthy before the desktop

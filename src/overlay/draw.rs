@@ -966,6 +966,8 @@ const AHEAD_FRAMES: usize = 6;
 struct Painted {
     key: LoopKey,
     frame: u32,
+    /// Which set of pictures the key's picture number was of (see Art::sets).
+    sets: u32,
 }
 
 impl Art {
@@ -1818,7 +1820,11 @@ impl Art {
                 let key = (pic, w, h, f);
                 if let Some(p) = self.loop_pix(key, frame) {
                     use_it(p);
-                    return Some(Painted { key, frame });
+                    return Some(Painted {
+                        key,
+                        frame,
+                        sets: self.sets,
+                    });
                 }
                 self.loop_time(pic, frame, f)
             }
@@ -1955,9 +1961,14 @@ impl Art {
             return None;
         };
         let key = (pic, w, h, f);
-        let now = Painted { key, frame };
+        let now = Painted {
+            key,
+            frame,
+            sets: self.sets,
+        };
         let lc = self.cache.get(&key)?;
-        if prev.key != key || prev.frame >= lc.frames {
+        // (After new pictures the same number is another picture.)
+        if prev.key != key || prev.sets != self.sets || prev.frame >= lc.frames {
             return None;
         }
         if prev.frame == frame {
@@ -3398,6 +3409,101 @@ mod tests {
         }
     }
 
+    /// The user's own pictures, several Clawds (one list row each), subagents, and states that
+    /// begin at their own time: each frame composed from the one before is the frame painted whole.
+    #[test]
+    fn composing_stays_right_for_many_cells_with_states_that_begin_when_they_change() {
+        let pics = Pictures {
+            limit: "429".into(),
+            agent: "working-typing".into(),
+            waiting: "working-beacon".into(),
+            ..Pictures::default()
+        };
+        for seed0 in [1u64] {
+            let mut art = Art::new(&pics);
+            let mut comp = Composer::default();
+            let mut seed = seed0;
+            let mut rnd = move |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let states = [
+                State::Working,
+                State::Idle,
+                State::Waiting,
+                State::Done,
+                State::Limit,
+            ];
+            let mut t = 1000i64;
+            let mut cells = vec![cell(State::Working), cell(State::Done)];
+            cells[1].pid = 2;
+            let (mut scale, mut list) = (1.7f32, false);
+            for i in 0..150 {
+                t += [67, 67, 67, 100, 5, 1000, 400][rnd(7) as usize];
+                for c in cells.iter_mut() {
+                    if rnd(18) == 0 {
+                        c.state = states[rnd(5) as usize];
+                        c.since = t;
+                    }
+                    if c.pid == 2 && rnd(30) == 0 {
+                        let n = c.minis.len();
+                        if n < 3 && rnd(2) == 0 {
+                            c.minis.push(agent(&format!("a{i}"), t, None));
+                        } else if let Some(a) = c.minis.iter_mut().find(|a| a.end.is_none()) {
+                            a.end = Some((End::Finished, t));
+                        }
+                    }
+                    c.minis.retain(|a| a.gone_at().is_none_or(|g| g > t));
+                }
+                if rnd(40) == 0 {
+                    scale = [1.0, 1.7][rnd(2) as usize];
+                }
+                if rnd(20) == 0 {
+                    list = !list;
+                }
+                let minis: Vec<usize> = cells.iter().map(|c| c.minis.len()).collect();
+                let mut g = Geometry::new(64, &minis, Labels::Never, true, false);
+                let rows: Vec<Cell> = if list { cells.clone() } else { vec![] };
+                if list {
+                    g = g.with_list(rows.len());
+                }
+                let (w, h) = g.size();
+                let (bw, bh) = (
+                    (w as f32 * scale).ceil() as u32,
+                    (h as f32 * scale).ceil() as u32,
+                );
+                art.compose(
+                    &mut comp,
+                    (bw, bh),
+                    scale,
+                    &g,
+                    &cells,
+                    &rows,
+                    None,
+                    Labels::Never,
+                    15,
+                    t,
+                );
+                let mut p = Pixmap::new(bw, bh).unwrap();
+                Art::new(&pics).paint(
+                    &mut p.as_mut(),
+                    scale,
+                    &g,
+                    &cells,
+                    &rows,
+                    None,
+                    Labels::Never,
+                    15,
+                    t,
+                );
+                let d = diff(comp.bytes(), p.data());
+                assert!(d <= 24, "seed {seed0} step {i} t {t}: diff {d}");
+            }
+        }
+    }
+
     #[test]
     fn a_change_put_anywhere_touches_only_its_place_inside_the_target() {
         let mut seed = 99u64;
@@ -3512,6 +3618,54 @@ mod tests {
                 1.0,
                 &g,
                 cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            assert!(diff(comp.bytes(), p.data()) <= 2, "at {i}");
+        }
+    }
+
+    #[test]
+    fn a_new_set_of_pictures_is_shown_in_every_clawd_of_the_stack() {
+        let g = Geometry::new(64, &[0, 0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let cells = [cell(State::Working), cell(State::Working)];
+        let other = Pictures {
+            working: "static-base".into(),
+            ..Pictures::default()
+        };
+        for i in 0..16 {
+            let mut art = Art::new(&Pictures::default());
+            let mut comp = Composer::default();
+            let t = 3000 + i * 67;
+            let mut run = |art: &mut Art, t: i64| {
+                art.compose(
+                    &mut comp,
+                    (w, h),
+                    1.0,
+                    &g,
+                    &cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    15,
+                    t,
+                );
+            };
+            for k in -10..=0 {
+                run(&mut art, t + k * 67);
+            }
+            art.set_pictures(&other);
+            run(&mut art, t);
+            let mut p = Pixmap::new(w, h).unwrap();
+            Art::new(&other).paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                &cells,
                 &[],
                 None,
                 Labels::Never,
