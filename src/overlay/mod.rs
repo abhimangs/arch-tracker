@@ -926,10 +926,17 @@ impl Runtime {
                 self.table.focus = pid;
                 if pid != self.looking {
                     self.looking = pid;
+                    // A finished turn you come to (its tab comes to the front, or you are back at
+                    // the keyboard) shows as long as one that finishes in front of you, then
+                    // sleeps if you are still there. Not at once: coming back is when you look.
                     if let Some(p) = pid
-                        && self.table.looking_at(p, now_ms())
+                        && self
+                            .table
+                            .sessions
+                            .get(&p)
+                            .is_some_and(|s| s.state == State::Done)
                     {
-                        self.dirty = true;
+                        self.seen_at.insert(p, Instant::now() + SEEN_DONE);
                     }
                 }
             }
@@ -1959,6 +1966,35 @@ mod tests {
         });
         assert_eq!(state(&rt, a), Some(State::Done));
         assert!(rt.next_frame.is_some());
+        // Back at the keyboard with its tab in front: done still shows ~10 s, not a blink.
+        rt.command(Cmd::Looking(Some(a)));
+        assert_eq!(
+            state(&rt, a),
+            Some(State::Done),
+            "coming back doesn't hide it"
+        );
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+        // Away and back in the middle: the 10 s start again from the return.
+        rt.command(Cmd::Looking(None));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(
+            state(&rt, a),
+            Some(State::Done),
+            "not in front when due: stays"
+        );
+        rt.command(Cmd::Looking(Some(a)));
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Idle), "seen 10 s: asleep");
+        // Done again, unseen, before the next part.
+        rt.command(Cmd::Looking(None));
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
 
         // Another tab in front: the finished one stays done.
         rt.command(Cmd::Looking(Some(b)));

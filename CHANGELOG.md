@@ -105,6 +105,9 @@ All notable changes to this project are documented here. The format follows
   before Clawd went to sleep, too short to notice (a tab in front is not always the one you watch,
   say on a second screen): he now celebrates for 10 seconds, and sleeps then only if the tab is
   still in front.
+- A finished session went to sleep the instant its tab came to the front, or the instant you were
+  back at the keyboard with it in front, so a quick look elsewhere and back hid it at once: coming
+  to it now gives the same 10 seconds.
 - A short turn could finish without Clawd ever showing it done: when Claude Code wrote "busy" and
   "idle" before he read its status file, he saw only "idle". The time Claude Code stamps on each
   status now tells him a turn went by, so it shows as done until you look at it.
