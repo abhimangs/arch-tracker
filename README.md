@@ -194,7 +194,9 @@ without systemd (Artix with OpenRC, runit, s6 or dinit, plus elogind) the packag
 `/etc/xdg/autostart/arch-tracker.desktop`, runs `arch-tracker daemon` from the session instead; where
 nothing runs autostart entries, add `arch-tracker daemon` to the compositor's startup. On a systemd
 system the entry does nothing (`--autostart`), so only the unit starts it, and a second copy exits at
-once anyway. See [Hyprland, Sway and niri](#hyprland-sway-and-niri) for bare compositors.
+once anyway. A daemon started that way ends with its session (when its session bus or Wayland display
+goes away), so the next login starts a fresh one. See [Hyprland, Sway and niri](#hyprland-sway-and-niri)
+for bare compositors.
 
 Then, as your own user (on a system without systemd, log out and in instead of the first line):
 

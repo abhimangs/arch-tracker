@@ -220,6 +220,10 @@ async fn run_async() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
+    // Without systemd nothing stops a daemon that the session's autostart or the compositor
+    // started: it ends with its session instead (a signal still ends it everywhere).
+    let gone = session_gone(conn.clone(), wayland_socket());
+    tokio::pin!(gone);
 
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     tracing::info!("arch-tracker daemon started");
@@ -276,6 +280,10 @@ async fn run_async() -> Result<()> {
             }
             _ = term.recv() => break,
             _ = int.recv() => break,
+            why = &mut gone => {
+                tracing::info!("the session ended ({why}): stopping");
+                break;
+            }
         }
     }
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
@@ -436,6 +444,63 @@ async fn serve_dashboard(web: &std::sync::Arc<crate::web::Web>, port: u16) {
     }
 }
 
+/// Resolves once the session the daemon started in has ended: its session bus connection closed,
+/// or the Wayland display it started on went away. A copy left running after a logout would hold
+/// the daemon lock (the next login's copy exits ALREADY_RUNNING_EXIT) with a bus that is gone.
+/// Under systemd the unit is stopped with the session first; the exit status is 0, which
+/// Restart=on-failure does not restart.
+async fn session_gone(conn: zbus::Connection, wayland: Option<std::path::PathBuf>) -> &'static str {
+    tokio::select! {
+        _ = conn.closed() => "the session bus closed",
+        _ = wayland_gone(wayland) => "its Wayland display went away",
+    }
+}
+
+/// The socket of the Wayland display this process was started on: WAYLAND_DISPLAY, a name in
+/// XDG_RUNTIME_DIR or a path. None in an X11 session or before the session exported it.
+fn wayland_socket() -> Option<std::path::PathBuf> {
+    let name = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())?;
+    let p = std::path::PathBuf::from(name);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        crate::sources::wm::runtime_dir().join(p)
+    })
+}
+
+/// How long to wait before trying the display again after it closed the connection.
+const WAYLAND_RECONNECT: Duration = Duration::from_millis(500);
+
+/// Resolves when the Wayland display at `sock` has gone: a client connection that asks for
+/// nothing (so the compositor sends nothing) is read until it ends, which costs no wakeups while
+/// the compositor runs. A display that still takes a connection then is the same session (KWin's
+/// wrapper keeps the socket while KWin restarts after a crash), and is watched again. Never
+/// resolves without a display to watch.
+async fn wayland_gone(sock: Option<std::path::PathBuf>) {
+    use tokio::io::AsyncReadExt;
+    let Some(sock) = sock else {
+        return std::future::pending().await;
+    };
+    let Ok(mut conn) = tokio::net::UnixStream::connect(&sock).await else {
+        tracing::debug!("no Wayland display at {} to end with", sock.display());
+        return std::future::pending().await;
+    };
+    let mut buf = [0u8; 256];
+    loop {
+        if matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
+            continue;
+        }
+        tokio::time::sleep(WAYLAND_RECONNECT).await;
+        match tokio::net::UnixStream::connect(&sock).await {
+            Ok(c) => {
+                tracing::info!("the Wayland display closed its connection but is still there");
+                conn = c;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 async fn sleep_until_opt(t: Option<tokio::time::Instant>) {
     match t {
         Some(t) => tokio::time::sleep_until(t).await,
@@ -544,6 +609,51 @@ fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File> {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_daemon_ends_with_its_wayland_display() {
+        use std::time::Duration;
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("at-wl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("wayland-9");
+        const SOON: Duration = Duration::from_secs(3);
+        use tokio::time::timeout;
+        // Nothing to watch (an X11 session, no display yet): never ends.
+        let none = tokio::spawn(wayland_gone(None));
+        let missing = tokio::spawn(wayland_gone(Some(sock.clone())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let display = UnixListener::bind(&sock).unwrap();
+        let watch = tokio::spawn(wayland_gone(Some(sock.clone())));
+        let (first, _) = timeout(SOON, display.accept()).await.unwrap().unwrap();
+        // The compositor restarts behind the same socket (KWin's wrapper): watched again.
+        drop(first);
+        let (second, _) = timeout(SOON, display.accept()).await.unwrap().unwrap();
+        assert!(!watch.is_finished());
+        // The session ends: the display goes and its socket file with it.
+        drop(display);
+        std::fs::remove_file(&sock).unwrap();
+        drop(second);
+        timeout(SOON, watch)
+            .await
+            .expect("ends once the display has gone")
+            .unwrap();
+        // A crashed compositor leaves its socket file behind: nobody listens on it.
+        let display = UnixListener::bind(&sock).unwrap();
+        let watch = tokio::spawn(wayland_gone(Some(sock.clone())));
+        let (conn, _) = timeout(SOON, display.accept()).await.unwrap().unwrap();
+        drop(display);
+        drop(conn);
+        timeout(SOON, watch)
+            .await
+            .expect("a socket file nobody listens on is gone")
+            .unwrap();
+        assert!(!none.is_finished() && !missing.is_finished());
+        none.abort();
+        missing.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_second_daemon_gets_the_already_running_error() {

@@ -200,6 +200,9 @@ All notable changes to this project are documented here. The format follows
   be saved.
 - A folder linked back into itself among the desktop entries is no longer indexed dozens of
   times, and a malformed /proc line or stored interval can no longer stop a report.
+- Without systemd, a daemon started by the session's autostart or the compositor ends with its
+  session (its session bus or Wayland display goes away, the data saved as on a stop) instead of
+  living on with a dead bus and keeping the next login's copy from starting.
 
 ## [0.2.0] - 2026-11-28
 
