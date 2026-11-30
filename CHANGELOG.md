@@ -208,6 +208,9 @@ All notable changes to this project are documented here. The format follows
 - On a desktop whose windows can't be read (Xfce, Cinnamon, COSMIC, X11) the dashboard says so
   instead of "hasn't reported windows", and on Plasma 5 it says Plasma 6 is needed.
 - A CLAUDE_CONFIG_DIR that links to ~/.claude no longer has its transcripts read twice.
+- The AUR files for 0.2.0 match that release: no aarch64 tarball for arch-tracker-bin (aur-bump
+  adds it for a release that has one), and the install note mentions the autostart entry only
+  when the package installed it.
 
 ## [0.2.0] - 2026-11-28
 
