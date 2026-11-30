@@ -736,6 +736,7 @@ impl Art {
         if *p != self.pictures {
             self.pictures = p.clone();
             self.docs.clear();
+            self.timing.clear();
             self.index.clear();
             self.cache.clear();
             self.cache_bytes = 0;
@@ -2120,6 +2121,23 @@ mod tests {
             Some((_, Moment::Live(_)))
         ));
         // One entry per picture, kept as the picture reports it.
+        assert_eq!(art.timing.len(), art.docs.len());
+        for (d, t) in art.docs.iter().zip(&art.timing) {
+            assert_eq!(*t, (d.period_ms(LOOP_CAP_MS), d.warmup_ms()));
+        }
+    }
+
+    #[test]
+    fn new_pictures_keep_their_own_timing() {
+        let mut art = Art::new(&Pictures::default());
+        let work = Role::Session(State::Working);
+        art.moment(work, 0, 64, 64, 15, 0);
+        let other = Pictures {
+            working: Pictures::default().idle,
+            ..Pictures::default()
+        };
+        art.set_pictures(&other);
+        art.moment(work, 0, 64, 64, 15, 0);
         assert_eq!(art.timing.len(), art.docs.len());
         for (d, t) in art.docs.iter().zip(&art.timing) {
             assert_eq!(*t, (d.period_ms(LOOP_CAP_MS), d.warmup_ms()));
