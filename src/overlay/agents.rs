@@ -22,12 +22,13 @@ const META_MAX: u64 = 64 << 10;
 /// How much of the end of an agent's transcript is read to see whether it was stopped.
 const TAIL_MAX: u64 = 8 << 10;
 /// The line Claude Code ends a stopped agent's transcript with.
+const INTERRUPTED: &str = "[Request interrupted by user";
+/// A workflow run's journal, beside its agents' files.
 const JOURNAL: &str = "journal.jsonl";
 /// A workflow journal is read this much at a time.
 const JOURNAL_CHUNK: u64 = 4 << 20;
 /// What a workflow's agents are called when their file has no task.
 const WORKFLOW_LABEL: &str = "Workflow step";
-const INTERRUPTED: &str = "[Request interrupted by user";
 /// Folders inside subagents/ (workflow runs) are followed this deep.
 const DEPTH_MAX: usize = 6;
 /// A finished agent celebrates this long, then fades out in FADE_MS (a stopped one only fades).
