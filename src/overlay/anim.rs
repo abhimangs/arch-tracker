@@ -1123,7 +1123,8 @@ impl Doc {
                 }
                 settle = settle.max(a.delay);
                 let c = a.cycle_ms().max(1);
-                p = p / gcd(p, c) * c;
+                // Saturating: past the cap the length no longer matters, and it must not wrap.
+                p = (p / gcd(p, c)).saturating_mul(c);
                 if p > cap {
                     ok = false;
                 }
@@ -1154,7 +1155,8 @@ impl Doc {
                 }
                 any = true;
                 let c = a.cycle_ms().max(1);
-                p = p / gcd(p, c) * c;
+                // Saturating: past the cap the length no longer matters, and it must not wrap.
+                p = (p / gcd(p, c)).saturating_mul(c);
                 if p > cap {
                     ok = false;
                 }

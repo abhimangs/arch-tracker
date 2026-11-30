@@ -618,7 +618,15 @@ impl Window {
                     .push(Buffer::new(&wl.shm, &wl.qh, bw, bh, format)?);
                 s.buffers.len() - 1
             }
-            None => return Ok(false),
+            None => {
+                // Every buffer is still held by the compositor: this frame is not shown, but the
+                // frame drawn next only carries what changes after it, so each buffer keeps what
+                // this one changed (else those pixels would stay stale until a whole redraw).
+                for b in s.buffers.iter_mut() {
+                    b.pending = Some(missed(b.pending, dirty, (b.w, b.h), (bw, bh)));
+                }
+                return Ok(false);
+            }
         };
         let abgr = wl.abgr;
         let buf = &mut s.buffers[idx];
