@@ -757,12 +757,14 @@ impl Art {
     }
 
     /// Frames per second worth drawing for a state: sleeping moves slowly (a third), the
-    /// beacon gently (two thirds); building and celebrating get the full rate.
+    /// beacon gently (two thirds); building and celebrating get the full rate. Never below
+    /// MIN_FPS (or the setting itself, if that is lower): fewer frames look like stutter.
     pub fn fps(state: State, fps: u32) -> u32 {
         let fps = fps.clamp(5, 60);
+        let floor = super::MIN_FPS.min(fps);
         match state {
-            State::Idle | State::Limit => (fps / 3).max(5),
-            State::Waiting => (fps * 2 / 3).max(5),
+            State::Idle | State::Limit => (fps / 3).max(floor),
+            State::Waiting => (fps * 2 / 3).max(floor),
             _ => fps,
         }
     }
@@ -1584,6 +1586,26 @@ fn draw_close(pm: &mut PixmapMut, scale: f32, (x, y, w, h): (i32, i32, i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_state_draws_below_the_floor() {
+        for setting in 5..=60u32 {
+            for state in [
+                State::Idle,
+                State::Limit,
+                State::Waiting,
+                State::Working,
+                State::Done,
+            ] {
+                let f = Art::fps(state, setting);
+                assert!(
+                    f >= setting.min(crate::overlay::MIN_FPS),
+                    "{state:?} {setting}"
+                );
+                assert!(f <= setting, "{state:?} {setting}");
+            }
+        }
+    }
 
     fn cell(state: State) -> Cell {
         Cell {

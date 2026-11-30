@@ -73,8 +73,8 @@ All notable changes to this project are documented here. The format follows
 - The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
   The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
   draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
-  frames a second, and a governor spaces its frames out when its thread would use more than 0.2 % of
-  a core. The tracker does nothing on a timer while nothing changes: while the screen is locked or
+  frames a second, and a governor skips frames when its thread would use more than 0.2 % of a core,
+  never below 10 a second. The tracker does nothing on a timer while nothing changes: while the screen is locked or
   you are away it skips windows and terminals and looks at programs once a minute; media is polled
   every 2 minutes instead of 15 seconds (players announce their changes), the tray's total every 5
   minutes, the agent check every 15 seconds when no agent runs, the readers of Claude Code's,
@@ -101,6 +101,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Clawd no longer stutters: the governor that spaced out frames to save CPU could cut them to 5 or 6
+  a second (and stayed there); now he is drawn at 10 frames a second at least (or the setting, if
+  lower), evenly spaced, in every state, even a sleeping one.
 - Clawd no longer keeps a small Clawd for a subagent that its session stopped itself (Claude Code
   writes no "stopped" mark for those): the end of the agent's transcript tells.
 - Clicking an agent's notice on Hyprland did not bring its window forward on Hyprland 0.57 and later,

@@ -48,8 +48,11 @@ const LIST_LINGER: Duration = Duration::from_millis(350);
 /// motion costs one wake-up, not one per event.
 const POINTER_BATCH: Duration = Duration::from_millis(30);
 /// The share of one core the overlay's thread may use (a fifth of a percent): beyond it, frames
-/// come less often until it is back under. With the tracker, the app stays under half a percent.
+/// are skipped (every second, third... one, never below MIN_FPS) until it is back under.
 const BUDGET: f64 = 0.002;
+/// While Clawd moves, he is drawn at least this often (or at the frame rate in the settings, if
+/// that is lower): the governor never goes below it, even over BUDGET.
+pub const MIN_FPS: u32 = 10;
 /// How often the governor looks at what the thread used.
 const BUDGET_WINDOW: Duration = Duration::from_secs(2);
 /// A turn's end is looked at again this long after, for the usage limit's note.
@@ -358,13 +361,31 @@ struct Runtime {
     dirty: bool,
 }
 
-/// Keeps the overlay's thread under BUDGET of one core: when a stretch costs more, frames come
-/// less often (as rarely as one every few seconds); with room to spare, the rate comes back.
+/// Keeps the overlay's thread under BUDGET of one core when it can: if a frame costs too much,
+/// only every second (third...) frame of the animation is drawn, evenly spaced, but never so few
+/// that Clawd falls below MIN_FPS. What a frame costs is measured again every window, so the full
+/// rate comes back as soon as it is cheap again.
 struct Governor {
     since: Instant,
     cpu: Duration,
-    /// The share of the frame rate allowed now (1: all of it).
-    factor: f32,
+    /// Frames drawn since `since`.
+    frames: u32,
+    /// The animation's frame rate now (the fastest picture on screen).
+    want: u32,
+    /// Draw every this-many-th frame of the animation (1: all of them).
+    skip: u32,
+}
+
+/// The most frames that may be skipped between two drawn ones at a rate of `want`: the rate
+/// drawn stays at MIN_FPS or more (or at `want`, if that is lower).
+fn max_skip(want: u32) -> u32 {
+    (want / MIN_FPS.min(want).max(1)).max(1)
+}
+
+/// How long to wait for the next frame of an animation of `want` frames a second, drawing every
+/// `skip`-th of them.
+fn frame_wait(want: u32, skip: u32) -> Duration {
+    Duration::from_secs_f32(skip.clamp(1, max_skip(want)) as f32 / want.max(1) as f32)
 }
 
 impl Governor {
@@ -372,7 +393,9 @@ impl Governor {
         Governor {
             since: Instant::now(),
             cpu: thread_cpu(),
-            factor: 1.0,
+            frames: 0,
+            want: 15,
+            skip: 1,
         }
     }
 
@@ -383,14 +406,21 @@ impl Governor {
             return;
         }
         let cpu = thread_cpu();
-        let used = cpu.saturating_sub(self.cpu).as_secs_f64() / wall.as_secs_f64();
-        if used > BUDGET {
-            self.factor = (self.factor * (BUDGET / used) as f32 * 0.9).max(0.03);
-        } else if used < BUDGET * 0.5 && self.factor < 1.0 {
-            self.factor = (self.factor * 1.25).min(1.0);
-        }
+        self.judge(wall, cpu.saturating_sub(self.cpu));
         self.since = now;
         self.cpu = cpu;
+    }
+
+    /// Sets how many frames are skipped from what the last `wall` of time cost (`used` of CPU).
+    fn judge(&mut self, wall: Duration, used: Duration) {
+        // A window with few frames says nothing about what one costs (it was mostly something
+        // else): the setting stays.
+        if self.frames >= 4 && !wall.is_zero() {
+            let per_frame = used.as_secs_f64() / self.frames as f64;
+            let skip = (self.want as f64 * per_frame / BUDGET).ceil();
+            self.skip = (skip.min(u32::MAX as f64) as u32).clamp(1, max_skip(self.want));
+        }
+        self.frames = 0;
     }
 }
 
@@ -1711,9 +1741,11 @@ impl Runtime {
             .max()
             .unwrap_or(fps)
             .max(1);
-        // The governor stretches the wait when the thread has used more than its share.
-        let wait = 1.0 / (fastest as f32 * self.gov.factor).max(0.2);
-        self.next_frame = Some(Instant::now() + Duration::from_secs_f32(wait));
+        // The governor skips frames (evenly, down to MIN_FPS) when the thread has used more than
+        // its share.
+        self.gov.want = fastest;
+        self.gov.frames += 1;
+        self.next_frame = Some(Instant::now() + frame_wait(fastest, self.gov.skip));
     }
 
     fn publish_status(&mut self) {
@@ -1735,6 +1767,58 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn governor(want: u32) -> Governor {
+        let mut g = Governor::new();
+        g.want = want;
+        g
+    }
+
+    /// A window of `frames` frames that used `cpu_ms` of CPU.
+    fn window(g: &mut Governor, frames: u32, cpu_ms: u64) {
+        g.frames = frames;
+        g.judge(BUDGET_WINDOW, Duration::from_millis(cpu_ms));
+    }
+
+    #[test]
+    fn the_governor_never_goes_below_the_floor() {
+        for want in 5..=60 {
+            let mut g = governor(want);
+            // Far more than the budget: every frame costs 100 ms.
+            window(&mut g, 20, 2000);
+            let rate = 1.0 / frame_wait(want, g.skip).as_secs_f64();
+            assert!(rate >= want.min(MIN_FPS) as f64 - 1e-3, "{want}: {rate}");
+            assert!(rate <= want as f64 + 1e-3, "{want}: {rate}");
+            // Even a skip far past the limit asked for.
+            let rate = 1.0 / frame_wait(want, u32::MAX).as_secs_f64();
+            assert!(rate >= want.min(MIN_FPS) as f64 - 1e-3, "{want}: {rate}");
+        }
+    }
+
+    #[test]
+    fn the_default_rate_is_never_skipped() {
+        // 15 frames a second can't lose a frame and stay at 10: spacing is 1/15 s, always.
+        let mut g = governor(15);
+        window(&mut g, 30, 2000);
+        assert_eq!(g.skip, 1);
+        assert_eq!(frame_wait(15, g.skip), Duration::from_secs_f32(1.0 / 15.0));
+    }
+
+    #[test]
+    fn the_governor_skips_evenly_and_recovers() {
+        let mut g = governor(60);
+        // 60 frames of 1 ms in 2 s: 3 % of a core, 15 times the budget: skip as many as allowed.
+        window(&mut g, 120, 120);
+        assert_eq!(g.skip, 6);
+        assert_eq!(frame_wait(60, g.skip), Duration::from_secs_f32(0.1));
+        // A cheap stretch next: all frames again at once (no slow climb back).
+        window(&mut g, 120, 4);
+        assert_eq!(g.skip, 1);
+        // Few frames in a window say nothing about what one costs.
+        window(&mut g, 120, 120);
+        window(&mut g, 2, 0);
+        assert_eq!(g.skip, 6);
+    }
 
     #[test]
     fn a_restarted_overlay_is_told_again_what_the_tracker_said_once() {
