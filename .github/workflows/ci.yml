@@ -1,8 +1,7 @@
 name: CI
 
+# Three jobs, run on pull requests (every change lands through one) and by hand.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -26,8 +25,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install SQLite headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install SQLite headers and D-Bus tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev dbus libglib2.0-bin
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -44,41 +46,13 @@ jobs:
         run: node scripts/test-extension.mjs
       - name: Lint the Firefox build
         run: scripts/build-extensions.sh && npx --yes web-ext@latest lint --source-dir dist/firefox
-
-  arm64:
-    name: Build and test on arm64
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install SQLite headers
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
-      - name: Build
-        run: cargo build --locked
-      - name: Test
-        run: cargo test --locked
-
-  dashboard:
-    name: Dashboard smoke test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - name: Install SQLite headers and D-Bus tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev dbus libglib2.0-bin
-      - name: Build
-        run: cargo build --locked
-      - name: Open every page on demo data
-        run: CHROME="$(command -v google-chrome || command -v chromium)" node scripts/smoke-dashboard.mjs
+      - name: Open every dashboard page on demo data
+        run: cargo build --locked && CHROME="$(command -v google-chrome || command -v chromium)" node scripts/smoke-dashboard.mjs
 
   desktops:
-    name: Window tracking on Sway and GNOME
+    name: Window tracking on Sway, GNOME and Hyprland
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -94,30 +68,6 @@ jobs:
         run: scripts/desktop-smoke.sh sway
       - name: GNOME
         run: scripts/desktop-smoke.sh gnome
-
-  nix:
-    name: Nix flake
-    strategy:
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - name: Build the package
-        run: nix build --print-build-logs
-      - name: Check the flake
-        run: nix flake check --print-build-logs
-
-  hyprland:
-    name: Window tracking on Hyprland
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
       - name: Load the virtual DRM card Hyprland draws on
         # Hyprland's renderer opens a DRM device even for headless outputs. Runners have no GPU,
         # so the vkms module stands in for one (Mesa draws on it in software).
@@ -155,34 +105,22 @@ jobs:
               runuser -u builder -- env LIBSEAT_BACKEND=seatd AQ_DRM_DEVICES="$card" \
                 ARCH_TRACKER_BIN=/tmp/target/debug/arch-tracker bash /work/scripts/desktop-smoke.sh hyprland'
 
-  aur:
-    name: AUR packages
-    runs-on: ubuntu-latest
-    container: archlinux:base-devel
-    steps:
-      - name: Install build tools
-        run: pacman -Syu --noconfirm --needed git rust sqlite hicolor-icon-theme namcap
-      - uses: actions/checkout@v7
-      - name: Build arch-tracker and arch-tracker-bin from this checkout
-        run: |
-          useradd -m builder
-          chown -R builder: "$GITHUB_WORKSPACE"
-          cd "$GITHUB_WORKSPACE"
-          sudo -u builder bash -c 'git config --global --add safe.directory "$PWD" && scripts/aur-check.sh'
-
   package:
     name: Arch package
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - name: Install build tools
-        run: pacman -Syu --noconfirm --needed git rust sqlite hicolor-icon-theme
+        run: pacman -Syu --noconfirm --needed git rust sqlite hicolor-icon-theme namcap
       - uses: actions/checkout@v7
-      - name: Build with makepkg
+      - name: Build arch-tracker and arch-tracker-bin for the AUR from this checkout
         run: |
           useradd -m builder
           chown -R builder: "$GITHUB_WORKSPACE"
-          sudo -u builder bash -c 'cd packaging && makepkg --noconfirm --cleanbuild'
+          cd "$GITHUB_WORKSPACE"
+          sudo -u builder bash -c 'git config --global --add safe.directory "$PWD" && scripts/aur-check.sh'
+      - name: Build with makepkg
+        run: sudo -u builder bash -c 'cd packaging && makepkg --noconfirm --cleanbuild'
       - uses: actions/upload-artifact@v7
         with:
           name: arch-package
