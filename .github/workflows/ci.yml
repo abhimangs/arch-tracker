@@ -123,6 +123,9 @@ jobs:
         # so the vkms module stands in for one (Mesa draws on it in software).
         run: |
           sudo modprobe vkms || { echo "::error::vkms is not available on this runner, so Hyprland cannot start"; exit 1; }
+          # udev sets the new card's mode after modprobe returns: let it finish first, or it puts
+          # back 0660 and the test user's Mesa can't open the card (Hyprland then aborts).
+          sudo udevadm settle --timeout=30 || true
           sudo chmod 666 /dev/dri/card*
           ls -l /dev/dri
       - name: Run the tracker under a headless Hyprland
@@ -144,6 +147,8 @@ jobs:
               done
               [ -n "$card" ] || { echo "FAILED: no vkms card in /sys/class/drm"; ls -l /sys/class/drm; exit 1; }
               echo "vkms card: $card"
+              chmod 666 /dev/dri/card*   # again, in case udev changed it since
+              ls -l /dev/dri
               seatd -u builder -l info &
               for _ in $(seq 50); do [ -S /run/seatd.sock ] && break; sleep 0.1; done
               [ -S /run/seatd.sock ] || { echo "FAILED: seatd did not start"; exit 1; }
