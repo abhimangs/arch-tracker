@@ -260,6 +260,9 @@ struct Surf {
     sized: (u32, u32),
     /// The logical size of the frame on screen.
     drawn: (u32, u32),
+    /// What frames that found no free buffer changed (and the size they were drawn at): never
+    /// told to the compositor, so the next frame shown damages it as well.
+    unshown: Option<(Rect, (u32, u32))>,
 }
 
 impl Surf {
@@ -507,6 +510,7 @@ impl Window {
                 frame_pending: false,
                 output: None,
                 drawn: (0, 0),
+                unshown: None,
                 want: None,
                 placed: None,
                 sized: (0, 0),
@@ -625,6 +629,7 @@ impl Window {
                 for b in s.buffers.iter_mut() {
                     b.pending = Some(missed(b.pending, dirty, (b.w, b.h), (bw, bh)));
                 }
+                s.unshown = Some(unshown(s.unshown, dirty, (bw, bh)));
                 return Ok(false);
             }
         };
@@ -654,7 +659,9 @@ impl Window {
         s.drawn = s.size;
         s.apply_place();
         s.wl.attach(Some(&wl_buf), 0, 0);
-        s.wl.damage_buffer(dirty.0, dirty.1, dirty.2, dirty.3);
+        // What frames that were never shown changed is new on screen too.
+        let damage = damage(s.unshown.take(), dirty, (bw, bh));
+        s.wl.damage_buffer(damage.0, damage.1, damage.2, damage.3);
         match &s.viewport {
             Some(v) => v.set_destination(s.size.0 as i32, s.size.1 as i32),
             None => s.wl.set_buffer_scale((s.scale120 / 120).max(1) as i32),
@@ -767,6 +774,29 @@ fn missed(pending: Option<Rect>, dirty: Rect, own: (u32, u32), frame: (u32, u32)
         pending.map_or(dirty, |p| union(p, dirty))
     } else {
         (0, 0, own.0 as i32, own.1 as i32)
+    }
+}
+
+/// Adds a frame that found no free buffer to what earlier such frames changed (at another size:
+/// all of the bigger one).
+fn unshown(prev: Option<(Rect, (u32, u32))>, dirty: Rect, frame: (u32, u32)) -> (Rect, (u32, u32)) {
+    match prev {
+        Some((r, size)) if size == frame => (union(r, dirty), frame),
+        Some((_, (w, h))) => ((0, 0, w.max(frame.0) as i32, h.max(frame.1) as i32), frame),
+        None => (dirty, frame),
+    }
+}
+
+/// The surface damage of a frame shown with `dirty` changed, after frames that were never shown
+/// changed `unshown`: both, or the whole buffer when those were of another size.
+fn damage(unshown: Option<(Rect, (u32, u32))>, dirty: Rect, frame: (u32, u32)) -> Rect {
+    let whole = (0, 0, frame.0 as i32, frame.1 as i32);
+    match unshown {
+        Some((r, size)) if size == frame => {
+            clip(union(r, dirty), frame.0, frame.1).unwrap_or(whole)
+        }
+        Some(_) => whole,
+        None => dirty,
     }
 }
 
@@ -1120,6 +1150,23 @@ mod tests {
             missed(Some((0, 0, 2, 2)), (5, 5, 1, 1), small, small),
             (0, 0, 6, 6)
         );
+    }
+
+    #[test]
+    fn a_frame_never_shown_is_damaged_with_the_next() {
+        let size = (120, 190);
+        // Nothing missed: only what changed.
+        assert_eq!(damage(None, (5, 5, 2, 2), size), (5, 5, 2, 2));
+        // Two frames found every buffer busy: what they changed adds up, and the next frame
+        // shown tells the compositor all of it (else it may keep stale pixels there).
+        let u = unshown(None, (0, 0, 4, 4), size);
+        let u = unshown(Some(u), (50, 50, 10, 10), size);
+        assert_eq!(damage(Some(u), (100, 100, 1, 1), size), (0, 0, 101, 101));
+        // Missed at another size: the whole buffer.
+        let u = unshown(None, (0, 0, 249, 190), (249, 190));
+        assert_eq!(damage(Some(u), (5, 5, 1, 1), size), (0, 0, 120, 190));
+        let u = unshown(Some(u), (1, 1, 1, 1), size);
+        assert_eq!(damage(Some(u), (5, 5, 1, 1), size), (0, 0, 120, 190));
     }
 
     #[test]

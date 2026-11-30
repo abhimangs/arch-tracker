@@ -211,6 +211,23 @@ All notable changes to this project are documented here. The format follows
 - The AUR files for 0.2.0 match that release: no aarch64 tarball for arch-tracker-bin (aur-bump
   adds it for a release that has one), and the install note mentions the autostart entry only
   when the package installed it.
+||||||| 875d1cc
+- A turn that finished in the tab in front went to sleep after 10 seconds even when you had turned
+  away just before (you count as at the computer for 30 seconds after your last input). It now
+  sleeps only once you have used the keyboard or mouse after it finished; until then it stays done,
+  and when you come back to it, it celebrates 10 seconds, then sleeps. The compositor says when
+  input pauses for 5 seconds and when it comes back: once per pause, never per key.
+- A permission turned down in the Claude app while it was in front made Clawd celebrate a finished
+  turn; he goes back to sleep, as for a session in a terminal.
+- A Codex turn that finished in its terminal tab in front stayed done until you switched away and
+  back; it now celebrates 10 seconds and sleeps, like Claude's.
+- A quick command of yours (a `!` shell command, a slash command) that went by between two reads of
+  a session's status no longer shows as a finished turn: it counts only if Claude answered since.
+- A frame Clawd drew while the compositor still held every buffer was kept in the buffers but never
+  told to the compositor as changed, so it could keep stale pixels there; the next frame shown now
+  reports that area too.
+- After /resume of an earlier conversation in the same session, or when file events were lost, the
+  small Clawds of subagents that had finished long before came back and celebrated again.
 
 ## [0.2.0] - 2026-11-28
 
