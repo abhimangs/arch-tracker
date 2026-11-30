@@ -181,6 +181,13 @@ fn real_main() -> Result<()> {
         return native_host::run(&origin);
     }
     let cli = Cli::parse();
+    if !matches!(cli.cmd, Cmd::Daemon { .. }) {
+        // A command whose output goes into `| head` ends quietly when the reader stops, like
+        // other command-line tools (Rust ignores SIGPIPE, so the print would panic instead). The
+        // daemon keeps ignoring it: a closed socket must not end it.
+        // SAFETY: setting a signal's disposition to the default.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     match cli.cmd {
         Cmd::Daemon { autostart } => {
             if autostart && systemd_runs_it() {
