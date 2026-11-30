@@ -101,6 +101,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The small Clawds of a workflow's agents leave when the agent ends (a finished one celebrates, a failed
+  one fades), read from the workflow's own journal, and they are called "Workflow step" instead of
+  "workflow-subagent". A stopped agent is also noticed when Claude Code writes bookkeeping lines after
+  the stop.
+- Claude Code's token cost and Clawd's agent lookup also read `$CLAUDE_CONFIG_DIR/projects` when that
+  is set.
 - Clawd no longer stutters: the governor that spaced out frames to save CPU could cut them to 5 or 6
   a second (and stayed there); now he is drawn at 10 frames a second at least (or the setting, if
   lower), evenly spaced, in every state, even a sleeping one.
