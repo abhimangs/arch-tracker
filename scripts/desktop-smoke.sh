@@ -179,13 +179,24 @@ EOF
       fi
     }
     HIS=
-    Hyprland -c "$XDG_CONFIG_HOME/hypr/hyprland.lua" >"$TMP/hyprland.log" 2>&1 &
-    hpid=$!
-    for _ in $(seq 150); do
-      HIS=$(hypr_up || true)
+    # The software renderer on a CI runner now and then fails while Hyprland sets up (it aborts
+    # before it makes its sockets, nothing to do with the tracker): such a start is tried again.
+    for try in 1 2 3; do
+      Hyprland -c "$XDG_CONFIG_HOME/hypr/hyprland.lua" >"$TMP/hyprland.log" 2>&1 &
+      hpid=$!
+      for _ in $(seq 150); do
+        HIS=$(hypr_up || true)
+        [ -n "$HIS" ] && break
+        kill -0 "$hpid" 2>/dev/null || break
+        sleep 0.2
+      done
       [ -n "$HIS" ] && break
-      kill -0 "$hpid" 2>/dev/null || { echo "FAILED: Hyprland exited at start"; exit 1; }
-      sleep 0.2
+      if kill -0 "$hpid" 2>/dev/null; then break; fi
+      echo "Hyprland exited at start (try $try of 3):"
+      tail -n 5 "$TMP/hyprland.log" || true
+      [ "$try" = 3 ] && { echo "FAILED: Hyprland exited at start"; exit 1; }
+      rm -rf "${XDG_RUNTIME_DIR:?}/hypr" "${XDG_RUNTIME_DIR:?}"/wayland-*
+      sleep 2
     done
     [ -n "$HIS" ] || { echo "FAILED: Hyprland did not come up in 30 seconds"; exit 1; }
     WAYLAND_DISPLAY=$(wayland_socket) || { echo "FAILED: Hyprland left no Wayland socket"; exit 1; }
