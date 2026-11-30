@@ -222,7 +222,19 @@ mod tests {
         std::fs::copy(&sleep, &prog).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         assert_eq!(watch_programs(std::slice::from_ref(&prog), tx).unwrap(), 1);
-        let mut child = std::process::Command::new(&prog).arg("5").spawn().unwrap();
+        // Tests run in parallel: a process another test forks in the moment the copy is open for
+        // writing keeps it open, and running it fails with ETXTBSY until that process execs.
+        let mut child = (0..100)
+            .find_map(
+                |_| match std::process::Command::new(&prog).arg("5").spawn() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        None
+                    }
+                    r => Some(r.unwrap()),
+                },
+            )
+            .expect("the copy can be run");
         let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .expect("told in time");
