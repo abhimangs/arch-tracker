@@ -34,7 +34,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the tracker (normally started by systemd: arch-tracker.service).
-    Daemon,
+    Daemon {
+        /// Started by the session's autostart entry: does nothing on a systemd system, where the
+        /// user unit starts the tracker (some desktops run autostart entries themselves).
+        #[arg(long)]
+        autostart: bool,
+    },
     /// Show what is being tracked right now and which sources work.
     Status {
         /// Print raw JSON.
@@ -126,6 +131,11 @@ fn main() {
     }
 }
 
+/// systemd is the init system (it starts the tracker through the user unit).
+fn systemd_runs_it() -> bool {
+    std::path::Path::new("/run/systemd/system").is_dir()
+}
+
 fn init_logging(daemon: bool) {
     use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -172,7 +182,10 @@ fn real_main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Daemon => {
+        Cmd::Daemon { autostart } => {
+            if autostart && systemd_runs_it() {
+                return Ok(());
+            }
             init_logging(true);
             daemon::run()
         }

@@ -192,9 +192,9 @@ What starts it is a systemd user session: the package's user unit waits for
 `graphical-session.target`, which Plasma, GNOME, and Hyprland or Sway under uwsm start. On a system
 without systemd (Artix with OpenRC, runit, s6 or dinit, plus elogind) the package's autostart entry,
 `/etc/xdg/autostart/arch-tracker.desktop`, runs `arch-tracker daemon` from the session instead; where
-nothing runs autostart entries, add `arch-tracker daemon` to the compositor's startup. A second copy
-exits at once, so both together do no harm. See [Hyprland and Sway](#hyprland-and-sway) for bare
-compositors.
+nothing runs autostart entries, add `arch-tracker daemon` to the compositor's startup. On a systemd
+system the entry does nothing (`--autostart`), so only the unit starts it, and a second copy exits at
+once anyway. See [Hyprland, Sway and niri](#hyprland-sway-and-niri) for bare compositors.
 
 Then, as your own user (on a system without systemd, log out and in instead of the first line):
 

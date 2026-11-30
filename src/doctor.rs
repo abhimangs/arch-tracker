@@ -641,7 +641,10 @@ mod tests {
     #[test]
     fn the_autostart_entry_is_skipped_by_systemd() {
         let e = include_str!("../packaging/arch-tracker.desktop");
-        assert!(e.lines().any(|l| l == "Exec=arch-tracker daemon"));
+        assert!(
+            e.lines()
+                .any(|l| l == "Exec=arch-tracker daemon --autostart")
+        );
         // systemd-xdg-autostart-generator skips these, so systemd systems keep only the unit.
         assert!(e.lines().any(|l| l == "X-systemd-skip=true"));
         assert!(e.lines().any(|l| l == "NoDisplay=true"));
