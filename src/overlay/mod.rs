@@ -41,6 +41,12 @@ use window::{Place, UiEvent, Window};
 /// still in front. Long enough to be noticed: a tab in front is not always the one you watch (a
 /// second screen, another window beside it), and 2.5 s went by before anyone saw him.
 const SEEN_DONE: Duration = Duration::from_secs(10);
+/// How long without keyboard or mouse before the compositor says you paused (and, at the next
+/// input, that you are back): it tells whether you used the computer after a turn finished. Once
+/// per pause, never per key. Shorter than SEEN_DONE, so input during the celebration is always
+/// known by its end.
+pub const INPUT_PAUSE_MS: u32 = 5_000;
+const _: () = assert!((INPUT_PAUSE_MS as u128) < SEEN_DONE.as_millis());
 /// The longest the compositor's events wait for the next frame while the pointer is elsewhere
 /// (how late a pointer coming onto Clawd can be noticed).
 const BATCH_MAX: Duration = Duration::from_millis(250);
@@ -126,6 +132,42 @@ pub enum Cmd {
     },
     /// Codex processes the tracker sees: (pid, busy).
     Codex(Vec<(u32, bool)>),
+    /// Keyboard and mouse, from the idle source (None: it has nothing to say).
+    Input(Option<Input>),
+}
+
+/// Keyboard and mouse as the compositor tells them: `active` false once INPUT_PAUSE_MS went by
+/// without any (`at`: when it said so, ms), true again at the next input (`at`: that input).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Input {
+    pub active: bool,
+    pub at: i64,
+}
+
+impl Input {
+    /// The latest moment you are known to have used the keyboard or mouse, as of `now` (ms).
+    fn last(&self, now: i64) -> i64 {
+        let pause = INPUT_PAUSE_MS as i64;
+        if self.active {
+            self.at.max(now - pause)
+        } else {
+            self.at - pause
+        }
+    }
+}
+
+/// What the idle source last said, and the overlay to tell (once it runs).
+static INPUT: std::sync::Mutex<(Option<Input>, Option<Handle>)> =
+    std::sync::Mutex::new((None, None));
+
+/// The idle source's word on keyboard and mouse: straight to the overlay's thread, nothing in
+/// between (it fires once per pause and once at the input after it).
+pub fn input(i: Option<Input>) {
+    let Ok(mut g) = INPUT.lock() else { return };
+    g.0 = i;
+    if let Some(h) = &g.1 {
+        h.send(Cmd::Input(i));
+    }
 }
 
 /// What the overlay tells the daemon.
@@ -275,6 +317,13 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
         tx,
         wake: wake.clone(),
     };
+    // The idle source tells this overlay from now on (and what it said before it ran).
+    if let Ok(mut g) = INPUT.lock() {
+        g.1 = Some(h.clone());
+        if g.0.is_some() {
+            h.send(Cmd::Input(g.0));
+        }
+    }
     let _ = std::thread::Builder::new()
         .name("claude-overlay".into())
         .spawn(move || {
@@ -333,6 +382,8 @@ struct Runtime {
     /// The Claude processes the tracker last listed (see Cmd::Running).
     running: Vec<(u32, bool, String)>,
     seen_at: HashMap<u32, Instant>,
+    /// Keyboard and mouse, as the idle source last said (None: unknown, you count as there).
+    input: Option<Input>,
     ended: HashMap<u32, Instant>,
     next_frame: Option<Instant>,
     /// Where the surface was last told to hang (the saved place kept on screen, or where a
@@ -607,11 +658,17 @@ impl Runtime {
             self.desktop_front,
             self.chatgpt_front,
         );
-        let (looking, running, codex) =
-            (self.looking, self.running.clone(), self.codex_procs.clone());
+        let (looking, running, codex, input) = (
+            self.looking,
+            self.running.clone(),
+            self.codex_procs.clone(),
+            self.input,
+        );
         drop(self);
         let mut rt = Runtime::new(settings, out);
         (rt.frozen, rt.quiet_hide, rt.desktop_front, rt.chatgpt_front) = kept;
+        rt.table.desktop_front = rt.desktop_front;
+        rt.input = input;
         // The lists are taken in again as commands: the sessions they show are made from them.
         rt.command(Cmd::Looking(looking));
         rt.command(Cmd::Running(running));
@@ -648,6 +705,7 @@ impl Runtime {
             looking: None,
             running: vec![],
             seen_at: HashMap::new(),
+            input: None,
             ended: HashMap::new(),
             next_frame: None,
             shown_place: None,
@@ -962,12 +1020,32 @@ impl Runtime {
                     came(self.chatgpt_front, chatgpt),
                 );
                 self.desktop_front = claude;
+                self.table.desktop_front = claude;
                 self.chatgpt_front = chatgpt;
                 let due = Instant::now() + SEEN_DONE;
                 for s in self.table.sessions.values() {
                     let came = if s.codex { chatgpt_came } else { claude_came };
                     if s.desktop && came && s.state == State::Done {
                         self.seen_at.insert(s.pid, due);
+                    }
+                }
+            }
+            Cmd::Input(i) => {
+                let back = i.is_some_and(|i| i.active) && self.input.is_some_and(|w| !w.active);
+                self.input = i;
+                // Back at the keyboard or mouse after a pause: finished turns in front of you
+                // show from now (you may not have seen them yet), then sleep.
+                if back {
+                    let due = Instant::now() + SEEN_DONE;
+                    let front: Vec<u32> = self
+                        .table
+                        .sessions
+                        .values()
+                        .filter(|s| s.state == State::Done && self.in_front(s))
+                        .map(|s| s.pid)
+                        .collect();
+                    for pid in front {
+                        self.seen_at.insert(pid, due);
                     }
                 }
             }
@@ -1087,7 +1165,15 @@ impl Runtime {
             return;
         }
         let now = now_ms();
-        let mut a = self.table.apply(&r, now);
+        // The stamp moved on while idle: a turn only if Claude answered since (else a quick
+        // command of yours). A transcript that can't be read says nothing against it.
+        let agents = &self.agents;
+        let mut a = self.table.apply_with(&r, now, |was| {
+            agents
+                .transcript(r.pid)
+                .and_then(|t| limit::answered_since(&t, was))
+                .unwrap_or(true)
+        });
         // The first look after a restart: what it showed then (a "done" stays done).
         if let Some(was) = self.was.remove(&r.session_id) {
             a.changed |= self.table.resume(r.pid, &was);
@@ -1115,14 +1201,25 @@ impl Runtime {
         }
         if a.changed {
             self.dirty = true;
-            // Finished while you look at it: a short celebration, then sleep.
-            if let Some(s) = self.table.sessions.get(&r.pid)
-                && s.state == State::Done
-                && self.in_front(s)
-            {
-                self.seen_at.insert(r.pid, Instant::now() + SEEN_DONE);
-            }
+            self.finished(r.pid);
         }
+    }
+
+    /// A session that just changed: if it finished while you look at it, a celebration, then
+    /// sleep (see check_seen).
+    fn finished(&mut self, pid: u32) {
+        if let Some(s) = self.table.sessions.get(&pid)
+            && s.state == State::Done
+            && self.in_front(s)
+        {
+            self.seen_at.insert(pid, Instant::now() + SEEN_DONE);
+        }
+    }
+
+    /// Whether you used the keyboard or mouse at or after `t` (ms). Without word from the
+    /// compositor (no idle source), you count as there.
+    fn used_since(&self, t: i64) -> bool {
+        self.input.is_none_or(|i| i.last(now_ms()) >= t)
     }
 
     /// Whether the session's last turn ran into the usage limit (from its transcript's end).
@@ -1175,12 +1272,15 @@ impl Runtime {
             .collect();
         for pid in due {
             self.seen_at.remove(&pid);
-            let front = self
+            // Seen: its tab (or app) still in front, and you used the computer after it finished
+            // (a tab in front is no proof: you may have turned away just before). If you didn't,
+            // it stays done until you are back with it in front (see Cmd::Input).
+            let seen = self
                 .table
                 .sessions
                 .get(&pid)
-                .is_some_and(|s| self.in_front(s));
-            if front && self.table.looking_at(pid, now_ms()) {
+                .is_some_and(|s| self.in_front(s) && self.used_since(s.since));
+            if seen && self.table.looking_at(pid, now_ms()) {
                 self.dirty = true;
                 self.drop_seen_app(pid);
             }
@@ -1223,24 +1323,34 @@ impl Runtime {
             self.end(pid);
         }
         for (pid, busy) in procs {
-            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let thread = self
-                .codex
-                .threads
-                .values()
-                .find(|t| !t.app && !cwd.is_empty() && t.cwd == cwd);
-            let status = thread.map(|t| t.status);
-            let limit = thread.and_then(|t| t.limit);
-            let a = self.table.codex(pid, &cwd, status, busy, now);
-            if a.created {
-                self.track(pid);
-            }
-            self.dirty |= a.changed;
-            if let Some(Some(until)) = limit {
-                self.dirty |= self.table.limited(pid, until, now);
-            }
+            self.codex_proc(pid, busy, now);
+        }
+    }
+
+    /// One Codex terminal process: its conversation's state (the open one in its folder), else
+    /// whether it is busy.
+    fn codex_proc(&mut self, pid: u32, busy: bool, now: i64) {
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let thread = self
+            .codex
+            .threads
+            .values()
+            .find(|t| !t.app && !cwd.is_empty() && t.cwd == cwd);
+        let status = thread.map(|t| t.status);
+        let limit = thread.and_then(|t| t.limit);
+        let a = self.table.codex(pid, &cwd, status, busy, now);
+        if a.created {
+            self.track(pid);
+        }
+        self.dirty |= a.changed;
+        if let Some(Some(until)) = limit {
+            self.dirty |= self.table.limited(pid, until, now);
+        }
+        // Finished in the tab in front of you: like Claude's, a celebration, then sleep.
+        if a.changed {
+            self.finished(pid);
         }
     }
 
@@ -1289,14 +1399,17 @@ impl Runtime {
             if let Some(Some(until)) = t.limit {
                 self.dirty |= self.table.limited(key, until, now);
             }
-            if let Some(s) = self.table.sessions.get(&key) {
-                // Finished while the app is in front: a short celebration, then it leaves.
-                if a.changed && s.state == State::Done && self.in_front(s) {
-                    self.seen_at.insert(key, Instant::now() + SEEN_DONE);
-                }
-                if s.state == State::Idle {
-                    self.end(key);
-                }
+            // Finished while the app is in front: a short celebration, then it leaves.
+            if a.changed {
+                self.finished(key);
+            }
+            if self
+                .table
+                .sessions
+                .get(&key)
+                .is_some_and(|s| s.state == State::Idle)
+            {
+                self.end(key);
             }
         }
     }
@@ -2017,6 +2130,132 @@ mod tests {
             let _ = k.kill();
             let _ = k.wait();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_turn_sleeps_only_once_you_used_the_computer_after_it() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kid = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let a = kid.id();
+        let state = |rt: &Runtime| rt.table.sessions.get(&a).map(|s| s.state);
+        let input = |active: bool, ago: i64| {
+            Cmd::Input(Some(Input {
+                active,
+                at: now_ms() - ago,
+            }))
+        };
+        // A turn that finished `ago` ms before now, with its tab in front (time runs faster here).
+        let finish = |rt: &mut Runtime, ago: i64| {
+            write_status(rt, &dir, a, "busy");
+            write_status(rt, &dir, a, "idle");
+            assert_eq!(state(rt), Some(State::Done));
+            assert!(rt.seen_at.contains_key(&a), "its celebration began");
+            rt.table.sessions.get_mut(&a).unwrap().since -= ago;
+            rt.seen_at.insert(a, Instant::now());
+        };
+        rt.command(Cmd::Looking(Some(a)));
+
+        // You kept typing in its tab: seen once the celebration ends.
+        rt.command(input(true, 0));
+        finish(&mut rt, 12_000);
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // You turned away 3 s before it finished (the tab stays in front, and you count as there
+        // for another ~20 s): it stays done.
+        finish(&mut rt, 12_000);
+        rt.command(input(false, 10_000));
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Done), "nobody saw it");
+        assert!(!rt.seen_at.contains_key(&a));
+        // Back with its tab in front: done shows from now, then sleeps.
+        rt.command(input(true, 0));
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+        assert_eq!(state(&rt), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // You used it after it finished, then paused before the celebration ended: seen.
+        finish(&mut rt, 12_000);
+        rt.command(input(false, 2_000));
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // Back after a pause while it already celebrates: the celebration starts over.
+        finish(&mut rt, 1_000);
+        rt.seen_at
+            .insert(a, Instant::now() + Duration::from_secs(3));
+        rt.command(input(true, 0));
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+
+        // A click on Clawd is seen at once, whatever the keyboard said.
+        rt.command(input(false, 60_000));
+        rt.open(a);
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // Nothing known of the keyboard (no idle source): the tab in front is enough.
+        finish(&mut rt, 0);
+        rt.command(Cmd::Input(None));
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+        let _ = kid.kill();
+        let _ = kid.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_turn_that_finishes_in_front_celebrates_then_sleeps() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kid = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&dir)
+            .spawn()
+            .unwrap();
+        let p = kid.id();
+        let thread = |status| codex::Thread {
+            cwd: dir.to_string_lossy().into_owned(),
+            app: false,
+            status,
+            limit: None,
+        };
+        rt.command(Cmd::Looking(Some(p)));
+        rt.codex
+            .threads
+            .insert("t".into(), thread(codex::Status::Working));
+        rt.codex_proc(p, true, now_ms());
+        assert_eq!(rt.table.sessions[&p].state, State::Working);
+        rt.codex
+            .threads
+            .insert("t".into(), thread(codex::Status::Idle));
+        rt.codex_proc(p, false, now_ms());
+        assert_eq!(rt.table.sessions[&p].state, State::Done);
+        assert!(
+            rt.seen_at[&p] >= Instant::now() + Duration::from_secs(9),
+            "finished in front: a celebration, then sleep"
+        );
+        rt.seen_at.insert(p, Instant::now());
+        rt.check_seen();
+        assert_eq!(rt.table.sessions[&p].state, State::Idle);
+        let _ = kid.kill();
+        let _ = kid.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
