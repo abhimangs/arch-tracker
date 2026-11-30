@@ -105,6 +105,9 @@ All notable changes to this project are documented here. The format follows
   before Clawd went to sleep, too short to notice (a tab in front is not always the one you watch,
   say on a second screen): he now celebrates for 10 seconds, and sleeps then only if the tab is
   still in front.
+- Clicking a session in Clawd's list did nothing while a Codex turn ran in a kitty tab, and kitty's tabs went
+  untracked then: kitty lists a helper process it can't read with a null folder, which spoiled its whole
+  answer. Such a field now reads as empty.
 - A finished session went to sleep the instant its tab came to the front, or the instant you were
   back at the keyboard with it in front, so a quick look elsewhere and back hid it at once: coming
   to it now gives the same 10 seconds.
