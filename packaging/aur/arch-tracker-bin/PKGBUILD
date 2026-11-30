@@ -10,7 +10,10 @@ pkgdesc="Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland,
 arch=('x86_64' 'aarch64')
 url="https://github.com/abhimangs/arch-tracker"
 license=('MIT')
-depends=('sqlite' 'gcc-libs' 'glibc>=2.43' 'hicolor-icon-theme')
+depends=('sqlite' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
+# The x86_64 build links against the glibc of a current Arch container (GLIBC_2.43 symbols); the
+# aarch64 one against Arch Linux ARM's own, so it needs nothing newer than that.
+depends_x86_64=('glibc>=2.43')
 optdepends=('plasma-browser-integration: fallback for browser tabs when the extension is not loaded'
             'kitty: exact terminal tab tracking through remote control'
             'tmux: see inside tmux panes'

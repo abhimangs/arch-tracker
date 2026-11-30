@@ -9,7 +9,7 @@ pkgbase = arch-tracker-bin
 	license = MIT
 	depends = sqlite
 	depends = gcc-libs
-	depends = glibc>=2.43
+	depends = glibc
 	depends = hicolor-icon-theme
 	optdepends = plasma-browser-integration: fallback for browser tabs when the extension is not loaded
 	optdepends = kitty: exact terminal tab tracking through remote control
@@ -21,6 +21,7 @@ pkgbase = arch-tracker-bin
 	options = !debug
 	options = !strip
 	source_x86_64 = https://github.com/abhimangs/arch-tracker/releases/download/v0.2.0/arch-tracker-0.2.0-x86_64-linux.tar.gz
+	depends_x86_64 = glibc>=2.43
 	sha256sums_x86_64 = 313e7ed98837a8d26fab90782768ea4acfbba529d640d09e9de27089f96a7343
 	source_aarch64 = https://github.com/abhimangs/arch-tracker/releases/download/v0.2.0/arch-tracker-0.2.0-aarch64-linux.tar.gz
 	sha256sums_aarch64 = SKIP
