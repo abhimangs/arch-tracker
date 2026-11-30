@@ -73,10 +73,13 @@ pub fn spawn(dir: PathBuf, tx: UnboundedSender<Event>) {
     tokio::spawn(async move {
         let mut wait = Duration::from_secs(1);
         loop {
-            match run(&dir, &tx).await {
+            let started = tokio::time::Instant::now();
+            let now = super::wm::hyprland_now(&dir, &super::wm::runtime_dir());
+            match run(&now, &tx).await {
                 Ok(()) => return,
                 Err(e) => tracing::warn!("Hyprland window tracking: {e:#}"),
             }
+            wait = super::wm::retry_wait(wait, started.elapsed());
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
         }
@@ -265,11 +268,41 @@ pub async fn focus(dir: &Path, pids: &[u32], caption: Option<&str>) -> Result<()
     ) else {
         bail!("no Hyprland window for the agent");
     };
-    let r = request(dir, &format!("dispatch focuswindow address:{address}")).await?;
-    if r.trim_ascii() != b"ok" {
-        bail!("Hyprland said: {}", String::from_utf8_lossy(&r));
+    if !is_address(&address) {
+        bail!("Hyprland gave a window address that is not hex");
     }
-    Ok(())
+    let mut first = None;
+    for what in focus_requests(&address) {
+        let r = request(dir, &what).await?;
+        if dispatch_ok(&r) {
+            return Ok(());
+        }
+        first.get_or_insert_with(|| String::from_utf8_lossy(&r).trim().to_string());
+    }
+    bail!("Hyprland said: {}", first.unwrap_or_default());
+}
+
+/// The dispatch requests that focus a window: Hyprland 0.57 and later read a Lua config, where
+/// this is the one that works; the versions before it only know the hyprlang one after it.
+fn focus_requests(address: &str) -> [String; 2] {
+    [
+        format!("dispatch hl.dsp.focus({{ window = \"address:{address}\" }})"),
+        format!("dispatch focuswindow address:{address}"),
+    ]
+}
+
+/// Whether a dispatch reply means it worked: "ok", or nothing at all (the Lua form may answer
+/// with an empty reply on success). Anything else is an error text.
+fn dispatch_ok(reply: &[u8]) -> bool {
+    let r = reply.trim_ascii();
+    r.is_empty() || r == b"ok"
+}
+
+/// A window address as Hyprland prints it ("0x" and hex digits). It goes into a Lua string, so
+/// anything else is refused.
+fn is_address(s: &str) -> bool {
+    s.strip_prefix("0x")
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -298,6 +331,18 @@ pub(crate) mod tests {
        "reserved":[0,0,0,0],"scale":1.25,"transform":0,"focused":true,"dpmsStatus":true,
        "vrr":false,"disabled":false}
     ]"#;
+
+    #[test]
+    fn focus_asks_in_lua_first_and_only_addresses_go_into_it() {
+        let [lua, legacy] = focus_requests("0xa1");
+        assert_eq!(lua, "dispatch hl.dsp.focus({ window = \"address:0xa1\" })");
+        assert_eq!(legacy, "dispatch focuswindow address:0xa1");
+        assert!(is_address("0x55d3c0ab12f0"));
+        assert!(is_address("0xA1"));
+        for bad in ["", "0x", "a1", "0xg1", "0xa1\" }) os.exit(1) --", "0x a1"] {
+            assert!(!is_address(bad), "{bad:?} must be refused");
+        }
+    }
 
     #[test]
     fn windows_on_current_workspaces_count_and_floating_ones_stack_on_top() {
@@ -377,8 +422,91 @@ pub(crate) mod tests {
         assert!(
             seen.lock()
                 .unwrap()
-                .contains(&"dispatch focuswindow address:0xa1".to_string())
+                .contains(&"dispatch hl.dsp.focus({ window = \"address:0xa1\" })".to_string())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request socket that answers like Hyprland with (lua) or without (hyprlang) a Lua config:
+    /// the Lua dispatch is refused in the second case. Returns what was asked.
+    async fn fake_request_socket(
+        dir: &Path,
+        lua: bool,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        fake_request_socket_with(dir, lua, "ok").await
+    }
+
+    /// As above, with the reply to a Lua dispatch that works.
+    async fn fake_request_socket_with(
+        dir: &Path,
+        lua: bool,
+        lua_reply: &'static str,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use tokio::net::UnixListener;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let listener = UnixListener::bind(dir.join(".socket.sock")).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 512];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let what = String::from_utf8_lossy(&buf[..n]).to_string();
+                let answer = if what == "j/clients" {
+                    CLIENTS.to_string()
+                } else if what.starts_with("dispatch hl.dsp") && !lua {
+                    "current config provider doesn't support dispatch".to_string()
+                } else if what.starts_with("dispatch hl.dsp") {
+                    lua_reply.to_string()
+                } else {
+                    "ok".to_string()
+                };
+                seen2.lock().unwrap().push(what);
+                let _ = s.write_all(answer.as_bytes()).await;
+            }
+        });
+        seen
+    }
+
+    #[tokio::test]
+    async fn focus_falls_back_to_the_hyprlang_dispatch_before_0_57() {
+        let dir = std::env::temp_dir().join(format!("at-hypr-old-{}", std::process::id()));
+        let seen = fake_request_socket(&dir, false).await;
+        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            [
+                "j/clients",
+                "dispatch hl.dsp.focus({ window = \"address:0xa1\" })",
+                "dispatch focuswindow address:0xa1",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_to_the_lua_dispatch_is_a_success_too() {
+        assert!(dispatch_ok(b"ok") && dispatch_ok(b"ok\n") && dispatch_ok(b""));
+        assert!(!dispatch_ok(b"invalid dispatcher"));
+        let dir = std::env::temp_dir().join(format!("at-hypr-empty-{}", std::process::id()));
+        let seen = fake_request_socket_with(&dir, true, "").await;
+        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        // No hyprlang dispatch follows a Lua one that worked.
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn focus_stops_at_the_lua_dispatch_when_it_works() {
+        let dir = std::env::temp_dir().join(format!("at-hypr-lua-{}", std::process::id()));
+        let seen = fake_request_socket(&dir, true).await;
+        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

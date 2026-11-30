@@ -23,7 +23,7 @@ mod web;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
-/// Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway (Wayland).
+/// Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri (Wayland).
 #[derive(Parser)]
 #[command(name = "arch-tracker", version, about)]
 struct Cli {
@@ -34,7 +34,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the tracker (normally started by systemd: arch-tracker.service).
-    Daemon,
+    Daemon {
+        /// Started by the session's autostart entry: does nothing on a systemd system, where the
+        /// user unit starts the tracker (some desktops run autostart entries themselves).
+        #[arg(long)]
+        autostart: bool,
+    },
     /// Show what is being tracked right now and which sources work.
     Status {
         /// Print raw JSON.
@@ -56,7 +61,7 @@ enum Cmd {
     Resume,
     /// Unpack the Brave extension and register the native-messaging host.
     Setup,
-    /// Check every data source and explain how to fix problems.
+    /// Check every data source and explain how to fix problems (exits 1 if anything needs fixing).
     Doctor,
     /// Open the dashboard in your browser, signed in (e.g. "open settings").
     Open {
@@ -119,8 +124,16 @@ fn main() {
     }
     if let Err(e) = real_main() {
         eprintln!("arch-tracker: {e:#}");
+        if e.downcast_ref::<daemon::AlreadyRunning>().is_some() {
+            std::process::exit(daemon::ALREADY_RUNNING_EXIT);
+        }
         std::process::exit(1);
     }
+}
+
+/// systemd is the init system (it starts the tracker through the user unit).
+fn systemd_runs_it() -> bool {
+    std::path::Path::new("/run/systemd/system").is_dir()
 }
 
 fn init_logging(daemon: bool) {
@@ -168,8 +181,18 @@ fn real_main() -> Result<()> {
         return native_host::run(&origin);
     }
     let cli = Cli::parse();
+    if !matches!(cli.cmd, Cmd::Daemon { .. }) {
+        // A command whose output goes into `| head` ends quietly when the reader stops, like
+        // other command-line tools (Rust ignores SIGPIPE, so the print would panic instead). The
+        // daemon keeps ignoring it: a closed socket must not end it.
+        // SAFETY: setting a signal's disposition to the default.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     match cli.cmd {
-        Cmd::Daemon => {
+        Cmd::Daemon { autostart } => {
+            if autostart && systemd_runs_it() {
+                return Ok(());
+            }
             init_logging(true);
             daemon::run()
         }
@@ -216,7 +239,11 @@ fn real_main() -> Result<()> {
             println!("Opening the dashboard…");
             web::auth::open_in_browser(url)
         }
-        Cmd::Doctor => block_on(doctor::run()),
+        Cmd::Doctor => block_on(doctor::run()).map(|clear| {
+            if !clear {
+                std::process::exit(1);
+            }
+        }),
         Cmd::Serve { db, port } => {
             init_logging(false);
             block_on(serve(db.unwrap_or_else(util::db_path), port))
@@ -427,9 +454,13 @@ fn print_status(v: &serde_json::Value) {
     let desktop = src("kwin/desktop")
         .and_then(|d| d.as_str())
         .unwrap_or("KDE Plasma");
-    let windows = if flag("/sources/kwin/ok") {
+    let windows = if src("kwin/supported").and_then(|s| s.as_bool()) == Some(false) {
+        format!("can't be read on {desktop} (see arch-tracker doctor)")
+    } else if flag("/sources/kwin/ok") {
         let n = num("/sources/kwin/windows").unwrap_or(0);
         format!("ok, {n} from {desktop}")
+    } else if flag("/sources/kwin/waiting") {
+        format!("none reported by {desktop} yet (see arch-tracker doctor if this stays)")
     } else if desktop == "KDE Plasma" {
         "not reporting windows (the tracker reloads its KWin script; see arch-tracker doctor)"
             .into()

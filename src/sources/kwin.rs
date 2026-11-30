@@ -274,6 +274,43 @@ pub async fn load_script(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// KWin's major version when it is older than 6 (the script needs Plasma 6): 0 until known.
+static OLD_KWIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// "needs Plasma 6" when KWin turned out older: the script's API is Plasma 6 only.
+pub fn version_problem() -> Option<String> {
+    let major = OLD_KWIN.load(std::sync::atomic::Ordering::Relaxed);
+    (major != 0).then(|| format!("needs Plasma 6 (this is KWin {major})"))
+}
+
+/// The major version in KWin's support information ("KWin version: 5.27.10"), if it has one.
+fn kwin_major(support_info: &str) -> Option<u32> {
+    let rest = support_info
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("KWin version:"))?;
+    rest.trim().split('.').next()?.parse().ok()
+}
+
+/// Asks KWin its version once the script has stayed silent, so that status and doctor can say
+/// why on Plasma 5. A KWin that does not answer is left alone.
+pub async fn probe_version(conn: &Connection) {
+    let reply = conn
+        .call_method(
+            Some("org.kde.KWin"),
+            "/KWin",
+            Some("org.kde.KWin"),
+            "supportInformation",
+            &(),
+        )
+        .await;
+    let Ok(reply) = reply else { return };
+    let Ok(text) = reply.body().deserialize::<String>() else {
+        return;
+    };
+    let major = kwin_major(&text).filter(|m| *m < 6).unwrap_or(0);
+    OLD_KWIN.store(major, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub async fn unload_script(conn: &Connection) {
     let _ = scripting(conn, "unloadScript", &(SCRIPT_NAME,)).await;
 }
@@ -322,6 +359,15 @@ fn activate_script(pids: &[u32], caption: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kwin_older_than_6_is_named_from_its_support_information() {
+        let info = "Version\n=======\nKWin version: 5.27.10\nQt Version: 5.15.12\n";
+        assert_eq!(kwin_major(info), Some(5));
+        assert_eq!(kwin_major("KWin version: 6.2.4"), Some(6));
+        assert_eq!(kwin_major("Qt Version: 6.7"), None);
+        assert_eq!(kwin_major("KWin version: git"), None);
+    }
 
     fn win(id: &str, x: i64, y: i64, w: i64, h: i64) -> Win {
         Win {

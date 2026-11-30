@@ -307,11 +307,18 @@ pub struct Tracker {
     /// Indices of the snapshot's visible windows (see visible_wins).
     kwin_vis: Vec<usize>,
     kwin_last: i64,
+    /// A window snapshot has arrived since the start (until then kwin_last is only a grace period:
+    /// an extension that is off, or a script that never runs, must not look healthy).
+    kwin_seen: bool,
     /// Next KWin script reload attempt while snapshots are missing, and the delay after it.
     kwin_retry_at: i64,
     kwin_backoff_ms: i64,
     /// The desktop the windows come from (the KWin script is reloaded only on Plasma).
     wm: crate::sources::wm::Wm,
+    /// Where the tracker's own events go (a lock screen's end is told through it).
+    events: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
+    /// A running lock screen that tells nobody else (hyprlock, swaylock…): its pid.
+    locker: Option<u32>,
     /// KWin's focused window and its caption, and when either last changed.
     focus_key: Option<(String, String)>,
     focus_changed_at: i64,
@@ -386,6 +393,11 @@ impl Tracker {
         self.wm = wm;
     }
 
+    /// Where the tracker's own events go.
+    pub fn set_events(&mut self, tx: tokio::sync::mpsc::UnboundedSender<Event>) {
+        self.events = Some(tx);
+    }
+
     fn build(store: Store, cfg: Config, shared: SharedRef, conn: Option<zbus::Connection>) -> Self {
         let now = now_ms();
         let paused = stored_pause(&store, now);
@@ -409,9 +421,12 @@ impl Tracker {
             kwin_vis: vec![],
             // Grace period: the first snapshot arrives right after the script loads.
             kwin_last: now,
+            kwin_seen: false,
             kwin_retry_at: 0,
             kwin_backoff_ms: KWIN_RETRY_MIN_MS,
             wm: crate::sources::wm::Wm::Kwin,
+            events: None,
+            locker: None,
             focus_key: None,
             focus_changed_at: 0,
             regrace: false,
@@ -495,6 +510,7 @@ impl Tracker {
                 self.kwin = Some(*snap);
                 self.update_visible();
                 self.kwin_last = now;
+                self.kwin_seen = true;
                 self.kwin_retry_at = 0;
                 self.kwin_backoff_ms = KWIN_RETRY_MIN_MS;
                 self.refresh_terminals(now, false, None).await;
@@ -543,6 +559,16 @@ impl Tracker {
                 if self.locked() != was {
                     tracing::info!("screen {}", if l { "locked" } else { "unlocked" });
                 }
+            }
+            Event::LockerStarted => {
+                if self.locker.is_none() && self.paused.is_none() && !self.suspended {
+                    self.look_for_locker(Some(&ProcTable::read()));
+                }
+            }
+            Event::LockerGone(pid) => {
+                let procs = (self.locker == Some(pid) && self.paused.is_none() && !self.suspended)
+                    .then(ProcTable::read);
+                self.locker_gone(pid, procs.as_ref());
             }
             Event::Sleep { going, done } => {
                 tracing::info!("{}", if going { "going to sleep" } else { "woke up" });
@@ -601,7 +627,45 @@ impl Tracker {
     }
 
     fn locked(&self) -> bool {
-        self.screensaver_locked || self.logind_locked
+        self.screensaver_locked || self.logind_locked || self.locker.is_some()
+    }
+
+    /// On desktops whose lock screens tell nobody (all but Plasma and GNOME), a running one is
+    /// the lock, from this tick until it ends (told at once by its pidfd).
+    fn look_for_locker(&mut self, procs: Option<&ProcTable>) {
+        use crate::sources::{locker, wm::Wm};
+        if self.locker.is_some() || matches!(self.wm, Wm::Kwin | Wm::Gnome) {
+            return;
+        }
+        let (Some(procs), Some(tx)) = (procs, &self.events) else {
+            return;
+        };
+        let Some((pid, name)) = locker::find(procs) else {
+            return;
+        };
+        match locker::watch(pid, tx.clone()) {
+            Ok(()) => {
+                let was = self.locked();
+                self.locker = Some(pid);
+                if !was {
+                    tracing::info!("screen locked ({name})");
+                }
+            }
+            Err(e) => tracing::debug!("lock screen {pid} not watched: {e:#}"),
+        }
+    }
+
+    /// The lock screen ended. Another one still running (two lock screens, or a new one already
+    /// started) keeps the screen locked: looked for at once, not on the next tick.
+    fn locker_gone(&mut self, pid: u32, procs: Option<&ProcTable>) {
+        if self.locker != Some(pid) {
+            return;
+        }
+        self.locker = None;
+        self.look_for_locker(procs);
+        if !self.locked() {
+            tracing::info!("screen unlocked");
+        }
     }
 
     /// When the tracker wants to be woken without an event (see on_deadline).
@@ -729,6 +793,7 @@ impl Tracker {
         }
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
         let procs = (self.paused.is_none() && !self.suspended).then(ProcTable::read);
+        self.look_for_locker(procs.as_ref());
         // Locked or away, what the windows show doesn't change anything: they aren't looked into.
         if !(self.locked() || self.input_idle) {
             self.refresh_terminals(now, true, procs.as_ref()).await;
@@ -777,6 +842,7 @@ impl Tracker {
                 if let Err(e) = kwin::load_script(&conn).await {
                     tracing::warn!("KWin script reload failed: {e:#}");
                 }
+                kwin::probe_version(&conn).await;
             });
         }
         self.reconcile(now);
@@ -1788,9 +1854,12 @@ impl Tracker {
             }).collect::<Vec<_>>(),
             "open_spans": self.ledger.open_count(),
             "sources": {
-                "kwin": {"ok": now - self.kwin_last <= KWIN_STALE_MS, "last_ms": self.kwin_last,
+                "kwin": {"ok": self.kwin_seen && now - self.kwin_last <= KWIN_STALE_MS,
+                         "waiting": !self.kwin_seen && now - self.kwin_last <= KWIN_STALE_MS,
+                         "last_ms": self.kwin_last,
                          "windows": self.kwin.as_ref().map(|k| k.windows.len()).unwrap_or(0),
-                         "desktop": self.wm.name()},
+                         "desktop": self.wm.name(), "supported": self.wm.supported(),
+                         "x11": crate::sources::wm::x11(), "error": kwin::version_problem()},
                 "idle": {"ok": self.idle_version > 0, "protocol_version": self.idle_version, "error": self.idle_error},
                 "logind": {"ok": self.sys_conn.is_some()},
                 "browser_extension": self.ext.values().map(|c| json!({"browser_pid": c.pid,
@@ -1993,8 +2062,13 @@ mod tests {
         assert!(!t.input_idle && !t.session_idle);
         t.flush(now_ms() + 1_000);
         let idle = kinds_in_db(&t, Kind::InputIdle);
-        assert_eq!(idle.len(), 1);
-        assert!(idle[0].1 <= now_ms(), "the idle span was closed");
+        // One span (two when it crosses local midnight, where spans are cut).
+        assert!(!idle.is_empty() && idle.len() <= 2, "{idle:?}");
+        assert!(idle.windows(2).all(|w| w[0].1 == w[1].0), "{idle:?}");
+        assert!(
+            idle[idle.len() - 1].1 <= now_ms(),
+            "the idle span was closed"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2012,12 +2086,105 @@ mod tests {
         t.reconcile(at + 1_000);
         t.flush(at + 60_000);
         let idle = kinds_in_db(&t, Kind::InputIdle);
-        assert_eq!(idle.len(), 2, "{idle:?}");
+        // Spans are cut at local midnight too, so the run of spans is checked, not their count.
+        assert!(idle.windows(2).all(|w| w[0].1 == w[1].0), "{idle:?}");
+        assert!(
+            idle.iter().any(|s| s.0 == at + 1_000),
+            "began again: {idle:?}"
+        );
+        assert!(
+            idle.iter().any(|s| s.1 == at + 1_000),
+            "ended at the jump: {idle:?}"
+        );
         assert_eq!(
-            idle[1],
-            (at + 1_000, at + 60_000),
+            idle.last().map(|s| s.1),
+            Some(at + 60_000),
             "the gap goes on after the jump"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lock_screen_process_locks_until_it_ends() {
+        use crate::sources::terminal::procfs::Stat;
+        let mut t = test_tracker();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set_events(tx);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let procs = ProcTable::from_procs(vec![Stat {
+            pid: child.id(),
+            comm: "swaylock".into(),
+            ppid: 1,
+            tty_nr: 0,
+            tpgid: -1,
+            utime: 0,
+            stime: 0,
+            cutime: 0,
+            cstime: 0,
+            start: 0,
+        }]);
+        // Plasma says so itself: a lock screen process isn't looked for there.
+        t.look_for_locker(Some(&procs));
+        assert!(!t.locked());
+        t.set_wm(crate::sources::wm::Wm::Sway(std::path::PathBuf::from(
+            "/nonexistent",
+        )));
+        t.look_for_locker(Some(&procs));
+        assert!(t.locked());
+        // Another process ending changes nothing.
+        t.handle(Event::LockerGone(child.id() + 1)).await;
+        assert!(t.locked());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("told in time")
+            .unwrap();
+        t.handle(ev).await;
+        assert!(!t.locked(), "unlocked the moment it ended");
+    }
+
+    #[tokio::test]
+    async fn a_second_lock_screen_keeps_the_screen_locked_when_the_first_ends() {
+        use crate::sources::terminal::procfs::Stat;
+        let stat = |pid: u32| Stat {
+            pid,
+            comm: "hyprlock".into(),
+            ppid: 1,
+            tty_nr: 0,
+            tpgid: -1,
+            utime: 0,
+            stime: 0,
+            cutime: 0,
+            cstime: 0,
+            start: 0,
+        };
+        let mut t = test_tracker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set_events(tx);
+        t.set_wm(crate::sources::wm::Wm::Hyprland(std::path::PathBuf::from(
+            "/nonexistent",
+        )));
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let (mut a, mut b) = (spawn(), spawn());
+        t.look_for_locker(Some(&ProcTable::from_procs(vec![stat(a.id())])));
+        assert!(t.locked());
+        a.kill().unwrap();
+        a.wait().unwrap();
+        // The first ends while the second still runs: still locked, now on the second.
+        t.locker_gone(a.id(), Some(&ProcTable::from_procs(vec![stat(b.id())])));
+        assert!(t.locked());
+        b.kill().unwrap();
+        b.wait().unwrap();
+        t.locker_gone(b.id(), Some(&ProcTable::from_procs(vec![])));
+        assert!(!t.locked());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2112,6 +2279,17 @@ mod tests {
         assert!(t.status_json(0)["config_error"].is_null());
         t.handle(Event::ConfigError("again".into())).await;
         assert_eq!(t.status_json(0)["config_error"], "again");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_are_not_ok_before_the_first_snapshot() {
+        let t = test_tracker();
+        let s = t.status_json(t.kwin_last);
+        assert_eq!(
+            s["sources"]["kwin"]["ok"], false,
+            "an extension that is off is not healthy"
+        );
+        assert_eq!(s["sources"]["kwin"]["waiting"], true);
     }
 
     #[tokio::test(flavor = "current_thread")]

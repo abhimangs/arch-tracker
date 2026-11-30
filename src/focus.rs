@@ -1,6 +1,6 @@
 //! Brings an AI agent's terminal forward (a click on its notice or on the Claude overlay): the
 //! tmux pane it runs in, the kitty tab and pane or the Ghostty tab, and the desktop window that
-//! shows them (through KWin, Hyprland, Sway or the GNOME extension).
+//! shows them (through KWin, Hyprland, Sway, niri or the GNOME extension).
 
 use crate::sources::terminal::{kitty, procfs, tmux};
 use anyhow::{Result, bail};
@@ -58,7 +58,9 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
             crate::sources::hyprland::focus(&dir, &chain, caption.as_deref()).await
         }
         Wm::Sway(sock) => crate::sources::sway::focus(&sock, &chain, caption.as_deref()).await,
+        Wm::Niri(sock) => crate::sources::niri::focus(&sock, &chain, caption.as_deref()).await,
         Wm::Gnome => crate::sources::gnome::activate(conn, &chain, caption.as_deref()).await,
+        Wm::Unsupported(name) => anyhow::bail!("windows can't be brought forward on {name}"),
     }
 }
 

@@ -8,13 +8,10 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build and publish
+  version:
+    name: Check the version
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
     steps:
-      - name: Install build tools
-        run: pacman -Syu --noconfirm --needed git rust sqlite hicolor-icon-theme github-cli
       - uses: actions/checkout@v7
       - name: Check that versions match the tag
         run: |
@@ -22,16 +19,57 @@ jobs:
           grep -q "^version = \"$v\"" Cargo.toml || { echo "Cargo.toml version is not $v"; exit 1; }
           grep -q "^pkgver=$v$" packaging/PKGBUILD || { echo "PKGBUILD pkgver is not $v"; exit 1; }
           grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+
+  build:
+    name: Build for ${{ matrix.arch }}
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: archlinux:base-devel
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: menci/archlinuxarm:base-devel
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    steps:
+      - name: Set up the Arch Linux ARM keyring
+        if: matrix.arch == 'aarch64'
+        run: pacman-key --init && pacman-key --populate archlinuxarm
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed git rust sqlite hicolor-icon-theme sudo
+      - uses: actions/checkout@v7
       - name: Build with makepkg
         run: |
           useradd -m builder
           chown -R builder: "$GITHUB_WORKSPACE"
           sudo -u builder bash -c 'cd packaging && makepkg --noconfirm --cleanbuild'
-      - name: Assemble release files
+      - name: Assemble the release files
         run: |
           v="${GITHUB_REF_NAME#v}"
           scripts/dist.sh "$v" packaging/src/target/release/arch-tracker dist
           cp packaging/*.pkg.tar.zst dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums of every file
+        run: |
           cd dist && sha256sum ./*.tar.gz ./*.pkg.tar.zst > SHA256SUMS && cat SHA256SUMS
       - name: Release notes from CHANGELOG.md
         run: |
@@ -43,7 +81,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.pkg.tar.zst dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "arch-tracker $GITHUB_REF_NAME" --notes-file notes.md

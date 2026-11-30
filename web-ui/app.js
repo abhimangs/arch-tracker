@@ -221,7 +221,7 @@
   }
 
   const errorHtml = (e) =>
-    `<p class="empty">Couldn't load this page: ${esc(e.message)}. Check that the tracker is running (systemctl --user status arch-tracker), then reload.</p>`;
+    `<p class="empty">Couldn't load this page: ${esc(e.message)}. Check that the tracker is running (systemctl --user status arch-tracker, or without systemd: arch-tracker daemon), then reload.</p>`;
 
   function head(title, meta = "", actions = "") {
     return `<div class="page-head"><div class="titles"><h1>${title}</h1>${meta ? `<span class="meta">${meta}</span>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
@@ -612,7 +612,7 @@
     const health = `<dl class="facts">
       <dt>Memory</dt><dd>${u.rss_bytes ? `${(u.rss_bytes / 1048576).toFixed(1)} MB` : "…"}</dd>
       <dt>CPU</dt><dd>${u.cpu_percent != null ? `${u.cpu_percent.toFixed(1)}% of one core` : "…"}</dd>
-      <dt>Windows</dt><dd>${src.kwin ? `${plural(src.kwin.windows, "window")} seen, ${src.kwin.ok ? "up to date" : "out of date"}` : "unknown"}</dd>
+      <dt>Windows</dt><dd>${src.kwin ? `${plural(src.kwin.windows, "window")} seen, ${src.kwin.ok ? "up to date" : src.kwin.waiting ? "none reported yet" : "out of date"}` : "unknown"}</dd>
       <dt>Idle detection</dt><dd>${src.idle && src.idle.ok ? "working" : esc((src.idle && src.idle.error) || "not available")}</dd>
       <dt>Lock and sleep</dt><dd>${src.logind && src.logind.ok ? "working" : "not available"}</dd>
       <dt>Started</dt><dd>${s.started_ms ? esc(hm(s.started_ms)) : "–"}</dd>
@@ -3103,13 +3103,21 @@
     if (s.sources.idle && !s.sources.idle.ok) {
       out.push(`<div class="notice"><p>Idle detection isn't working, so idle time is being counted. ${esc(s.sources.idle.error || "")}</p></div>`);
     }
-    if (s.sources.kwin && !s.sources.kwin.ok) {
-      const desk = s.sources.kwin.desktop || "KDE Plasma";
-      const fix = {
-        "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker.",
-        GNOME: "Check that the arch-tracker GNOME Shell extension is on (gnome-extensions enable arch-tracker@archtracker.dev), then log out and back in.",
-      }[desk] || "The tracker keeps reconnecting; arch-tracker doctor says what it needs.";
-      out.push(`<div class="notice"><p>${esc(desk === "KDE Plasma" ? "KWin" : desk)} hasn't reported windows for a few minutes. ${esc(fix)}</p></div>`);
+    if (s.sources.kwin && !s.sources.kwin.ok && !s.sources.kwin.waiting) {
+      const k = s.sources.kwin;
+      const desk = k.desktop || "KDE Plasma";
+      if (k.supported === false) {
+        // Xfce, Cinnamon, COSMIC, an X11 session...: no source of windows to wait for.
+        out.push(`<div class="notice"><p>Windows can't be read on ${esc(desk)}, so apps and window titles aren't tracked. Idle time, media, terminals and agents still are. arch-tracker reads windows on KDE Plasma, GNOME, Hyprland, Sway and niri.</p></div>`);
+      } else {
+        const fix = k.error
+          ? `arch-tracker ${k.error}.`
+          : {
+              "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker (without systemd: stop the daemon, then run arch-tracker daemon).",
+              GNOME: "Check that the arch-tracker GNOME Shell extension is on (gnome-extensions enable arch-tracker@archtracker.dev), then log out and back in.",
+            }[desk] || "The tracker keeps reconnecting; arch-tracker doctor says what it needs.";
+        out.push(`<div class="notice"><p>${esc(desk === "KDE Plasma" ? "KWin" : desk)} hasn't reported windows for a few minutes. ${esc(fix)}</p></div>`);
+      }
     }
     for (const w of limitWarnings()) {
       out.push(

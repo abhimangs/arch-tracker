@@ -74,7 +74,8 @@ pub fn run(date: Option<String>, json: bool) -> Result<()> {
     let db = crate::util::db_path();
     if !db.exists() {
         bail!(
-            "nothing recorded yet: start the tracker with systemctl --user enable --now arch-tracker"
+            "nothing recorded yet: start the tracker with {}",
+            crate::doctor::start_command()
         );
     }
     let conn = crate::store::open_readonly(&db)?;

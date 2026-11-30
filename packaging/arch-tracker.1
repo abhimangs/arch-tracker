@@ -1,6 +1,6 @@
 .TH ARCH-TRACKER 1 "2026-11-23" "arch-tracker" "User Commands"
 .SH NAME
-arch-tracker \- local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland and Sway on Wayland
+arch-tracker \- local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland
 .SH SYNOPSIS
 .B arch-tracker
 .I command
@@ -65,7 +65,7 @@ It follows the status Claude Code keeps for each session in
 nothing has to be installed.
 .TP
 .B doctor
-Check every data source and explain how to fix problems.
+Check every data source and explain how to fix problems. Exits 1 when it printed any FIX line, else 0.
 .TP
 .BR serve " [" \-\-db " \fIfile\fR] [" \-\-port " \fIport\fR]"
 Read-only dashboard for a database (for example a copy from another computer).

@@ -28,8 +28,13 @@ pub async fn call<T: Serialize>(req: &T) -> Result<serde_json::Value> {
     let path = util::control_socket();
     let stream = UnixStream::connect(&path).await.with_context(|| {
         format!(
-            "connecting to {} (is the daemon running? try: systemctl --user status arch-tracker)",
-            path.display()
+            "connecting to {} (is the daemon running? {})",
+            path.display(),
+            if crate::doctor::has_systemd() {
+                "try: systemctl --user status arch-tracker"
+            } else {
+                "start it from your session: arch-tracker daemon"
+            }
         )
     })?;
     let (r, mut w) = stream.into_split();

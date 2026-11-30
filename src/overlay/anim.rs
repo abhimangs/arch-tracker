@@ -1086,8 +1086,57 @@ impl Doc {
         })
     }
 
+    /// When the picture has settled and how it repeats from then on: (ms until the last
+    /// animation that ends has ended and the endless ones have all started, their common cycle in
+    /// ms; 1 when nothing endless moves, the picture then stands still). None when the cycle is
+    /// longer than `cap`.
+    pub fn steady(&self, cap: u64) -> Option<(u64, u64)> {
+        self.steady_of(0..self.nodes.len(), cap)
+    }
+
+    /// How many pictures (top-level shapes and groups) it is made of, bottom first.
+    pub fn parts(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// `steady` of only some of its parts (a range of them, bottom first).
+    pub fn steady_of(&self, parts: std::ops::Range<usize>, cap: u64) -> Option<(u64, u64)> {
+        fn gcd(a: u64, b: u64) -> u64 {
+            if b == 0 { a } else { gcd(b, a % b) }
+        }
+        let mut p = 1u64;
+        let mut settle = 0.0f32;
+        let mut ok = true;
+        visit(self.nodes.get(parts)?, &mut |n| {
+            for a in &n.anims {
+                if !self.keyframes.contains_key(&a.name) {
+                    continue;
+                }
+                if a.dur <= 0.0 {
+                    settle = settle.max(a.delay);
+                    continue;
+                }
+                if !a.iters.is_infinite() {
+                    let end = a.delay + a.dur * a.iters;
+                    settle = settle.max(if end.is_nan() { a.delay } else { end });
+                    continue;
+                }
+                settle = settle.max(a.delay);
+                let c = a.cycle_ms().max(1);
+                // Saturating: past the cap the length no longer matters, and it must not wrap.
+                p = (p / gcd(p, c)).saturating_mul(c);
+                if p > cap {
+                    ok = false;
+                }
+            }
+        });
+        let settle = (settle.max(0.0) * 1000.0).round().min(u64::MAX as f32) as u64;
+        ok.then_some((settle, p))
+    }
+
     /// The animations' common cycle in ms (when they all repeat), or None when some never
     /// repeat or the cycle is longer than `cap`.
+    #[cfg(test)]
     pub fn period_ms(&self, cap: u64) -> Option<u64> {
         fn gcd(a: u64, b: u64) -> u64 {
             if b == 0 { a } else { gcd(b, a % b) }
@@ -1106,7 +1155,8 @@ impl Doc {
                 }
                 any = true;
                 let c = a.cycle_ms().max(1);
-                p = p / gcd(p, c) * c;
+                // Saturating: past the cap the length no longer matters, and it must not wrap.
+                p = (p / gcd(p, c)).saturating_mul(c);
                 if p > cap {
                     ok = false;
                 }
@@ -1249,6 +1299,25 @@ impl Doc {
         };
         target.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
         s.layers.push(layer);
+    }
+
+    /// Draws only some of its parts (a range of them, bottom first) at `t_ms`, as `draw` does at
+    /// full opacity: the picture is those parts drawn one range after the other, in order.
+    pub fn draw_parts(
+        &self,
+        parts: std::ops::Range<usize>,
+        t_ms: f64,
+        target: &mut PixmapMut,
+        area: Area,
+        crisp: bool,
+        s: &mut Scratch,
+    ) {
+        let (w, h) = (target.width() as f32, target.height() as f32);
+        let ts = Transform::from_scale(w / area.w, h / area.h).pre_translate(-area.x, -area.y);
+        let t = (t_ms / 1000.0) as f32;
+        for n in self.nodes.get(parts).unwrap_or_default() {
+            self.draw_node(n, t, ts, Ctx::default(), target, crisp, s, 0);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2336,6 +2405,44 @@ mod tests {
         assert!((225..=235).contains(&a), "{a}");
         // The used pixel moved down with bob too, after its x/y offset.
         assert_eq!(px(&p, 105, 25)[3], 255);
+    }
+
+    #[test]
+    fn a_picture_settles_when_its_animations_that_end_have_ended() {
+        let svg = |style: &str, body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><style>{style}
+                @keyframes fade {{ 0% {{ opacity: 0; }} 100% {{ opacity: 1; }} }}</style></defs>{body}</svg>"##
+            )
+        };
+        // The endless ones repeat from the last delay on; DEMO: bob 1 s, blink 0.5 s alternating.
+        let d = Doc::parse(DEMO).unwrap();
+        assert_eq!(d.steady(10_000), Some((250, 1000)));
+        // A finite one (1 s, twice, after 0.5 s) settles at 2.5 s; the endless one cycles on.
+        let d = Doc::parse(&svg(
+            ".a { animation: fade 1s 0.5s 2 forwards } .b { animation: fade 0.4s infinite }",
+            r#"<rect class="a" width="2" height="2"/><rect class="b" x="4" width="2" height="2"/>"#,
+        ))
+        .unwrap();
+        assert_eq!(d.steady(10_000), Some((2500, 400)));
+        // Only finite ones: it stands still once they end.
+        let d = Doc::parse(&svg(
+            ".a { animation: fade 1s 2 forwards }",
+            r#"<rect class="a" width="2" height="2"/>"#,
+        ))
+        .unwrap();
+        assert_eq!(d.steady(10_000), Some((2000, 1)));
+        // Nothing moves: always the same.
+        let d = Doc::parse(&svg("", r#"<rect width="2" height="2"/>"#)).unwrap();
+        assert_eq!(d.steady(10_000), Some((0, 1)));
+        // Cycles that only meet after a long time (7 s and 11 s: 77 s) are no loop.
+        let d = Doc::parse(&svg(
+            ".a { animation: fade 7s infinite } .b { animation: fade 11s infinite }",
+            r#"<rect class="a" width="2" height="2"/><rect class="b" x="4" width="2" height="2"/>"#,
+        ))
+        .unwrap();
+        assert_eq!(d.steady(30_000), None);
+        assert_eq!(d.steady(100_000), Some((0, 77_000)));
     }
 
     #[test]

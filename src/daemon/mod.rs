@@ -9,7 +9,7 @@ use crate::sources::wm::Wm;
 use crate::sources::{browser, idle, kwin, media, session};
 use crate::store::Store;
 use crate::util;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,6 +35,10 @@ pub enum Event {
     },
     IdleUnavailable(String),
     Locked(bool),
+    /// A lock screen that tells nobody else (hyprlock, swaylock…) ended: see sources::locker.
+    LockerGone(u32),
+    /// A lock screen program was just run: look for it now.
+    LockerStarted,
     Sleep {
         going: bool,
         done: Option<oneshot::Sender<()>>,
@@ -129,7 +133,7 @@ async fn run_async() -> Result<()> {
     }
 
     // Windows: the KWin script and the GNOME Shell extension push snapshots to this D-Bus
-    // service; Hyprland and Sway are read over their own sockets.
+    // service; Hyprland, Sway and niri are read over their own sockets.
     let wm = crate::sources::wm::detect();
     tracing::info!("windows from {}", wm.name());
     let conn = zbus::connection::Builder::session()
@@ -147,14 +151,28 @@ async fn run_async() -> Result<()> {
         }
         Wm::Hyprland(dir) => crate::sources::hyprland::spawn(dir.clone(), tx.clone()),
         Wm::Sway(sock) => crate::sources::sway::spawn(sock.clone(), tx.clone()),
+        Wm::Niri(sock) => crate::sources::niri::spawn(sock.clone(), tx.clone()),
         Wm::Gnome => {}
+        Wm::Unsupported(name) => tracing::warn!(
+            "windows can't be read on {name}: arch-tracker reads them on {}; idle time, media, \
+             terminals and agents still work",
+            crate::sources::wm::SUPPORTED
+        ),
     }
 
-    if wm == Wm::Gnome {
-        idle::spawn_mutter(conn.clone(), tx.clone());
-    } else {
-        idle::spawn(tx.clone());
+    // Plasma and GNOME say themselves when they lock; elsewhere a lock screen is seen as it starts.
+    if !matches!(wm, Wm::Kwin | Wm::Gnome) {
+        match crate::sources::locker::watch_starts(tx.clone()) {
+            Ok(n) => tracing::debug!("watching {n} lock screen programs"),
+            Err(e) => tracing::warn!("lock screens are seen at the next look only: {e:#}"),
+        }
     }
+
+    idle::start(
+        idle::backend(wm == Wm::Gnome, crate::sources::wm::x11()),
+        &conn,
+        tx.clone(),
+    );
     session::spawn(conn.clone(), tx.clone()).await;
     media::spawn(conn.clone(), tx.clone()).await;
 
@@ -193,6 +211,7 @@ async fn run_async() -> Result<()> {
 
     let mut tracker = Tracker::new(store, cfg.clone(), shared.clone(), conn.clone());
     tracker.set_wm(wm.clone());
+    tracker.set_events(tx.clone());
     tracker.set_config_error(cfg_error);
     tracker.start();
 
@@ -201,6 +220,15 @@ async fn run_async() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let mut hup = signal(SignalKind::hangup())?;
+    // Without systemd nothing stops a daemon that the session's autostart or the compositor
+    // started: it ends with its session instead (a signal still ends it everywhere).
+    // A unit systemd started is stopped with the session already: no guess about its end there.
+    let gone = session_gone(
+        conn.clone(),
+        wayland_socket(),
+        std::env::var_os("INVOCATION_ID").is_some(),
+    );
+    tokio::pin!(gone);
 
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     tracing::info!("arch-tracker daemon started");
@@ -257,6 +285,10 @@ async fn run_async() -> Result<()> {
             }
             _ = term.recv() => break,
             _ = int.recv() => break,
+            why = &mut gone => {
+                tracing::info!("the session ended ({why}): stopping");
+                break;
+            }
         }
     }
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
@@ -417,6 +449,88 @@ async fn serve_dashboard(web: &std::sync::Arc<crate::web::Web>, port: u16) {
     }
 }
 
+/// Resolves once the session the daemon started in has ended: its session bus connection closed,
+/// or the Wayland display it started on went away. A copy left running after a logout would hold
+/// the daemon lock (the next login's copy exits ALREADY_RUNNING_EXIT) with a bus that is gone.
+/// Under systemd the unit is stopped with the session first; the exit status is 0, which
+/// Restart=on-failure does not restart.
+async fn session_gone(
+    conn: zbus::Connection,
+    wayland: Option<std::path::PathBuf>,
+    under_systemd: bool,
+) -> &'static str {
+    if under_systemd {
+        return std::future::pending().await;
+    }
+    tokio::select! {
+        _ = conn.closed() => "the session bus closed",
+        _ = wayland_gone(wayland) => "its Wayland display went away",
+    }
+}
+
+/// The socket of the Wayland display this process was started on: WAYLAND_DISPLAY, a name in
+/// XDG_RUNTIME_DIR or a path. None in an X11 session or before the session exported it.
+fn wayland_socket() -> Option<std::path::PathBuf> {
+    let name = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty())?;
+    let p = std::path::PathBuf::from(name);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        crate::sources::wm::runtime_dir().join(p)
+    })
+}
+
+/// How long to wait before trying the display again after it closed the connection.
+const WAYLAND_RECONNECT: Duration = Duration::from_millis(500);
+/// How many times in a row the display must be gone before the session counts as ended.
+const WAYLAND_GONE_TRIES: u32 = 3;
+
+/// Resolves when the Wayland display at `sock` has gone: a client connection that asks for
+/// nothing (so the compositor sends nothing) is read until it ends, which costs no wakeups while
+/// the compositor runs. A display that still takes a connection then is the same session (KWin's
+/// wrapper keeps the socket while KWin restarts after a crash), and is watched again. Never
+/// resolves without a display to watch.
+async fn wayland_gone(sock: Option<std::path::PathBuf>) {
+    use tokio::io::AsyncReadExt;
+    let Some(sock) = sock else {
+        return std::future::pending().await;
+    };
+    let Ok(mut conn) = tokio::net::UnixStream::connect(&sock).await else {
+        tracing::debug!("no Wayland display at {} to end with", sock.display());
+        return std::future::pending().await;
+    };
+    let mut buf = [0u8; 256];
+    loop {
+        if matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
+            continue;
+        }
+        // Gone only when the socket is gone or nobody listens on it, a few times over: a full
+        // backlog while a compositor restarts (EAGAIN) or out of descriptors is not an end.
+        let mut tries = 0;
+        conn = loop {
+            tokio::time::sleep(WAYLAND_RECONNECT).await;
+            match tokio::net::UnixStream::connect(&sock).await {
+                Ok(c) => {
+                    tracing::info!("the Wayland display closed its connection but is still there");
+                    break c;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tries += 1;
+                    if tries >= WAYLAND_GONE_TRIES {
+                        return;
+                    }
+                }
+                Err(e) => tracing::debug!("the Wayland display can't be reached now: {e}"),
+            }
+        };
+    }
+}
+
 async fn sleep_until_opt(t: Option<tokio::time::Instant>) {
     match t {
         Some(t) => tokio::time::sleep_until(t).await,
@@ -492,6 +606,22 @@ fn set_mode_700(p: &std::path::Path) {
     let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
 }
 
+/// The daemon lock is held by another copy. The process exits with ALREADY_RUNNING_EXIT, which the
+/// systemd unit does not restart (an autostart entry and the unit can both start the daemon).
+#[derive(Debug)]
+pub struct AlreadyRunning;
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another arch-tracker daemon is already running")
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// EX_TEMPFAIL; packaging/arch-tracker.service has it in RestartPreventExitStatus.
+pub const ALREADY_RUNNING_EXIT: i32 = 75;
+
 /// One daemon per user: an flock held for the daemon's lifetime.
 fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new()
@@ -501,7 +631,68 @@ fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File> {
         .open(path)?;
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
-        bail!("another arch-tracker daemon is already running");
+        return Err(AlreadyRunning.into());
     }
     Ok(f)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_daemon_ends_with_its_wayland_display() {
+        use std::time::Duration;
+        use tokio::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("at-wl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("wayland-9");
+        const SOON: Duration = Duration::from_secs(3);
+        use tokio::time::timeout;
+        // Nothing to watch (an X11 session, no display yet): never ends.
+        let none = tokio::spawn(wayland_gone(None));
+        let missing = tokio::spawn(wayland_gone(Some(sock.clone())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let display = UnixListener::bind(&sock).unwrap();
+        let watch = tokio::spawn(wayland_gone(Some(sock.clone())));
+        let (first, _) = timeout(SOON, display.accept()).await.unwrap().unwrap();
+        // The compositor restarts behind the same socket (KWin's wrapper): watched again.
+        drop(first);
+        let (second, _) = timeout(SOON, display.accept()).await.unwrap().unwrap();
+        assert!(!watch.is_finished());
+        // The session ends: the display goes and its socket file with it.
+        drop(display);
+        std::fs::remove_file(&sock).unwrap();
+        drop(second);
+        timeout(SOON, watch)
+            .await
+            .expect("ends once the display has gone")
+            .unwrap();
+        // A crashed compositor leaves its socket file behind: nobody listens on it.
+        let display = UnixListener::bind(&sock).unwrap();
+        let watch = tokio::spawn(wayland_gone(Some(sock.clone())));
+        let (conn, _) = timeout(SOON, display.accept()).await.unwrap().unwrap();
+        drop(display);
+        drop(conn);
+        timeout(SOON, watch)
+            .await
+            .expect("a socket file nobody listens on is gone")
+            .unwrap();
+        assert!(!none.is_finished() && !missing.is_finished());
+        none.abort();
+        missing.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_daemon_gets_the_already_running_error() {
+        let p = std::env::temp_dir().join(format!("at-lock-{}.lock", std::process::id()));
+        let first = acquire_lock(&p).unwrap();
+        let second = acquire_lock(&p).unwrap_err();
+        assert!(second.downcast_ref::<AlreadyRunning>().is_some());
+        drop(first);
+        assert!(acquire_lock(&p).is_ok());
+        let _ = std::fs::remove_file(&p);
+    }
 }

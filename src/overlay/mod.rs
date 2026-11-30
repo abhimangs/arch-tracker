@@ -37,8 +37,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use window::{Place, UiEvent, Window};
 
-/// A turn that ends while you are looking at its tab celebrates this long, then sleeps.
-const SEEN_DONE: Duration = Duration::from_millis(2500);
+/// A turn that ends while its tab is in front celebrates this long, then sleeps if the tab is
+/// still in front. Long enough to be noticed: a tab in front is not always the one you watch (a
+/// second screen, another window beside it), and 2.5 s went by before anyone saw him.
+const SEEN_DONE: Duration = Duration::from_secs(10);
+/// How long without keyboard or mouse before the compositor says you paused (and, at the next
+/// input, that you are back): it tells whether you used the computer after a turn finished. Once
+/// per pause, never per key. Shorter than SEEN_DONE, so input during the celebration is always
+/// known by its end.
+pub const INPUT_PAUSE_MS: u32 = 5_000;
+const _: () = assert!((INPUT_PAUSE_MS as u128) < SEEN_DONE.as_millis());
 /// The longest the compositor's events wait for the next frame while the pointer is elsewhere
 /// (how late a pointer coming onto Clawd can be noticed).
 const BATCH_MAX: Duration = Duration::from_millis(250);
@@ -47,9 +55,12 @@ const LIST_LINGER: Duration = Duration::from_millis(350);
 /// While the pointer is on the overlay, its events are read at most this often: a burst of
 /// motion costs one wake-up, not one per event.
 const POINTER_BATCH: Duration = Duration::from_millis(30);
-/// The share of one core the overlay's thread may use (a fifth of a percent): beyond it, frames
-/// come less often until it is back under. With the tracker, the app stays under half a percent.
-const BUDGET: f64 = 0.002;
+/// The share of one core the overlay's thread may use (0.4 %: the whole app may use 0.5 %): beyond
+/// it, frames are skipped (every second, third... one, never below MIN_FPS) until it is back under.
+const BUDGET: f64 = 0.004;
+/// While Clawd moves, he is drawn at least this often (or at the frame rate in the settings, if
+/// that is lower): the governor never goes below it, even over BUDGET.
+pub const MIN_FPS: u32 = 10;
 /// How often the governor looks at what the thread used.
 const BUDGET_WINDOW: Duration = Duration::from_secs(2);
 /// A turn's end is looked at again this long after, for the usage limit's note.
@@ -121,6 +132,42 @@ pub enum Cmd {
     },
     /// Codex processes the tracker sees: (pid, busy).
     Codex(Vec<(u32, bool)>),
+    /// Keyboard and mouse, from the idle source (None: it has nothing to say).
+    Input(Option<Input>),
+}
+
+/// Keyboard and mouse as the compositor tells them: `active` false once INPUT_PAUSE_MS went by
+/// without any (`at`: when it said so, ms), true again at the next input (`at`: that input).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Input {
+    pub active: bool,
+    pub at: i64,
+}
+
+impl Input {
+    /// The latest moment you are known to have used the keyboard or mouse, as of `now` (ms).
+    fn last(&self, now: i64) -> i64 {
+        let pause = INPUT_PAUSE_MS as i64;
+        if self.active {
+            self.at.max(now - pause)
+        } else {
+            self.at - pause
+        }
+    }
+}
+
+/// What the idle source last said, and the overlay to tell (once it runs).
+static INPUT: std::sync::Mutex<(Option<Input>, Option<Handle>)> =
+    std::sync::Mutex::new((None, None));
+
+/// The idle source's word on keyboard and mouse: straight to the overlay's thread, nothing in
+/// between (it fires once per pause and once at the input after it).
+pub fn input(i: Option<Input>) {
+    let Ok(mut g) = INPUT.lock() else { return };
+    g.0 = i;
+    if let Some(h) = &g.1 {
+        h.send(Cmd::Input(i));
+    }
 }
 
 /// What the overlay tells the daemon.
@@ -195,6 +242,10 @@ pub struct Saved {
 }
 
 pub fn saved_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = scratch() {
+        return d.join("overlay.json");
+    }
     crate::util::data_dir().join("overlay.json")
 }
 
@@ -218,9 +269,24 @@ fn store_saved(s: &Saved) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own folder, in place of the real data and Claude folders (set per test thread).
+    static SCRATCH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn scratch() -> Option<PathBuf> {
+    SCRATCH.with(|s| s.borrow().clone())
+}
+
 /// Where Claude Code keeps its sessions' status: $CLAUDE_CONFIG_DIR/sessions, ~/.claude/sessions
 /// and $XDG_CONFIG_HOME/claude/sessions (those that exist).
 pub fn session_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = scratch() {
+        return vec![d.join("sessions")];
+    }
     let mut dirs = vec![];
     if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(d).join("sessions"));
@@ -229,6 +295,17 @@ pub fn session_dirs() -> Vec<PathBuf> {
     dirs.push(crate::util::xdg("XDG_CONFIG_HOME", ".config").join("claude/sessions"));
     dirs.dedup();
     dirs
+}
+
+/// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
+/// 10 s, 1 min, and 5 min from the fourth on.
+fn restart_wait(n: usize) -> Duration {
+    Duration::from_secs(match n {
+        0 | 1 => 2,
+        2 => 10,
+        3 => 60,
+        _ => 300,
+    })
 }
 
 pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
@@ -240,11 +317,41 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
         tx,
         wake: wake.clone(),
     };
+    // The idle source tells this overlay from now on (and what it said before it ran).
+    if let Ok(mut g) = INPUT.lock() {
+        g.1 = Some(h.clone());
+        if g.0.is_some() {
+            h.send(Cmd::Input(g.0));
+        }
+    }
     let _ = std::thread::Builder::new()
         .name("claude-overlay".into())
         .spawn(move || {
-            let mut rt = Runtime::new(settings, out);
-            rt.run(rx, wake.as_raw_fd());
+            let mut rt = Runtime::new(settings, out.clone());
+            // A fault in drawing must not leave Clawd gone until the daemon restarts: he starts
+            // over with the settings and what the tracker last said, waiting longer each time
+            // it happens again soon (so a fault that repeats can't keep a core busy), but never
+            // giving up.
+            let mut faults: Vec<Instant> = Vec::new();
+            loop {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.run(&rx, wake.as_raw_fd())
+                }));
+                if run.is_ok() {
+                    break;
+                }
+                let now = Instant::now();
+                faults.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+                faults.push(now);
+                let wait = restart_wait(faults.len());
+                tracing::error!(
+                    "the overlay failed ({} time(s) in 10 minutes); it starts over in {} s",
+                    faults.len(),
+                    wait.as_secs()
+                );
+                std::thread::sleep(wait);
+                rt = rt.restarted(out.clone());
+            }
         });
     h
 }
@@ -272,7 +379,11 @@ struct Runtime {
     hover: Option<(f64, f64)>,
     drag: Option<(f64, f64)>,
     looking: Option<u32>,
+    /// The Claude processes the tracker last listed (see Cmd::Running).
+    running: Vec<(u32, bool, String)>,
     seen_at: HashMap<u32, Instant>,
+    /// Keyboard and mouse, as the idle source last said (None: unknown, you count as there).
+    input: Option<Input>,
     ended: HashMap<u32, Instant>,
     next_frame: Option<Instant>,
     /// Where the surface was last told to hang (the saved place kept on screen, or where a
@@ -303,13 +414,34 @@ struct Runtime {
     dirty: bool,
 }
 
-/// Keeps the overlay's thread under BUDGET of one core: when a stretch costs more, frames come
-/// less often (as rarely as one every few seconds); with room to spare, the rate comes back.
+/// Keeps the overlay's thread under BUDGET of one core when it can: if a frame costs too much,
+/// only every second (third...) frame of the animation is drawn, evenly spaced, but never so few
+/// that Clawd falls below MIN_FPS. What a frame costs is measured again every window, so the full
+/// rate comes back as soon as it is cheap again.
 struct Governor {
     since: Instant,
     cpu: Duration,
-    /// The share of the frame rate allowed now (1: all of it).
-    factor: f32,
+    /// Frames drawn since `since`.
+    frames: u32,
+    /// The animation's frame rate now (the fastest picture on screen).
+    want: u32,
+    /// Draw every this-many-th frame of the animation (1: all of them).
+    skip: u32,
+    /// Skipping can't save enough (the rate is too near MIN_FPS to skip a frame and stay above
+    /// it): the animation itself runs at MIN_FPS.
+    low: bool,
+}
+
+/// The most frames that may be skipped between two drawn ones at a rate of `want`: the rate
+/// drawn stays at MIN_FPS or more (or at `want`, if that is lower).
+fn max_skip(want: u32) -> u32 {
+    (want / MIN_FPS.min(want).max(1)).max(1)
+}
+
+/// How long to wait for the next frame of an animation of `want` frames a second, drawing every
+/// `skip`-th of them.
+fn frame_wait(want: u32, skip: u32) -> Duration {
+    Duration::from_secs_f32(skip.clamp(1, max_skip(want)) as f32 / want.max(1) as f32)
 }
 
 impl Governor {
@@ -317,7 +449,10 @@ impl Governor {
         Governor {
             since: Instant::now(),
             cpu: thread_cpu(),
-            factor: 1.0,
+            frames: 0,
+            want: 15,
+            skip: 1,
+            low: false,
         }
     }
 
@@ -328,14 +463,28 @@ impl Governor {
             return;
         }
         let cpu = thread_cpu();
-        let used = cpu.saturating_sub(self.cpu).as_secs_f64() / wall.as_secs_f64();
-        if used > BUDGET {
-            self.factor = (self.factor * (BUDGET / used) as f32 * 0.9).max(0.03);
-        } else if used < BUDGET * 0.5 && self.factor < 1.0 {
-            self.factor = (self.factor * 1.25).min(1.0);
-        }
+        self.judge(wall, cpu.saturating_sub(self.cpu));
         self.since = now;
         self.cpu = cpu;
+    }
+
+    /// Sets how many frames are skipped from what the last `wall` of time cost (`used` of CPU).
+    fn judge(&mut self, wall: Duration, used: Duration) {
+        // A window with few frames says nothing about what one costs (it was mostly something
+        // else): the setting stays.
+        if self.frames >= 4 && !wall.is_zero() {
+            let per_frame = used.as_secs_f64() / self.frames as f64;
+            let load = self.want as f64 * per_frame / BUDGET;
+            let skip = load.ceil();
+            self.skip = (skip.min(u32::MAX as f64) as u32).clamp(1, max_skip(self.want));
+            // Over budget with every frame skipped that may be, and the rate that is left still
+            // above MIN_FPS: a slower animation is all that is left.
+            // (Once slowed it stays so until the cost is clearly under the budget again, so the rate
+            // does not flip between two every window.)
+            let over = if self.low { 0.8 } else { 1.0 };
+            self.low = load > self.skip as f64 * over && self.want / self.skip > MIN_FPS;
+        }
+        self.frames = 0;
     }
 }
 
@@ -499,6 +648,34 @@ fn project_name(cwd: &str) -> String {
 }
 
 impl Runtime {
+    /// A new start after a fault, keeping the settings and what the tracker last said (it only
+    /// says again when something changes).
+    fn restarted(self, out: UnboundedSender<Out>) -> Runtime {
+        let settings = self.settings.clone();
+        let kept = (
+            self.frozen,
+            self.quiet_hide,
+            self.desktop_front,
+            self.chatgpt_front,
+        );
+        let (looking, running, codex, input) = (
+            self.looking,
+            self.running.clone(),
+            self.codex_procs.clone(),
+            self.input,
+        );
+        drop(self);
+        let mut rt = Runtime::new(settings, out);
+        (rt.frozen, rt.quiet_hide, rt.desktop_front, rt.chatgpt_front) = kept;
+        rt.table.desktop_front = rt.desktop_front;
+        rt.input = input;
+        // The lists are taken in again as commands: the sessions they show are made from them.
+        rt.command(Cmd::Looking(looking));
+        rt.command(Cmd::Running(running));
+        rt.command(Cmd::Codex(codex));
+        rt
+    }
+
     fn new(settings: Settings, out: UnboundedSender<Out>) -> Runtime {
         // SAFETY: inotify_init1 returns a new descriptor or -1.
         let ino = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -526,7 +703,9 @@ impl Runtime {
             hover: None,
             drag: None,
             looking: None,
+            running: vec![],
             seen_at: HashMap::new(),
+            input: None,
             ended: HashMap::new(),
             next_frame: None,
             shown_place: None,
@@ -559,7 +738,7 @@ impl Runtime {
         rt
     }
 
-    fn run(&mut self, rx: mpsc::Receiver<Cmd>, wake: RawFd) {
+    fn run(&mut self, rx: &mpsc::Receiver<Cmd>, wake: RawFd) {
         loop {
             self.ensure_window();
             if let Some(w) = &mut self.win
@@ -805,10 +984,17 @@ impl Runtime {
                 self.table.focus = pid;
                 if pid != self.looking {
                     self.looking = pid;
+                    // A finished turn you come to (its tab comes to the front, or you are back at
+                    // the keyboard) shows as long as one that finishes in front of you, then
+                    // sleeps if you are still there. Not at once: coming back is when you look.
                     if let Some(p) = pid
-                        && self.table.looking_at(p, now_ms())
+                        && self
+                            .table
+                            .sessions
+                            .get(&p)
+                            .is_some_and(|s| s.state == State::Done)
                     {
-                        self.dirty = true;
+                        self.seen_at.insert(p, Instant::now() + SEEN_DONE);
                     }
                 }
             }
@@ -834,12 +1020,34 @@ impl Runtime {
                     came(self.chatgpt_front, chatgpt),
                 );
                 self.desktop_front = claude;
+                self.table.desktop_front = claude;
                 self.chatgpt_front = chatgpt;
                 let due = Instant::now() + SEEN_DONE;
                 for s in self.table.sessions.values() {
                     let came = if s.codex { chatgpt_came } else { claude_came };
                     if s.desktop && came && s.state == State::Done {
                         self.seen_at.insert(s.pid, due);
+                    }
+                }
+            }
+            Cmd::Input(i) => {
+                // From no word at all (the idle source starting again after a compositor restart)
+                // counts as coming back too.
+                let back = i.is_some_and(|i| i.active) && self.input.is_none_or(|w| !w.active);
+                self.input = i;
+                // Back at the keyboard or mouse after a pause: finished turns in front of you
+                // show from now (you may not have seen them yet), then sleep.
+                if back {
+                    let due = Instant::now() + SEEN_DONE;
+                    let front: Vec<u32> = self
+                        .table
+                        .sessions
+                        .values()
+                        .filter(|s| s.state == State::Done && self.in_front(s))
+                        .map(|s| s.pid)
+                        .collect();
+                    for pid in front {
+                        self.seen_at.insert(pid, due);
                     }
                 }
             }
@@ -853,6 +1061,7 @@ impl Runtime {
                 }
             }
             Cmd::Running(list) => {
+                self.running = list.clone();
                 // Folders that didn't exist at start, and a session's own CLAUDE_CONFIG_DIR.
                 let mut dirs = session_dirs();
                 for (pid, _, _) in &list {
@@ -958,7 +1167,15 @@ impl Runtime {
             return;
         }
         let now = now_ms();
-        let mut a = self.table.apply(&r, now);
+        // The stamp moved on while idle: a turn only if Claude answered since (else a quick
+        // command of yours). A transcript that can't be read says nothing against it.
+        let agents = &self.agents;
+        let mut a = self.table.apply_with(&r, now, |was| {
+            agents
+                .transcript(r.pid)
+                .and_then(|t| limit::answered_since(&t, was))
+                .unwrap_or(true)
+        });
         // The first look after a restart: what it showed then (a "done" stays done).
         if let Some(was) = self.was.remove(&r.session_id) {
             a.changed |= self.table.resume(r.pid, &was);
@@ -986,14 +1203,25 @@ impl Runtime {
         }
         if a.changed {
             self.dirty = true;
-            // Finished while you look at it: a short celebration, then sleep.
-            if let Some(s) = self.table.sessions.get(&r.pid)
-                && s.state == State::Done
-                && self.in_front(s)
-            {
-                self.seen_at.insert(r.pid, Instant::now() + SEEN_DONE);
-            }
+            self.finished(r.pid);
         }
+    }
+
+    /// A session that just changed: if it finished while you look at it, a celebration, then
+    /// sleep (see check_seen).
+    fn finished(&mut self, pid: u32) {
+        if let Some(s) = self.table.sessions.get(&pid)
+            && s.state == State::Done
+            && self.in_front(s)
+        {
+            self.seen_at.insert(pid, Instant::now() + SEEN_DONE);
+        }
+    }
+
+    /// Whether you used the keyboard or mouse at or after `t` (ms). Without word from the
+    /// compositor (no idle source), you count as there.
+    fn used_since(&self, t: i64) -> bool {
+        self.input.is_none_or(|i| i.last(now_ms()) >= t)
     }
 
     /// Whether the session's last turn ran into the usage limit (from its transcript's end).
@@ -1046,12 +1274,15 @@ impl Runtime {
             .collect();
         for pid in due {
             self.seen_at.remove(&pid);
-            let front = self
+            // Seen: its tab (or app) still in front, and you used the computer after it finished
+            // (a tab in front is no proof: you may have turned away just before). If you didn't,
+            // it stays done until you are back with it in front (see Cmd::Input).
+            let seen = self
                 .table
                 .sessions
                 .get(&pid)
-                .is_some_and(|s| self.in_front(s));
-            if front && self.table.looking_at(pid, now_ms()) {
+                .is_some_and(|s| self.in_front(s) && self.used_since(s.since));
+            if seen && self.table.looking_at(pid, now_ms()) {
                 self.dirty = true;
                 self.drop_seen_app(pid);
             }
@@ -1094,24 +1325,34 @@ impl Runtime {
             self.end(pid);
         }
         for (pid, busy) in procs {
-            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let thread = self
-                .codex
-                .threads
-                .values()
-                .find(|t| !t.app && !cwd.is_empty() && t.cwd == cwd);
-            let status = thread.map(|t| t.status);
-            let limit = thread.and_then(|t| t.limit);
-            let a = self.table.codex(pid, &cwd, status, busy, now);
-            if a.created {
-                self.track(pid);
-            }
-            self.dirty |= a.changed;
-            if let Some(Some(until)) = limit {
-                self.dirty |= self.table.limited(pid, until, now);
-            }
+            self.codex_proc(pid, busy, now);
+        }
+    }
+
+    /// One Codex terminal process: its conversation's state (the open one in its folder), else
+    /// whether it is busy.
+    fn codex_proc(&mut self, pid: u32, busy: bool, now: i64) {
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let thread = self
+            .codex
+            .threads
+            .values()
+            .find(|t| !t.app && !cwd.is_empty() && t.cwd == cwd);
+        let status = thread.map(|t| t.status);
+        let limit = thread.and_then(|t| t.limit);
+        let a = self.table.codex(pid, &cwd, status, busy, now);
+        if a.created {
+            self.track(pid);
+        }
+        self.dirty |= a.changed;
+        if let Some(Some(until)) = limit {
+            self.dirty |= self.table.limited(pid, until, now);
+        }
+        // Finished in the tab in front of you: like Claude's, a celebration, then sleep.
+        if a.changed {
+            self.finished(pid);
         }
     }
 
@@ -1160,14 +1401,17 @@ impl Runtime {
             if let Some(Some(until)) = t.limit {
                 self.dirty |= self.table.limited(key, until, now);
             }
-            if let Some(s) = self.table.sessions.get(&key) {
-                // Finished while the app is in front: a short celebration, then it leaves.
-                if a.changed && s.state == State::Done && self.in_front(s) {
-                    self.seen_at.insert(key, Instant::now() + SEEN_DONE);
-                }
-                if s.state == State::Idle {
-                    self.end(key);
-                }
+            // Finished while the app is in front: a short celebration, then it leaves.
+            if a.changed {
+                self.finished(key);
+            }
+            if self
+                .table
+                .sessions
+                .get(&key)
+                .is_some_and(|s| s.state == State::Idle)
+            {
+                self.end(key);
             }
         }
     }
@@ -1580,7 +1824,13 @@ impl Runtime {
             self.hover.and_then(|(x, y)| geo.hit(x, y))
         };
         let labels = self.settings.labels;
-        let fps = self.settings.fps;
+        // Over its share even drawing every frame the setting asks for: Clawd drops to MIN_FPS (the
+        // animation at that rate, so frames stay evenly spaced) until it is cheaper.
+        let fps = if self.gov.low {
+            self.settings.fps.min(MIN_FPS)
+        } else {
+            self.settings.fps
+        };
         let now = now_ms();
         let cells = &self.cells;
         let rows: &[Cell] = if geo.list > 0 { &self.rows } else { &[] };
@@ -1618,23 +1868,28 @@ impl Runtime {
         } else {
             &[]
         };
-        let fastest = self
-            .cells
-            .iter()
-            .chain(listed)
-            .map(|c| {
-                if c.minis.is_empty() {
-                    Art::fps(c.state, fps)
-                } else {
-                    Art::fps(State::Working, fps)
-                }
-            })
-            .max()
-            .unwrap_or(fps)
-            .max(1);
-        // The governor stretches the wait when the thread has used more than its share.
-        let wait = 1.0 / (fastest as f32 * self.gov.factor).max(0.2);
-        self.next_frame = Some(Instant::now() + Duration::from_secs_f32(wait));
+        let fastest = |fps: u32| {
+            self.cells
+                .iter()
+                .chain(listed)
+                .map(|c| {
+                    if c.minis.is_empty() {
+                        Art::fps(c.state, fps)
+                    } else {
+                        Art::fps(State::Working, fps)
+                    }
+                })
+                .max()
+                .unwrap_or(fps)
+                .max(1)
+        };
+        // The governor skips frames (evenly, down to MIN_FPS) when the thread has used more than
+        // its share; the setting's own rate is what it judges.
+        let (full, now_rate) = (fastest(self.settings.fps), fastest(fps));
+        let skip = if self.gov.low { 1 } else { self.gov.skip };
+        self.gov.want = full;
+        self.gov.frames += 1;
+        self.next_frame = Some(Instant::now() + frame_wait(now_rate, skip));
     }
 
     fn publish_status(&mut self) {
@@ -1656,6 +1911,361 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn governor(want: u32) -> Governor {
+        let mut g = Governor::new();
+        g.want = want;
+        g
+    }
+
+    /// A window of `frames` frames that used `cpu_ms` of CPU.
+    fn window(g: &mut Governor, frames: u32, cpu_ms: u64) {
+        g.frames = frames;
+        g.judge(BUDGET_WINDOW, Duration::from_millis(cpu_ms));
+    }
+
+    #[test]
+    fn the_governor_never_goes_below_the_floor() {
+        for want in 5..=60 {
+            let mut g = governor(want);
+            // Far more than the budget: every frame costs 100 ms.
+            window(&mut g, 20, 2000);
+            let rate = 1.0 / frame_wait(want, g.skip).as_secs_f64();
+            assert!(rate >= want.min(MIN_FPS) as f64 - 1e-3, "{want}: {rate}");
+            assert!(rate <= want as f64 + 1e-3, "{want}: {rate}");
+            // Even a skip far past the limit asked for.
+            let rate = 1.0 / frame_wait(want, u32::MAX).as_secs_f64();
+            assert!(rate >= want.min(MIN_FPS) as f64 - 1e-3, "{want}: {rate}");
+        }
+    }
+
+    #[test]
+    fn the_default_rate_is_never_skipped_but_slows_to_the_floor_when_too_dear() {
+        // 15 frames a second can't lose a frame and stay at 10: spacing is 1/15 s, always.
+        let mut g = governor(15);
+        window(&mut g, 30, 2000);
+        assert_eq!(g.skip, 1);
+        assert_eq!(frame_wait(15, g.skip), Duration::from_secs_f32(1.0 / 15.0));
+        // What is left is the animation at MIN_FPS (its frames evenly 1/10 s apart).
+        assert!(g.low);
+        assert_eq!(frame_wait(MIN_FPS, 1), Duration::from_secs_f32(0.1));
+        // Cheap again: back to the setting at once.
+        window(&mut g, 30, 4);
+        assert!(!g.low);
+        // Within the budget at 15 frames a second: never slowed (0.35 % of a core).
+        window(&mut g, 30, 7);
+        assert!(!g.low && g.skip == 1);
+    }
+
+    #[test]
+    fn a_rate_that_skipping_already_brings_to_the_floor_does_not_slow_further() {
+        for want in [10, 20, 30, 60] {
+            let mut g = governor(want);
+            window(&mut g, 100, 2000);
+            assert!(!g.low, "{want}");
+        }
+        // Between: 25 skips to 12.5, which is still above the floor.
+        let mut g = governor(25);
+        window(&mut g, 100, 2000);
+        assert!(g.low);
+    }
+
+    #[test]
+    fn the_governor_skips_evenly_and_recovers() {
+        let mut g = governor(60);
+        // 60 frames of 1 ms in 2 s: 3 % of a core, 15 times the budget: skip as many as allowed.
+        window(&mut g, 120, 120);
+        assert_eq!(g.skip, 6);
+        assert_eq!(frame_wait(60, g.skip), Duration::from_secs_f32(0.1));
+        assert!(!g.low);
+        // A cheap stretch next: all frames again at once (no slow climb back).
+        window(&mut g, 120, 4);
+        assert_eq!(g.skip, 1);
+        // Few frames in a window say nothing about what one costs.
+        window(&mut g, 120, 120);
+        window(&mut g, 2, 0);
+        assert_eq!(g.skip, 6);
+    }
+
+    #[test]
+    fn a_restarted_overlay_is_told_again_what_the_tracker_said_once() {
+        // Never the real data and Claude folders: a folder of its own.
+        let dir = std::env::temp_dir().join(format!("at-overlay-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx.clone());
+        let running = vec![(4_000_001, true, "demo".to_string())];
+        let codex = vec![(4_000_002, false)];
+        rt.command(Cmd::Looking(Some(4_000_001)));
+        rt.command(Cmd::Running(running.clone()));
+        rt.command(Cmd::Codex(codex.clone()));
+        rt.command(Cmd::Quiet {
+            freeze: true,
+            hide: false,
+        });
+        let rt = rt.restarted(tx);
+        assert_eq!(rt.looking, Some(4_000_001));
+        assert_eq!(rt.table.focus, Some(4_000_001));
+        assert_eq!(rt.running, running);
+        assert_eq!(rt.codex_procs, codex);
+        assert!(rt.frozen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a session's status file the way Claude Code does, and reads it.
+    fn write_status(rt: &mut Runtime, dir: &Path, pid: u32, status: &str) {
+        let path = dir.join("sessions").join(format!("{pid}.json"));
+        let now = now_ms();
+        let text = format!(
+            r#"{{"pid":{pid},"kind":"interactive","status":"{status}","cwd":"/p/demo","sessionId":"s{pid}","statusUpdatedAt":{now},"updatedAt":{now}}}"#
+        );
+        std::fs::write(&path, text).unwrap();
+        rt.read_file(&path, true);
+    }
+
+    #[test]
+    fn a_finished_turn_shows_whatever_the_screen_and_the_tabs_do() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kids: Vec<std::process::Child> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let (a, b) = (kids[0].id(), kids[1].id());
+        let state = |rt: &Runtime, p: u32| rt.table.sessions.get(&p).map(|s| s.state);
+
+        // In front: done, a moment of celebration, then asleep.
+        rt.command(Cmd::Looking(Some(a)));
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+        // Long enough to be seen (a tab in front isn't always watched): still done a few seconds on.
+        let due = rt.seen_at[&a];
+        assert!(
+            due >= Instant::now() + Duration::from_secs(9),
+            "done shows ~10 s, not a blink"
+        );
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Idle));
+
+        // Away (locked): nobody saw it; it stays done, however long, and is seen on return.
+        rt.command(Cmd::Quiet {
+            freeze: true,
+            hide: false,
+        });
+        rt.command(Cmd::Looking(None));
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert!(!rt.seen_at.contains_key(&a));
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.command(Cmd::Quiet {
+            freeze: false,
+            hide: false,
+        });
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert!(rt.next_frame.is_some());
+        // Back at the keyboard with its tab in front: done still shows ~10 s, not a blink.
+        rt.command(Cmd::Looking(Some(a)));
+        assert_eq!(
+            state(&rt, a),
+            Some(State::Done),
+            "coming back doesn't hide it"
+        );
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+        // Away and back in the middle: the 10 s start again from the return.
+        rt.command(Cmd::Looking(None));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(
+            state(&rt, a),
+            Some(State::Done),
+            "not in front when due: stays"
+        );
+        rt.command(Cmd::Looking(Some(a)));
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Idle), "seen 10 s: asleep");
+        // Done again, unseen, before the next part.
+        rt.command(Cmd::Looking(None));
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+
+        // Another tab in front: the finished one stays done.
+        rt.command(Cmd::Looking(Some(b)));
+        write_status(&mut rt, &dir, b, "busy");
+        write_status(&mut rt, &dir, a, "busy");
+        write_status(&mut rt, &dir, a, "idle");
+        assert_eq!(state(&rt, a), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
+        assert_eq!(state(&rt, b), Some(State::Working));
+
+        // It ends: it goes, the other stays.
+        let path = dir.join("sessions").join(format!("{a}.json"));
+        std::fs::remove_file(&path).unwrap();
+        rt.end(a);
+        assert_eq!(state(&rt, a), None);
+        assert_eq!(state(&rt, b), Some(State::Working));
+        for k in &mut kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_turn_sleeps_only_once_you_used_the_computer_after_it() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kid = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let a = kid.id();
+        let state = |rt: &Runtime| rt.table.sessions.get(&a).map(|s| s.state);
+        let input = |active: bool, ago: i64| {
+            Cmd::Input(Some(Input {
+                active,
+                at: now_ms() - ago,
+            }))
+        };
+        // A turn that finished `ago` ms before now, with its tab in front (time runs faster here).
+        let finish = |rt: &mut Runtime, ago: i64| {
+            write_status(rt, &dir, a, "busy");
+            write_status(rt, &dir, a, "idle");
+            assert_eq!(state(rt), Some(State::Done));
+            assert!(rt.seen_at.contains_key(&a), "its celebration began");
+            rt.table.sessions.get_mut(&a).unwrap().since -= ago;
+            rt.seen_at.insert(a, Instant::now());
+        };
+        rt.command(Cmd::Looking(Some(a)));
+
+        // You kept typing in its tab: seen once the celebration ends.
+        rt.command(input(true, 0));
+        finish(&mut rt, 12_000);
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // You turned away 3 s before it finished (the tab stays in front, and you count as there
+        // for another ~20 s): it stays done.
+        finish(&mut rt, 12_000);
+        rt.command(input(false, 10_000));
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Done), "nobody saw it");
+        assert!(!rt.seen_at.contains_key(&a));
+        // Back with its tab in front: done shows from now, then sleeps.
+        rt.command(input(true, 0));
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+        assert_eq!(state(&rt), Some(State::Done));
+        rt.seen_at.insert(a, Instant::now());
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // You used it after it finished, then paused before the celebration ended: seen.
+        finish(&mut rt, 12_000);
+        rt.command(input(false, 2_000));
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // Back after a pause while it already celebrates: the celebration starts over.
+        finish(&mut rt, 1_000);
+        rt.seen_at
+            .insert(a, Instant::now() + Duration::from_secs(3));
+        rt.command(input(true, 0));
+        assert!(rt.seen_at[&a] >= Instant::now() + Duration::from_secs(9));
+
+        // A click on Clawd is seen at once, whatever the keyboard said.
+        rt.command(input(false, 60_000));
+        rt.open(a);
+        assert_eq!(state(&rt), Some(State::Idle));
+
+        // Nothing known of the keyboard (no idle source): the tab in front is enough.
+        finish(&mut rt, 0);
+        rt.command(Cmd::Input(None));
+        rt.check_seen();
+        assert_eq!(state(&rt), Some(State::Idle));
+        let _ = kid.kill();
+        let _ = kid.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_codex_turn_that_finishes_in_front_celebrates_then_sleeps() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kid = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&dir)
+            .spawn()
+            .unwrap();
+        let p = kid.id();
+        let thread = |status| codex::Thread {
+            cwd: dir.to_string_lossy().into_owned(),
+            app: false,
+            status,
+            limit: None,
+        };
+        rt.command(Cmd::Looking(Some(p)));
+        rt.codex
+            .threads
+            .insert("t".into(), thread(codex::Status::Working));
+        rt.codex_proc(p, true, now_ms());
+        assert_eq!(rt.table.sessions[&p].state, State::Working);
+        rt.codex
+            .threads
+            .insert("t".into(), thread(codex::Status::Idle));
+        rt.codex_proc(p, false, now_ms());
+        assert_eq!(rt.table.sessions[&p].state, State::Done);
+        assert!(
+            rt.seen_at[&p] >= Instant::now() + Duration::from_secs(9),
+            "finished in front: a celebration, then sleep"
+        );
+        rt.seen_at.insert(p, Instant::now());
+        rt.check_seen();
+        assert_eq!(rt.table.sessions[&p].state, State::Idle);
+        let _ = kid.kill();
+        let _ = kid.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failing_overlay_comes_back_later_each_time_but_always() {
+        let waits: Vec<u64> = (1..=6).map(|n| restart_wait(n).as_secs()).collect();
+        assert_eq!(waits, [2, 10, 60, 300, 300, 300]);
+    }
 
     #[test]
     fn session_files_are_named_for_their_pid() {

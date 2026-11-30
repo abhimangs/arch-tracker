@@ -1,5 +1,5 @@
 //! Event sources. Each desktop-specific source produces the same plain data: windows come from
-//! KWin (kwin), the GNOME Shell extension (gnome), Hyprland (hyprland) or Sway (sway) as one kind
+//! KWin (kwin), the GNOME Shell extension (gnome), Hyprland (hyprland), Sway (sway) or niri (niri) as one kind
 //! of snapshot, chosen by wm.
 
 pub mod browser;
@@ -10,7 +10,9 @@ pub mod hermes;
 pub mod hyprland;
 pub mod idle;
 pub mod kwin;
+pub mod locker;
 pub mod media;
+pub mod niri;
 pub mod opencode;
 pub mod running;
 pub mod session;

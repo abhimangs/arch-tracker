@@ -260,6 +260,9 @@ struct Surf {
     sized: (u32, u32),
     /// The logical size of the frame on screen.
     drawn: (u32, u32),
+    /// What frames that found no free buffer changed (and the size they were drawn at): never
+    /// told to the compositor, so the next frame shown damages it as well.
+    unshown: Option<(Rect, (u32, u32))>,
 }
 
 impl Surf {
@@ -507,6 +510,7 @@ impl Window {
                 frame_pending: false,
                 output: None,
                 drawn: (0, 0),
+                unshown: None,
                 want: None,
                 placed: None,
                 sized: (0, 0),
@@ -618,19 +622,33 @@ impl Window {
                     .push(Buffer::new(&wl.shm, &wl.qh, bw, bh, format)?);
                 s.buffers.len() - 1
             }
-            None => return Ok(false),
+            None => {
+                // Every buffer is still held by the compositor: this frame is not shown, but the
+                // frame drawn next only carries what changes after it, so each buffer keeps what
+                // this one changed (else those pixels would stay stale until a whole redraw).
+                for b in s.buffers.iter_mut() {
+                    b.pending = Some(missed(b.pending, dirty, (b.w, b.h), (bw, bh)));
+                }
+                s.unshown = Some(unshown(s.unshown, dirty, (bw, bh)));
+                return Ok(false);
+            }
         };
         let abgr = wl.abgr;
         let buf = &mut s.buffers[idx];
-        let region = buf.pending.map_or(dirty, |p| union(p, dirty));
+        // What it missed, never past its own edges (a rectangle from a frame of another size
+        // can't reach it: see below).
+        let region = clip(buf.pending.map_or(dirty, |p| union(p, dirty)), bw, bh).unwrap_or(dirty);
         copy_region(back, buf.bytes(), bw, region, abgr);
         buf.pending = None;
         buf.busy.store(true, Ordering::Release);
         let wl_buf = buf.wl.clone();
         for (i, b) in s.buffers.iter_mut().enumerate() {
-            if i != idx {
-                b.pending = Some(b.pending.map_or(dirty, |p| union(p, dirty)));
+            if i == idx {
+                continue;
             }
+            // A buffer of another size (still held by the compositor) has missed this whole
+            // frame if it is ever used again: all of it is copied then.
+            b.pending = Some(missed(b.pending, dirty, (b.w, b.h), (bw, bh)));
         }
         // Size and place change with the frame drawn for them, in one commit: never an old
         // frame at a new size or place.
@@ -641,7 +659,9 @@ impl Window {
         s.drawn = s.size;
         s.apply_place();
         s.wl.attach(Some(&wl_buf), 0, 0);
-        s.wl.damage_buffer(dirty.0, dirty.1, dirty.2, dirty.3);
+        // What frames that were never shown changed is new on screen too.
+        let damage = damage(s.unshown.take(), dirty, (bw, bh));
+        s.wl.damage_buffer(damage.0, damage.1, damage.2, damage.3);
         match &s.viewport {
             Some(v) => v.set_destination(s.size.0 as i32, s.size.1 as i32),
             None => s.wl.set_buffer_scale((s.scale120 / 120).max(1) as i32),
@@ -747,13 +767,51 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for Wl {
     }
 }
 
+/// What a buffer of size `own` has to catch up on after a frame of size `frame` changed `dirty`:
+/// that too at the same size, else all of it.
+fn missed(pending: Option<Rect>, dirty: Rect, own: (u32, u32), frame: (u32, u32)) -> Rect {
+    if own == frame {
+        pending.map_or(dirty, |p| union(p, dirty))
+    } else {
+        (0, 0, own.0 as i32, own.1 as i32)
+    }
+}
+
+/// Adds a frame that found no free buffer to what earlier such frames changed (at another size:
+/// all of the bigger one).
+fn unshown(prev: Option<(Rect, (u32, u32))>, dirty: Rect, frame: (u32, u32)) -> (Rect, (u32, u32)) {
+    match prev {
+        Some((r, size)) if size == frame => (union(r, dirty), frame),
+        Some((_, (w, h))) => ((0, 0, w.max(frame.0) as i32, h.max(frame.1) as i32), frame),
+        None => (dirty, frame),
+    }
+}
+
+/// The surface damage of a frame shown with `dirty` changed, after frames that were never shown
+/// changed `unshown`: both, or the whole buffer when those were of another size.
+fn damage(unshown: Option<(Rect, (u32, u32))>, dirty: Rect, frame: (u32, u32)) -> Rect {
+    let whole = (0, 0, frame.0 as i32, frame.1 as i32);
+    match unshown {
+        Some((r, size)) if size == frame => {
+            clip(union(r, dirty), frame.0, frame.1).unwrap_or(whole)
+        }
+        Some(_) => whole,
+        None => dirty,
+    }
+}
+
 /// Copies `r` of a premultiplied RGBA frame into a buffer of the same size: as it is for
 /// ABGR8888 (R, G, B, A in memory), swapping red and blue for ARGB8888 (B, G, R, A).
 fn copy_region(src: &[u8], dst: &mut [u8], width: u32, r: Rect, abgr: bool) {
     let stride = width as usize * 4;
     let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
+    // Never past either end, whatever asks (a bad rectangle loses a frame, not the overlay).
+    let w = w.min((width as usize).saturating_sub(x));
     for row in y..y + h {
         let at = row * stride + x * 4;
+        if w == 0 || at + w * 4 > src.len().min(dst.len()) {
+            break;
+        }
         let (from, to) = (&src[at..at + w * 4], &mut dst[at..at + w * 4]);
         if abgr {
             to.copy_from_slice(from);
@@ -1074,6 +1132,42 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Wl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_of_another_size_catches_up_whole() {
+        // Clawd grew while a smaller buffer was still on screen, then shrank back: that buffer
+        // copies all of itself, never the bigger frame's rectangles (which ran past its end).
+        let small = (120, 190);
+        let big = missed(None, (0, 0, 249, 190), small, (249, 190));
+        assert_eq!(big, (0, 0, 120, 190));
+        let back = vec![7u8; 120 * 190 * 4];
+        let mut buf = vec![0u8; back.len()];
+        let region = clip(missed(Some(big), (10, 10, 5, 5), small, small), 120, 190).unwrap();
+        copy_region(&back, &mut buf, 120, region, true);
+        assert!(buf.iter().all(|&b| b == 7));
+        // At the same size only what changed adds up.
+        assert_eq!(
+            missed(Some((0, 0, 2, 2)), (5, 5, 1, 1), small, small),
+            (0, 0, 6, 6)
+        );
+    }
+
+    #[test]
+    fn a_frame_never_shown_is_damaged_with_the_next() {
+        let size = (120, 190);
+        // Nothing missed: only what changed.
+        assert_eq!(damage(None, (5, 5, 2, 2), size), (5, 5, 2, 2));
+        // Two frames found every buffer busy: what they changed adds up, and the next frame
+        // shown tells the compositor all of it (else it may keep stale pixels there).
+        let u = unshown(None, (0, 0, 4, 4), size);
+        let u = unshown(Some(u), (50, 50, 10, 10), size);
+        assert_eq!(damage(Some(u), (100, 100, 1, 1), size), (0, 0, 101, 101));
+        // Missed at another size: the whole buffer.
+        let u = unshown(None, (0, 0, 249, 190), (249, 190));
+        assert_eq!(damage(Some(u), (5, 5, 1, 1), size), (0, 0, 120, 190));
+        let u = unshown(Some(u), (1, 1, 1, 1), size);
+        assert_eq!(damage(Some(u), (5, 5, 1, 1), size), (0, 0, 120, 190));
+    }
 
     #[test]
     fn frames_copy_only_what_changed() {

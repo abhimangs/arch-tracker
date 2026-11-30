@@ -175,6 +175,8 @@ pub struct Table {
     pub sessions: BTreeMap<u32, Session>,
     /// The session in front of you (its terminal tab), as last told.
     pub focus: Option<u32>,
+    /// The Claude app is in front of you (its sessions are), as last told.
+    pub desktop_front: bool,
 }
 
 /// What a session showed when the overlay last ran, kept across restarts.
@@ -189,29 +191,56 @@ pub struct Remembered {
 
 impl Table {
     /// Applies a session file. Only sessions in a terminal ("interactive") are shown.
+    #[cfg(test)]
     pub fn apply(&mut self, r: &Record, now: i64) -> Applied {
+        self.apply_with(r, now, |_| true)
+    }
+
+    /// Applies a session file; `answered(was)` says whether Claude answered since `was` (a status
+    /// stamp, ms), asked only when the status's stamp moved on while it stayed idle: a turn that
+    /// went by between two reads, or a quick command of yours (`!`, a slash command) that
+    /// asked Claude nothing.
+    pub fn apply_with(
+        &mut self,
+        r: &Record,
+        now: i64,
+        answered: impl FnOnce(i64) -> bool,
+    ) -> Applied {
         let mut a = Applied::default();
         if r.pid <= 1 || r.kind.as_deref().is_some_and(|k| k != "interactive") {
             return a;
         }
-        let focused = self.focus == Some(r.pid);
+        let desktop = r
+            .entrypoint
+            .as_deref()
+            .is_some_and(super::desktop::is_desktop);
+        // In front of you: its terminal tab, or the Claude app for one of its sessions.
+        let focused = self.focus == Some(r.pid) || (desktop && self.desktop_front);
         let s = self.sessions.entry(r.pid).or_insert_with(|| {
             a.created = true;
             Session::new(r.pid, now)
         });
         a.changed |= a.created || !s.live;
         s.live = true;
-        s.desktop = r
-            .entrypoint
-            .as_deref()
-            .is_some_and(super::desktop::is_desktop);
+        s.desktop = desktop;
         if !r.cwd.is_empty() && s.cwd != r.cwd {
             s.cwd = r.cwd.clone();
             a.changed = true;
         }
+        // Another conversation in the same process (/clear) writes its status again: that is not
+        // a turn.
+        let other_talk =
+            !r.session_id.is_empty() && !s.session_id.is_empty() && s.session_id != r.session_id;
         if !r.session_id.is_empty() && s.session_id != r.session_id {
             s.session_id = r.session_id.clone();
         }
+        // Claude Code stamps the status each time it changes it: a later stamp on an idle status
+        // seen idle before means a whole turn went by between two reads of the file (a short
+        // one: both writes landed before the first was read).
+        let moved_from = match (s.status_at, r.status_updated_at) {
+            (Some(was), Some(at)) if at > was && !a.created && !other_talk => Some(was),
+            _ => None,
+        };
         if r.status_updated_at.is_some() {
             s.status_at = r.status_updated_at;
         }
@@ -247,6 +276,10 @@ impl Table {
                     let changed = s.set(State::Done, None, now);
                     s.resumable = turn;
                     changed
+                }
+                State::Idle if moved_from.is_some_and(answered) => {
+                    s.turn_since = None;
+                    s.set(State::Done, None, now)
                 }
                 _ => false,
             },
@@ -444,6 +477,58 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_went_by_between_two_reads_is_done_all_the_same() {
+        let at = |status: &str, stamp: i64| Record {
+            status_updated_at: Some(stamp),
+            ..rec(7, status, None)
+        };
+        let mut t = Table::default();
+        t.apply(&at("idle", 100), 0);
+        assert_eq!(state(&t, 7).0, State::Idle, "a new session at rest");
+        // The same stamp again (the file written for another reason): nothing happened.
+        assert!(!t.apply(&at("idle", 100), 10).changed);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // busy and idle both written before the file was read: only the later stamp shows it.
+        assert!(t.apply(&at("idle", 200), 20).changed);
+        assert_eq!(state(&t, 7).0, State::Done);
+        assert_eq!(t.sessions[&7].turn_since, None);
+        // Once seen, it rests; a stamp that doesn't move changes nothing.
+        t.looking_at(7, 30);
+        assert!(!t.apply(&at("idle", 200), 40).changed);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // /clear: another conversation id writes its status again, which is not a turn.
+        let cleared = Record {
+            session_id: "s2".into(),
+            ..at("idle", 300)
+        };
+        t.apply(&cleared, 50);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // A quick command of yours (`!`, a slash command) stamps it too, but Claude answered
+        // nothing since the last stamp: not a turn.
+        let at = |status: &str, stamp: i64| Record {
+            session_id: "s2".into(),
+            ..at(status, stamp)
+        };
+        let mut asked = None;
+        let a = t.apply_with(&at("idle", 400), 60, |was| {
+            asked = Some(was);
+            false
+        });
+        assert_eq!(asked, Some(300));
+        assert!(!a.changed);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // Busy, then idle: never asked (it was seen at work).
+        t.apply(&at("busy", 500), 70);
+        t.apply_with(&at("idle", 600), 80, |_| panic!("not asked"));
+        assert_eq!(state(&t, 7).0, State::Done);
+        // A file without stamps (an older Claude Code) is left as before.
+        let mut u = Table::default();
+        u.apply(&rec(8, "idle", None), 0);
+        u.apply(&rec(8, "idle", None), 10);
+        assert_eq!(state(&u, 8).0, State::Idle);
+    }
+
+    #[test]
     fn the_most_urgent_session_shows_the_longest_waiting_first() {
         let mut t = Table::default();
         t.apply(&rec(1, "idle", None), 0);
@@ -559,6 +644,35 @@ mod tests {
         // /exit: the file goes.
         assert!(t.ended(7));
         assert!(t.sessions.is_empty());
+    }
+
+    #[test]
+    fn a_wait_turned_down_in_the_claude_app_in_front_is_not_done() {
+        let app = |status: &str, waiting_for: Option<&str>| Record {
+            entrypoint: Some("claude-desktop".into()),
+            ..rec(7, status, waiting_for)
+        };
+        // No terminal tab is in front, the Claude app is: you turned it down there.
+        let mut t = Table {
+            desktop_front: true,
+            ..Table::default()
+        };
+        t.apply(&app("busy", None), 10);
+        t.apply(&app("waiting", Some("permission prompt")), 11);
+        t.apply(&app("idle", None), 12);
+        assert_eq!(state(&t, 7), (State::Idle, None));
+        // The app elsewhere: the wait ended without you, done until you look.
+        t.desktop_front = false;
+        t.apply(&app("busy", None), 20);
+        t.apply(&app("waiting", Some("permission prompt")), 21);
+        t.apply(&app("idle", None), 22);
+        assert_eq!(state(&t, 7), (State::Done, None));
+        // The app in front says nothing of a terminal's session.
+        t.desktop_front = true;
+        t.apply(&rec(8, "busy", None), 30);
+        t.apply(&rec(8, "waiting", Some("permission prompt")), 31);
+        t.apply(&rec(8, "idle", None), 32);
+        assert_eq!(state(&t, 8), (State::Done, None));
     }
 
     /// A background agent reports back: idle for 10 ms, then busy again. One turn, never done.

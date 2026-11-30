@@ -1,8 +1,11 @@
 //! The subagents a Claude Code session sends out, from the files Claude Code keeps for each one:
 //! <config>/projects/<project>/<session id>/subagents/agent-<id>.meta.json appears when an agent
 //! starts (its type, its task, how deep it runs) and is written again with "finished": true when
-//! it is done, or "stoppedByUser": true when you stop it. Nested agents (an agent's own agents)
-//! land in the same folder. Only those small files are read, never what an agent says.
+//! it is done, or "stoppedByUser": true when you stop it. An agent stopped another way (by the
+//! session's own TaskStop) gets no such line: its transcript beside the file then ends with an
+//! "[Request interrupted by user]" line, so the end of that transcript is looked at too (its last
+//! few KB, only while the agent is on screen and working). Nested agents (an agent's own agents)
+//! land in the same folder. Nothing else of what an agent says is read.
 //!
 //! Watched like the session status: inotify on the folders on the way there (the projects
 //! folder until the project's appears, the project's until the session's, the session's until
@@ -16,6 +19,16 @@ use std::path::{Path, PathBuf};
 
 /// A file larger than this is not Claude Code's.
 const META_MAX: u64 = 64 << 10;
+/// How much of the end of an agent's transcript is read to see whether it was stopped.
+const TAIL_MAX: u64 = 8 << 10;
+/// The line Claude Code ends a stopped agent's transcript with.
+const INTERRUPTED: &str = "[Request interrupted by user";
+/// A workflow run's journal, beside its agents' files.
+const JOURNAL: &str = "journal.jsonl";
+/// A workflow journal is read this much at a time.
+const JOURNAL_CHUNK: u64 = 4 << 20;
+/// What a workflow's agents are called when their file has no task.
+const WORKFLOW_LABEL: &str = "Workflow step";
 /// Folders inside subagents/ (workflow runs) are followed this deep.
 const DEPTH_MAX: usize = 6;
 /// A finished agent celebrates this long, then fades out in FADE_MS (a stopped one only fades).
@@ -118,7 +131,13 @@ impl Crew {
                     Agent {
                         id: id.to_string(),
                         kind: m.agent_type.clone().unwrap_or_default(),
-                        what: m.description.clone().unwrap_or_default(),
+                        what: match m.description.as_deref().map(str::trim) {
+                            Some(d) if !d.is_empty() => d.to_string(),
+                            _ if m.agent_type.as_deref() == Some("workflow-subagent") => {
+                                WORKFLOW_LABEL.to_string()
+                            }
+                            _ => String::new(),
+                        },
                         depth: m.spawn_depth.unwrap_or(1),
                         since,
                         end: end.map(|e| (e, now)),
@@ -193,6 +212,136 @@ pub fn project_key(cwd: &str) -> String {
     k
 }
 
+/// "agent-a5c70b4a7b22d1fea.jsonl" -> "a5c70b4a7b22d1fea" (the agent's transcript)
+pub fn transcript_id(name: &str) -> Option<&str> {
+    let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
+    meta_id(&format!("agent-{id}.meta.json"))
+        .is_some()
+        .then_some(id)
+}
+
+/// The transcript's last line says the agent was interrupted: it was stopped. Only the last few
+/// KB are read, and only that line's type and text are looked at.
+fn interrupted(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = crate::sources::claude::open_read_only(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if f.seek(SeekFrom::Start(len.saturating_sub(TAIL_MAX)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if f.take(TAIL_MAX).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    ends_interrupted(&buf)
+}
+
+/// The last turn of a transcript's tail is a user turn "[Request interrupted by user...]". Lines
+/// of Claude Code's bookkeeping after it (any type but "user" and "assistant") are passed over.
+fn ends_interrupted(tail: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(tail);
+    if !text.contains(INTERRUPTED) {
+        return false;
+    }
+    for line in text.trim_end().rsplit('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // A half-written line: the agent is still writing.
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("user") => return user_interrupted(&v),
+            Some("assistant") => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A user turn whose text starts with "[Request interrupted by user".
+fn user_interrupted(v: &serde_json::Value) -> bool {
+    let content = v.pointer("/message/content");
+    let texts: Vec<&str> = match content {
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    texts.iter().any(|t| t.starts_with(INTERRUPTED))
+}
+
+/// One line of a workflow run's journal.jsonl (only the fields used here).
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct JournalLine {
+    r#type: String,
+    agent_id: String,
+}
+
+/// What a journal's lines say: an agent's "result" ended it (finished), its "failed" stopped it.
+fn parse_journal(buf: &[u8]) -> Vec<(String, End)> {
+    buf.split(|b| *b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<JournalLine>(l).ok())
+        .filter(|j| !j.agent_id.is_empty())
+        .filter_map(|j| match j.r#type.as_str() {
+            "result" => Some((j.agent_id, End::Finished)),
+            "failed" => Some((j.agent_id, End::Stopped)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ends a workflow journal gained since *offset (which then moves past the complete lines
+/// read). A journal shorter than the offset was replaced: it is read from the start.
+fn read_journal(path: &Path, offset: &mut u64) -> Vec<(String, End)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = crate::sources::claude::open_read_only(path) else {
+        return Vec::new();
+    };
+    let Ok(md) = f.metadata() else {
+        return Vec::new();
+    };
+    if !md.is_file() {
+        return Vec::new();
+    }
+    if *offset > md.len() {
+        *offset = 0;
+    }
+    let mut out = Vec::new();
+    loop {
+        if f.seek(SeekFrom::Start(*offset)).is_err() {
+            break;
+        }
+        let mut buf = Vec::new();
+        if (&mut f).take(JOURNAL_CHUNK).read_to_end(&mut buf).is_err() {
+            break;
+        }
+        let full = buf.len() as u64 >= JOURNAL_CHUNK;
+        // Only whole lines count; a line longer than a chunk is skipped.
+        let used = match buf.iter().rposition(|b| *b == b'\n') {
+            Some(i) => i + 1,
+            None if full => buf.len(),
+            None => 0,
+        };
+        out.extend(parse_journal(&buf[..used]));
+        *offset += used as u64;
+        if !full || used == 0 {
+            break;
+        }
+    }
+    out
+}
+
 /// Reads one agent file: None when it isn't one (or is being replaced). Also its mtime (ms).
 fn read_meta(path: &Path) -> Option<(Meta, i64)> {
     let f = crate::sources::claude::open_read_only(path).ok()?;
@@ -236,6 +385,10 @@ struct Tracked {
     /// When the session's process started (ms).
     started: i64,
     crew: Crew,
+    /// How far each workflow journal has been read.
+    journals: HashMap<PathBuf, u64>,
+    /// Workflow agents their journal says ended (before or after their file is read).
+    ended: HashMap<String, End>,
 }
 
 /// Follows the agents of every session.
@@ -287,13 +440,20 @@ impl Watcher {
             return false;
         }
         let mut changed = false;
+        let mut live = live;
         match self.sessions.get(&pid) {
             Some(t) if t.sid == sid => {
                 if t.project.is_some() {
                     return false;
                 }
             }
-            Some(_) => changed = self.forget(pid),
+            Some(_) => {
+                changed = self.forget(pid);
+                // Another conversation of the same process (/clear, or /resume of an earlier
+                // one): the agents already in its folder are its past, not news (agents that
+                // ended there don't celebrate again).
+                live = false;
+            }
             None => {}
         }
         self.sessions.entry(pid).or_insert_with(|| Tracked {
@@ -303,6 +463,8 @@ impl Watcher {
             project: None,
             started,
             crew: Crew::default(),
+            journals: HashMap::new(),
+            ended: HashMap::new(),
         });
         self.find_project(pid, live, now) || changed
     }
@@ -456,6 +618,8 @@ impl Watcher {
         let Ok(rd) = std::fs::read_dir(dir) else {
             return false;
         };
+        // First, so the agents' files read below already know which ended.
+        changed |= self.read_journal_of(pid, &dir.join(JOURNAL), now);
         for e in rd.flatten() {
             let path = e.path();
             if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -468,13 +632,46 @@ impl Watcher {
     }
 
     fn read_agent(&mut self, pid: u32, path: &Path, id: &str, live: bool, now: i64) -> bool {
-        let Some((m, mtime)) = read_meta(path) else {
+        let Some((mut m, mtime)) = read_meta(path) else {
             return false;
         };
+        if m.end().is_none()
+            && let Some(dir) = path.parent()
+            && interrupted(&dir.join(format!("agent-{id}.jsonl")))
+        {
+            m.stopped_by_user = Some(true);
+        }
         let Some(t) = self.sessions.get_mut(&pid) else {
             return false;
         };
+        match t.ended.get(id) {
+            Some(End::Finished) if m.end().is_none() => m.finished = Some(true),
+            Some(End::Stopped) if m.end().is_none() => m.stopped_by_user = Some(true),
+            _ => {}
+        }
         t.crew.apply(id, &m, mtime, t.started, now, live)
+    }
+
+    /// A workflow's journal: what is new in it ends agents (those already known now, the others
+    /// when their file is read). Journals only grow, so only the new bytes are read.
+    fn read_journal_of(&mut self, pid: u32, path: &Path, now: i64) -> bool {
+        let Some(t) = self.sessions.get_mut(&pid) else {
+            return false;
+        };
+        let offset = t.journals.entry(path.to_path_buf()).or_insert(0);
+        let mut changed = false;
+        for (id, end) in read_journal(path, offset) {
+            let end = *t.ended.entry(id.clone()).or_insert(end);
+            if t.crew.agents.contains_key(&id) {
+                let mut m = Meta::default();
+                match end {
+                    End::Finished => m.finished = Some(true),
+                    End::Stopped => m.stopped_by_user = Some(true),
+                }
+                changed |= t.crew.apply(&id, &m, now, t.started, now, true);
+            }
+        }
+        changed
     }
 
     /// Handles what inotify reported; true when an agent came, ended or went.
@@ -532,6 +729,12 @@ impl Watcher {
                             changed |=
                                 self.enter_agents(pid, &dir.join(&name), depth + 1, true, now);
                         }
+                    } else if name == JOURNAL {
+                        if !gone {
+                            changed |= self.read_journal_of(pid, &dir.join(&name), now);
+                        } else if let Some(t) = self.sessions.get_mut(&pid) {
+                            t.journals.remove(&dir.join(&name));
+                        }
                     } else if let Some(id) = meta_id(&name) {
                         if gone && mask & libc::IN_MOVED_FROM == 0 {
                             if let Some(t) = self.sessions.get_mut(&pid) {
@@ -540,6 +743,22 @@ impl Watcher {
                         } else if !gone {
                             changed |= self.read_agent(pid, &dir.join(&name), id, true, now);
                         }
+                    } else if let Some(id) = transcript_id(&name)
+                        && !gone
+                        && self
+                            .sessions
+                            .get(&pid)
+                            .is_some_and(|t| t.crew.agents.get(id).is_some_and(|a| a.end.is_none()))
+                        && interrupted(&dir.join(&name))
+                        && let Some(t) = self.sessions.get_mut(&pid)
+                    {
+                        // A working agent's transcript was written: stopped without a word in
+                        // its file (see the top of this file).
+                        let stop = Meta {
+                            stopped_by_user: Some(true),
+                            ..Meta::default()
+                        };
+                        changed |= t.crew.apply(id, &stop, now, t.started, now, true);
                     }
                 }
             }
@@ -547,7 +766,9 @@ impl Watcher {
         changed
     }
 
-    /// Events were lost (the queue overflowed): reads every agents folder again.
+    /// Events were lost (the queue overflowed): reads every agents folder again. Not as news: an
+    /// agent that ended and left the screen before stays gone (one still on screen ends as
+    /// usual).
     fn rescan(&mut self, now: i64) -> bool {
         let dirs: Vec<(PathBuf, u32)> = self
             .watches
@@ -560,9 +781,10 @@ impl Watcher {
         let mut changed = false;
         for (dir, pid) in dirs {
             if let Ok(rd) = std::fs::read_dir(&dir) {
+                changed |= self.read_journal_of(pid, &dir.join(JOURNAL), now);
                 for e in rd.flatten() {
                     if let Some(id) = e.file_name().to_str().and_then(meta_id) {
-                        changed |= self.read_agent(pid, &e.path(), id, true, now);
+                        changed |= self.read_agent(pid, &e.path(), id, false, now);
                     }
                 }
             }
@@ -660,6 +882,166 @@ mod tests {
         // A character outside the BMP counts twice, as in JavaScript.
         assert_eq!(project_key("/x/\u{1F600}"), "-x---");
         assert_eq!(project_key("/x/\u{e9}"), "-x--");
+    }
+
+    #[test]
+    fn an_agent_stopped_without_a_word_in_its_file_is_seen_in_its_transcript() {
+        assert_eq!(
+            transcript_id("agent-a5c70b4a7b22d1fea.jsonl"),
+            Some("a5c70b4a7b22d1fea")
+        );
+        assert_eq!(transcript_id("agent-a5c7.meta.json"), None);
+        assert_eq!(transcript_id("agent-.jsonl"), None);
+        assert_eq!(transcript_id("agent-../x.jsonl"), None);
+
+        let stop = br#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+"#;
+        assert!(ends_interrupted(stop));
+        let tool = br#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+        assert!(ends_interrupted(tool));
+        assert!(ends_interrupted(
+            br#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#
+        ));
+        // Still working: the interruption is not the last line, or it is only quoted.
+        let resumed = br#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"again"}]}}"#;
+        assert!(!ends_interrupted(resumed));
+        assert!(!ends_interrupted(
+            br#"{"type":"assistant","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#
+        ));
+        assert!(!ends_interrupted(
+            br#"{"type":"user","message":{"content":[{"type":"text","text":"say [Request interrupted by user]"}]}}"#
+        ));
+        // A half-written last line, garbage, nothing.
+        assert!(!ends_interrupted(
+            br#"{"type":"user","message":{"content":[{"ty"#
+        ));
+        assert!(!ends_interrupted(b"\xff\xfe not json"));
+        assert!(!ends_interrupted(b""));
+        assert!(!interrupted(Path::new("/nonexistent/agent-a1.jsonl")));
+    }
+
+    #[test]
+    fn bookkeeping_lines_after_an_interruption_do_not_hide_it() {
+        let stop = r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
+        let tail = format!(
+            "{stop}\n{{\"type\":\"api-request\"}}\n{{\"type\":\"system\",\"x\":1}}\n\n{{\"type\":\"last-prompt\"}}\n"
+        );
+        assert!(ends_interrupted(tail.as_bytes()));
+        // Bookkeeping only, no interruption before it; or a real turn follows the interruption.
+        assert!(!ends_interrupted(b"{\"type\":\"api-request\"}\n"));
+        let resumed = format!(
+            "{stop}\n{{\"type\":\"assistant\",\"message\":{{\"content\":[]}}}}\n{{\"type\":\"system\"}}\n"
+        );
+        assert!(!ends_interrupted(resumed.as_bytes()));
+        // A half-written line after the bookkeeping: still writing.
+        let half = format!("{stop}\n{{\"type\":\"api-req");
+        assert!(!ends_interrupted(half.as_bytes()));
+    }
+
+    #[test]
+    fn a_workflows_journal_ends_its_agents() {
+        let j = b"{\"type\":\"started\",\"key\":\"k\",\"agentId\":\"a1\"}\n\
+{\"type\":\"result\",\"key\":\"k\",\"agentId\":\"a1\",\"result\":\"ok\"}\n\
+{\"type\":\"failed\",\"key\":\"k2\",\"agentId\":\"a2\"}\nnot json\n{\"type\":\"result\"}\n";
+        assert_eq!(
+            parse_journal(j),
+            vec![
+                ("a1".to_string(), End::Finished),
+                ("a2".to_string(), End::Stopped)
+            ]
+        );
+
+        let path = std::env::temp_dir().join(format!("at-journal-{}", std::process::id()));
+        let line = |t: &str, id: &str| format!("{{\"type\":\"{t}\",\"agentId\":\"{id}\"}}\n");
+        std::fs::write(
+            &path,
+            format!("{}{}", line("started", "a1"), line("result", "a1")),
+        )
+        .unwrap();
+        let mut off = 0;
+        assert_eq!(
+            read_journal(&path, &mut off),
+            vec![("a1".to_string(), End::Finished)]
+        );
+        let first = off;
+        assert_eq!(
+            read_journal(&path, &mut off),
+            vec![],
+            "nothing new, nothing read"
+        );
+        // Only the new bytes count; a half-written last line waits for its end.
+        let mut s = std::fs::read_to_string(&path).unwrap();
+        s.push_str(&line("failed", "a2"));
+        s.push_str("{\"type\":\"result\",\"agentId\":\"a3");
+        std::fs::write(&path, &s).unwrap();
+        assert_eq!(
+            read_journal(&path, &mut off),
+            vec![("a2".to_string(), End::Stopped)]
+        );
+        assert!(off > first);
+        s.push_str("\"}\n");
+        std::fs::write(&path, &s).unwrap();
+        assert_eq!(
+            read_journal(&path, &mut off),
+            vec![("a3".to_string(), End::Finished)]
+        );
+        // Replaced by a shorter journal: read from the start.
+        std::fs::write(&path, line("result", "b1")).unwrap();
+        assert_eq!(
+            read_journal(&path, &mut off),
+            vec![("b1".to_string(), End::Finished)]
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(read_journal(Path::new("/nonexistent/journal.jsonl"), &mut 0).is_empty());
+    }
+
+    #[test]
+    fn workflow_agents_end_by_their_journal_and_are_named() {
+        let base = std::env::temp_dir().join(format!("at-agents-wf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("projects");
+        let cwd = "/work/wf";
+        let project = root.join(project_key(cwd));
+        let sid = "5e5e5e5e-aaaa";
+        let wf = project.join(sid).join("subagents/workflows/wf_1");
+        std::fs::create_dir_all(&wf).unwrap();
+        std::fs::write(project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+        let wfmeta = r#"{"agentType":"workflow-subagent","spawnDepth":1}"#;
+        for id in ["a1", "a2", "a3"] {
+            std::fs::write(wf.join(format!("agent-{id}.meta.json")), wfmeta).unwrap();
+        }
+        // Written before the watcher looks, in whatever order the folder lists.
+        std::fs::write(
+            wf.join("journal.jsonl"),
+            "{\"type\":\"started\",\"agentId\":\"a1\"}\n{\"type\":\"result\",\"agentId\":\"a1\"}\n",
+        )
+        .unwrap();
+        let mut w = Watcher::new();
+        // First look: a1 already ended (not shown), a2 and a3 work, with a name.
+        assert!(w.track(&rec(3, sid, cwd), root.clone(), false, 10));
+        let crew = w.crew(3).unwrap();
+        assert!(!crew.agents.contains_key("a1"));
+        assert_eq!(crew.working(), 2);
+        assert_eq!(crew.agents["a2"].what, WORKFLOW_LABEL);
+        // The journal grows: one finishes, one fails.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(wf.join("journal.jsonl"))
+                .unwrap();
+            writeln!(f, r#"{{"type":"result","agentId":"a2"}}"#).unwrap();
+            writeln!(f, r#"{{"type":"failed","agentId":"a3"}}"#).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(w.events(20));
+        let crew = w.crew(3).unwrap();
+        assert_eq!(crew.agents["a2"].end, Some((End::Finished, 20)));
+        assert_eq!(crew.agents["a3"].end, Some((End::Stopped, 20)));
+        assert_eq!(w.working(), 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -777,10 +1159,33 @@ mod tests {
         std::fs::create_dir_all(project.join("other-session/subagents")).unwrap();
         settle();
         assert!(!w.events(5));
-        // A second watcher started later sees the agents still working (a daemon restart).
+        // a2 is stopped by the session itself (TaskStop): only its transcript's end tells.
+        let log = agents.join("agent-a2.jsonl");
+        std::fs::write(
+            &log,
+            "{\"type\":\"assistant\",\"message\":{\"content\":[]}}\n",
+        )
+        .unwrap();
+        settle();
+        assert!(!w.events(6));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"user","message":{{"content":[{{"type":"text","text":"[Request interrupted by user]"}}]}}}}"#
+            )
+            .unwrap();
+        }
+        settle();
+        assert!(w.events(7));
+        assert_eq!(w.crew(7).unwrap().agents["a2"].end, Some((End::Stopped, 7)));
+        assert_eq!(w.working(), 1);
+        // A second watcher started later sees the agent still working, and not the stopped one
+        // (a daemon restart).
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(7, sid, cwd), root.clone(), false, 10));
-        assert_eq!(w2.crew(7).unwrap().working(), 2);
+        assert_eq!(w2.crew(7).unwrap().working(), 1);
         // The session ends: its folders are no longer watched.
         assert!(w.forget(7));
         assert!(w.watched().is_empty(), "{:?}", w.watched());
@@ -825,6 +1230,42 @@ mod tests {
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(9, new, cwd), root.clone(), false, 30));
         assert_eq!(w2.crew(9).unwrap().working(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agents_that_ended_before_do_not_celebrate_again() {
+        let base = std::env::temp_dir().join(format!("at-agents-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("projects");
+        let cwd = "/work/again";
+        let project = root.join(project_key(cwd));
+        let (first, second) = ("33333333-cccc", "44444444-dddd");
+        for (sid, json) in [
+            (first, r#"{"agentType":"x"}"#),
+            (second, r#"{"agentType":"x","finished":true}"#),
+        ] {
+            std::fs::create_dir_all(project.join(sid).join("subagents")).unwrap();
+            std::fs::write(project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+            std::fs::write(project.join(sid).join("subagents/agent-a1.meta.json"), json).unwrap();
+        }
+        let mut w = Watcher::new();
+        assert!(w.track(&rec(5, first, cwd), root.clone(), false, 10));
+        assert_eq!(w.crew(5).unwrap().working(), 1);
+        // It finishes, celebrates and leaves the screen.
+        let file = project.join(first).join("subagents/agent-a1.meta.json");
+        std::fs::write(&file, r#"{"agentType":"x","finished":true}"#).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(w.events(20));
+        assert!(w.prune(20 + CELEBRATE_MS + FADE_MS));
+        assert!(w.crew(5).unwrap().agents.is_empty());
+        // Events were lost: the folder is read again, and the finished agent stays gone.
+        assert!(!w.rescan(10_000));
+        assert!(w.crew(5).unwrap().agents.is_empty());
+        // /resume of an earlier conversation in the same process (written as it happens): its
+        // finished agents are its past.
+        w.track(&rec(5, second, cwd), root.clone(), true, 20_000);
+        assert!(w.crew(5).unwrap().agents.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -7,7 +7,7 @@ use super::font::Font;
 use super::pets::{Mood, Pet};
 use super::sessions::{Need, State};
 use crate::config::Pictures;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tiny_skia::{
     FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform,
 };
@@ -123,6 +123,8 @@ impl Job {
 enum Moment {
     /// Frame n of a loop drawn at f frames a second (kept once drawn).
     Loop(u32, u32),
+    /// Frames a and b of the two layers of a split picture, drawn at f frames a second.
+    Parts(u32, u32, u32),
     /// The moment (ms into the picture) of a picture drawn live.
     Live(f64),
 }
@@ -137,7 +139,7 @@ pub struct Composer {
     over: Option<Pixmap>,
     key: u64,
     /// The pictures drawn: where, and which of their frames.
-    slots: Vec<(Rect, u64)>,
+    slots: Vec<(Rect, u64, Option<Painted>)>,
 }
 
 impl Composer {
@@ -639,11 +641,26 @@ fn ago(ms: i64) -> String {
 pub struct Art {
     /// The pictures played so far, parsed once; `index` finds them by name.
     docs: Vec<Doc>,
+    /// Per picture: how to draw it in two layers, when its whole loop is too long.
+    splits: Vec<Option<Split>>,
+    /// Per picture: when it settles and its loop's length (when that fits LOOP_CAP_MS), and its
+    /// warm-up. Worked out once (walking the picture's nodes for them every frame cost more than
+    /// drawing it).
+    timing: Vec<(Option<(u64, u64)>, u64)>,
     index: HashMap<String, usize>,
     pictures: Pictures,
-    /// (picture, width, height, frame) -> pixels, for pictures that loop within a second or two.
-    cache: HashMap<(usize, u32, u32, u32, u32), Pixmap>,
+    /// (picture, width, height, frame rate) -> the frames of its loop, for pictures that repeat
+    /// within LOOP_CAP_MS (or stand still).
+    cache: HashMap<LoopKey, Loop>,
     cache_bytes: usize,
+    /// Loops that did not fit CACHE_MAX: drawn live.
+    too_big: HashSet<LoopKey>,
+    /// Pictures drawn live: the next few frames of each, drawn together (see `Ahead`).
+    ahead: HashMap<(LoopKey, i64), Ahead>,
+    ahead_bytes: usize,
+    /// How many times the pictures were changed (a picture's number in `docs` is not the same
+    /// picture after that).
+    sets: u32,
     scratch: Scratch,
     sprite: Option<Pixmap>,
     font: Option<Option<Font>>,
@@ -654,16 +671,319 @@ pub struct Art {
     pet_failed: Option<(String, Vec<u32>)>,
 }
 
-const CACHE_MAX: usize = 4 << 20;
+/// What the cached loops and the frames drawn ahead may hold in all (a loop: its frames' changes
+/// and one whole frame).
+const CACHE_MAX: usize = 8 << 20;
+
+/// Pictures whose animations all repeat within this many ms have their frames cached.
+const LOOP_CAP_MS: u64 = 30_000;
+
+/// How many frames of a loop are seen before the memory it needs is reckoned.
+const SAMPLE_FRAMES: u32 = 12;
+
+/// The most changes put together to reach a frame (a loop's next frame is one).
+const ROLL_MAX: u32 = 16;
+
+/// (picture, width, height, frame rate): one loop. A picture drawn in two layers (see Split) has
+/// a loop for each: its index with the layer shifted in above PART_SHIFT.
+type LoopKey = (usize, u32, u32, u32);
+
+const PART_SHIFT: u32 = 20;
+
+/// The key of layer `part` (0: the whole picture, 1: the lower layer, 2: the upper).
+fn part_key(pic: usize, part: usize, w: u32, h: u32, fps: u32) -> LoopKey {
+    (pic | part << PART_SHIFT, w, h, fps)
+}
+
+/// A picture whose whole loop is too long to keep (its waves repeat every 2 s, its body every
+/// 24 s): drawn as two layers, each kept as a loop of its own, the upper one over the lower.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Split {
+    /// The lower layer is the picture's first `k` parts.
+    k: usize,
+    /// Each layer's (settle, period) in ms.
+    lower: (u64, u64),
+    upper: (u64, u64),
+}
+
+/// The longest loop the lower layer of a split picture may have (it is kept whole in frames).
+const SPLIT_CAP_MS: u64 = 4000;
+
+/// The frames in a loop of `period` ms at `fps`.
+fn loop_frames(period: u64, fps: u32) -> u32 {
+    (period.saturating_mul(fps as u64) / 1000).clamp(1, u32::MAX as u64) as u32
+}
+
+/// What one frame of a loop changed from the one before it: the runs of pixels (in the
+/// picture, row after row) that differ, with their new pixels, and the smallest rectangle
+/// holding them (what the compositor is told). No runs: nothing changed.
+struct Delta {
+    /// How wide the picture is.
+    width: u32,
+    rect: Rect,
+    /// (first pixel, how many): in order, apart. A run with CLEARED set is all transparent, and
+    /// has no pixels in `data` (what a moving ring leaves behind).
+    runs: Vec<(u32, u32)>,
+    /// The other runs' pixels, one after the other.
+    data: Vec<u8>,
+}
+
+/// Marks a run of transparent pixels (see Delta).
+const CLEARED: u32 = 1 << 31;
+
+/// Equal pixels between two changed ones that still make one run (a run costs eight bytes).
+const RUN_GAP: usize = 6;
+
+impl Delta {
+    /// What `new` changes in `old` (premultiplied pixels, `w` wide).
+    fn between(old: &[u8], new: &[u8], w: usize) -> Delta {
+        let w = w.max(1);
+        let (old, new) = (old.as_chunks::<4>().0, new.as_chunks::<4>().0);
+        let n = old.len().min(new.len());
+        let mut d = Delta {
+            width: w as u32,
+            rect: (0, 0, 0, 0),
+            runs: vec![],
+            data: vec![],
+        };
+        let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+        let mut i = 0;
+        while i < n {
+            if old[i] == new[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let (mut end, mut j, mut same) = (i + 1, i + 1, 0);
+            while j < n && same < RUN_GAP {
+                if old[j] != new[j] {
+                    end = j + 1;
+                    same = 0;
+                } else {
+                    same += 1;
+                }
+                j += 1;
+            }
+            if new[start..end].iter().all(|px| *px == [0; 4]) {
+                d.runs.push((start as u32, (end - start) as u32 | CLEARED));
+            } else {
+                d.runs.push((start as u32, (end - start) as u32));
+                for px in &new[start..end] {
+                    d.data.extend_from_slice(px);
+                }
+            }
+            let (ya, yb) = (start / w, (end - 1) / w);
+            y0 = y0.min(ya);
+            y1 = y1.max(yb + 1);
+            if ya == yb {
+                x0 = x0.min(start % w);
+                x1 = x1.max((end - 1) % w + 1);
+            } else {
+                x0 = 0;
+                x1 = w;
+            }
+            i = end;
+        }
+        if !d.runs.is_empty() {
+            d.rect = (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
+        }
+        // What it holds is what the cache counts (a vector grown by pushes holds up to twice).
+        d.data.shrink_to_fit();
+        d.runs.shrink_to_fit();
+        d
+    }
+
+    /// What it holds, in bytes.
+    fn bytes(&self) -> usize {
+        self.data.len() + self.runs.len() * 8
+    }
+
+    /// Puts its pixels into `dst` as they are, the picture's corner at (x, y); the part of
+    /// `dst` it may have changed (None: nothing).
+    fn put(&self, dst: &mut Pixmap, x: i32, y: i32) -> Option<Rect> {
+        let w = self.width as usize;
+        let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+        let stride = dst.width() as usize * 4;
+        let pixels = dst.data_mut();
+        let mut at = 0;
+        for &(first, len) in &self.runs {
+            let clear = len & CLEARED != 0;
+            let (mut p, mut left) = (first as usize, (len & !CLEARED) as usize);
+            while left > 0 {
+                let (px, py) = (p % w, p / w);
+                let seg = left.min(w - px);
+                let (cx, cy) = (x + px as i32, y + py as i32);
+                // The part of this row's piece on `dst`.
+                let (from, to) = ((cx).max(0), (cx + seg as i32).min(dw));
+                if cy >= 0 && cy < dh && to > from {
+                    let src = at + (from - cx) as usize * 4;
+                    let n = (to - from) as usize * 4;
+                    let d = cy as usize * stride + from as usize * 4;
+                    let to = pixels.get_mut(d..d + n)?;
+                    if clear {
+                        to.fill(0);
+                    } else {
+                        to.copy_from_slice(self.data.get(src..src + n)?);
+                    }
+                }
+                if !clear {
+                    at += seg * 4;
+                }
+                p += seg;
+                left -= seg;
+            }
+        }
+        if self.runs.is_empty() {
+            return None;
+        }
+        clip(
+            (x + self.rect.0, y + self.rect.1, self.rect.2, self.rect.3),
+            dst.width(),
+            dst.height(),
+        )
+    }
+}
+
+/// How a picture is drawn in two layers: the most parts (bottom first) that repeat within
+/// SPLIT_CAP_MS, with the rest above them repeating within LOOP_CAP_MS. None when the picture's
+/// loop is short, or it can't be so divided.
+fn split_of(d: &Doc, whole: Option<(u64, u64)>) -> Option<Split> {
+    let n = d.parts();
+    if n < 2 || whole.is_some_and(|(_, p)| p <= SPLIT_CAP_MS) {
+        return None;
+    }
+    (1..n).rev().find_map(|k| {
+        Some(Split {
+            k,
+            lower: d.steady_of(0..k, SPLIT_CAP_MS)?,
+            upper: d.steady_of(k..n, LOOP_CAP_MS)?,
+        })
+    })
+}
+
+/// The frame of a loop with (settle, period) at time `t` ms, `fps` frames a second.
+fn loop_frame((settle, period): (u64, u64), t: f64, fps: u32) -> u32 {
+    let frames = loop_frames(period, fps);
+    let at = (((t - settle as f64).max(0.0) as u64 % period.max(1)) * fps as u64 / 1000) as u32;
+    at % frames
+}
+
+/// The smallest rectangle holding every pixel of `p` that is not transparent (empty: none).
+fn content_of(p: &Pixmap) -> Rect {
+    let w = p.width() as usize;
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+    for (y, row) in p.data().chunks_exact((w * 4).max(4)).enumerate() {
+        let px = row.as_chunks::<4>().0;
+        let (Some(a), Some(b)) = (
+            px.iter().position(|c| c[3] != 0),
+            px.iter().rposition(|c| c[3] != 0),
+        ) else {
+            continue;
+        };
+        x0 = x0.min(a);
+        x1 = x1.max(b + 1);
+        y0 = y0.min(y);
+        y1 = y + 1;
+    }
+    if y1 <= y0 {
+        return (0, 0, 0, 0);
+    }
+    (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32)
+}
+
+/// Puts `r` of `src` over `dst`, `src`'s corner at (x, y) (premultiplied).
+fn blend_at(dst: &mut Pixmap, src: &Pixmap, (x, y): (i32, i32), r: Rect) {
+    let Some(r) = clip(r, src.width(), src.height()) else {
+        return;
+    };
+    let Some((cx, cy, cw, ch)) = clip((x + r.0, y + r.1, r.2, r.3), dst.width(), dst.height())
+    else {
+        return;
+    };
+    let (ds, ss) = (dst.width() as usize * 4, src.width() as usize * 4);
+    let (sdata, ddata) = (src.data(), dst.data_mut());
+    for row in 0..ch {
+        let d = (cy + row) as usize * ds + cx as usize * 4;
+        let s = (cy + row - y) as usize * ss + (cx - x) as usize * 4;
+        let n = cw as usize * 4;
+        let (Some(from), Some(to)) = (sdata.get(s..s + n), ddata.get_mut(d..d + n)) else {
+            return;
+        };
+        for (dp, sp) in to
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(from.as_chunks::<4>().0)
+        {
+            match sp[3] {
+                0 => {}
+                255 => *dp = *sp,
+                a => {
+                    let k = 255 - a as u32;
+                    for c in 0..4 {
+                        dp[c] = (sp[c] as u32 + (dp[c] as u32 * k + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A loop's frames: kept as what each changed from the frame before, so that a picture that
+/// moves in a corner costs its corner (in memory, copying and what the compositor is told).
+struct Loop {
+    frames: u32,
+    /// What it holds, in bytes.
+    bytes: usize,
+    /// How many of its frames have kept their change.
+    seen: u32,
+    /// Where anything in `pix` is (None: not looked for since it was drawn).
+    content: Option<Rect>,
+    /// The frame `pix` holds (None: not drawn yet).
+    at: Option<u32>,
+    pix: Pixmap,
+    /// Per frame: what it changed from the one before (None: not seen going by yet).
+    deltas: Vec<Option<Delta>>,
+}
+
+/// Frames drawn together, for a picture that is drawn live: the code that draws a picture and
+/// the memory it touches are cold when a frame comes only every 70 ms and take several times what
+/// they take in a row, so the next AHEAD_FRAMES frames are drawn in one go and handed out as they
+/// come.
+struct Ahead {
+    /// The frame (steps of 1000 / fps ms) the first pixmap shows.
+    first: i64,
+    /// How many frames it draws at once.
+    frames: usize,
+    pix: Vec<Pixmap>,
+}
+
+/// How many frames a live picture draws in one go.
+const AHEAD_FRAMES: usize = 6;
+
+/// What a picture's place on the frame holds: that frame of that loop, whole.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Painted {
+    key: LoopKey,
+    frame: u32,
+    /// Which set of pictures the key's picture number was of (see Art::sets).
+    sets: u32,
+}
 
 impl Art {
     pub fn new(pictures: &Pictures) -> Art {
         Art {
             docs: vec![],
+            timing: vec![],
+            splits: vec![],
             index: HashMap::new(),
             pictures: pictures.clone(),
             cache: HashMap::new(),
             cache_bytes: 0,
+            too_big: HashSet::new(),
+            ahead: HashMap::new(),
+            ahead_bytes: 0,
+            sets: 0,
             scratch: Scratch::default(),
             sprite: None,
             font: None,
@@ -728,10 +1048,16 @@ impl Art {
     pub fn set_pictures(&mut self, p: &Pictures) {
         if *p != self.pictures {
             self.pictures = p.clone();
+            self.sets = self.sets.wrapping_add(1);
             self.docs.clear();
+            self.timing.clear();
+            self.splits.clear();
             self.index.clear();
             self.cache.clear();
             self.cache_bytes = 0;
+            self.too_big.clear();
+            self.ahead.clear();
+            self.ahead_bytes = 0;
         }
     }
 
@@ -744,6 +1070,9 @@ impl Art {
                 return Some(*i);
             }
             if let Some(d) = super::pictures::svg(&name).and_then(|s| Doc::parse(&s).ok()) {
+                let steady = d.steady(LOOP_CAP_MS);
+                self.timing.push((steady, d.warmup_ms()));
+                self.splits.push(split_of(&d, steady));
                 self.docs.push(d);
                 self.index.insert(name, self.docs.len() - 1);
                 return Some(self.docs.len() - 1);
@@ -757,12 +1086,14 @@ impl Art {
     }
 
     /// Frames per second worth drawing for a state: sleeping moves slowly (a third), the
-    /// beacon gently (two thirds); building and celebrating get the full rate.
+    /// beacon gently (two thirds); building and celebrating get the full rate. Never below
+    /// MIN_FPS (or the setting itself, if that is lower): fewer frames look like stutter.
     pub fn fps(state: State, fps: u32) -> u32 {
         let fps = fps.clamp(5, 60);
+        let floor = super::MIN_FPS.min(fps);
         match state {
-            State::Idle | State::Limit => (fps / 3).max(5),
-            State::Waiting => (fps * 2 / 3).max(5),
+            State::Idle | State::Limit => (fps / 3).max(floor),
+            State::Waiting => (fps * 2 / 3).max(floor),
             _ => fps,
         }
     }
@@ -835,9 +1166,10 @@ impl Art {
                 back.data_mut().copy_from_slice(u.data());
                 comp.under = Some(u);
             }
-            for j in &jobs {
-                self.draw_job(&mut back.as_mut(), j, fps, now, false);
-            }
+            let painted: Vec<Option<Painted>> = jobs
+                .iter()
+                .map(|j| self.draw_job(&mut back.as_mut(), j, fps, now, false))
+                .collect();
             let mut o = Pixmap::new(bw, bh)?;
             if self.paint_over(
                 &mut o.as_mut(),
@@ -855,10 +1187,17 @@ impl Art {
             }
             comp.back = Some(back);
             comp.key = key;
-            comp.slots = jobs.iter().zip(ids).map(|(j, id)| (j.rect, id)).collect();
+            comp.slots = jobs
+                .iter()
+                .zip(ids)
+                .zip(painted)
+                .map(|((j, id), p)| (j.rect, id, p))
+                .collect();
             return Some((0, 0, bw as i32, bh as i32));
         }
         let back = comp.back.as_mut()?;
+        // Nothing under or over the pictures: a loop's frame is put in by what it changes.
+        let by_steps = comp.under.is_none() && comp.over.is_none();
         let mut dirty: Option<Rect> = None;
         for (k, j) in jobs.iter().enumerate() {
             if comp.slots[k].1 == ids[k] {
@@ -868,12 +1207,27 @@ impl Art {
             let Some(r) = clip(j.rect, bw, bh) else {
                 continue;
             };
+            if by_steps && let Some((c, p)) = self.step_loop(back, j, fps, now, comp.slots[k].2) {
+                comp.slots[k].2 = Some(p);
+                if let Some(c) = c {
+                    dirty = Some(dirty.map_or(c, |d| union(d, c)));
+                }
+                continue;
+            }
+            if by_steps && let Some(c) = self.draw_layers(back, j, fps, now) {
+                comp.slots[k].2 = None;
+                dirty = Some(dirty.map_or(c, |d| union(d, c)));
+                continue;
+            }
+            // A picture copied in whole (nothing under it) needs nothing cleared first.
+            let whole_copy = comp.under.is_none() && j.pet.is_none() && !j.passing();
             match &comp.under {
                 Some(u) => copy_rect(back, u, r),
-                None => clear_rect(back, r),
+                None if !whole_copy => clear_rect(back, r),
+                None => {}
             }
             // Nothing under him: his frame's pixels go in as they are.
-            self.draw_job(&mut back.as_mut(), j, fps, now, comp.under.is_none());
+            comp.slots[k].2 = self.draw_job(&mut back.as_mut(), j, fps, now, comp.under.is_none());
             if let Some(o) = &comp.over {
                 blend_rect(back, o, r);
             }
@@ -988,10 +1342,17 @@ impl Art {
     }
 
     /// Draws one picture: copied as it is when `copy` (nothing under it), else over what is there.
-    fn draw_job(&mut self, pm: &mut PixmapMut, j: &Job, fps: u32, now: i64, copy: bool) {
+    fn draw_job(
+        &mut self,
+        pm: &mut PixmapMut,
+        j: &Job,
+        fps: u32,
+        now: i64,
+        copy: bool,
+    ) -> Option<Painted> {
         let (x, y, w, h) = j.rect;
         if w <= 0 || h <= 0 {
-            return;
+            return None;
         }
         let paint = PixmapPaint {
             opacity: j.alpha,
@@ -1007,9 +1368,9 @@ impl Art {
                     pm.draw_pixmap(x, y, sp.as_ref(), &paint, Transform::identity(), None);
                 }
             }
-            return;
+            return None;
         }
-        self.sprite(
+        let painted = self.sprite(
             j.role,
             j.since,
             w as u32,
@@ -1022,6 +1383,7 @@ impl Art {
                 None => pm.draw_pixmap(x, y, sp.as_ref(), &paint, Transform::identity(), None),
             },
         );
+        painted.filter(|_| !j.passing())
     }
 
     /// Which frame a picture shows now (equal ids: the same pixels).
@@ -1035,10 +1397,11 @@ impl Art {
         }
         match self.moment(j.role, j.since, w, ht, fps, now) {
             Some((pic, Moment::Loop(frame, f))) => (pic, 0u8, frame, f).hash(&mut h),
+            Some((pic, Moment::Parts(a, b, f))) => (pic, 3u8, a, b, f).hash(&mut h),
             Some((pic, Moment::Live(t))) => (pic, 1u8, t.to_bits()).hash(&mut h),
             None => 2u8.hash(&mut h),
         }
-        (w, ht, j.alpha.to_bits()).hash(&mut h);
+        (self.sets, w, ht, j.alpha.to_bits()).hash(&mut h);
         h.finish()
     }
 
@@ -1247,8 +1610,8 @@ impl Art {
         }
     }
 
-    /// The frame of a role's picture at `now`: a frame of its loop (kept once drawn) when the
-    /// whole loop fits in half the cache, else the moment, quantised to the frame rate.
+    /// The frame of a role's picture at `now`: a frame of its loop (kept once drawn) when it has
+    /// settled into one that fits the cache, else the moment, quantised to the frame rate.
     fn moment(
         &mut self,
         role: Role,
@@ -1259,21 +1622,187 @@ impl Art {
         now: i64,
     ) -> Option<(usize, Moment)> {
         let pic = self.doc(role)?;
-        let doc = &self.docs[pic];
-        let t = (now - since).max(0) as f64 + doc.warmup_ms() as f64;
+        let (steady, warmup) = *self.timing.get(pic)?;
+        let t = (now - since).max(0) as f64 + warmup as f64;
         let fps = Art::fps(role.pace(), fps).max(1);
-        if let Some(period) = doc.period_ms(2000) {
-            let frames = (period * fps as u64 / 1000).max(1);
-            if frames as usize * (w as usize * h as usize * 4) <= CACHE_MAX / 2 {
-                let frame = ((t as u64 % period) * fps as u64 / 1000) as u32 % frames as u32;
-                return Some((pic, Moment::Loop(frame, fps)));
-            }
+        if let Some((settle, period)) = steady
+            && t >= settle as f64
+            && !self.too_big.contains(&(pic, w, h, fps))
+        {
+            let frames = loop_frames(period, fps);
+            let frame = (((t - settle as f64) as u64 % period.max(1)) * fps as u64 / 1000) as u32;
+            return Some((pic, Moment::Loop(frame % frames, fps)));
+        }
+        if let Some(Some(sp)) = self.splits.get(pic)
+            && t >= sp.lower.0.max(sp.upper.0) as f64
+            && !self.too_big.contains(&part_key(pic, 1, w, h, fps))
+            && !self.too_big.contains(&part_key(pic, 2, w, h, fps))
+        {
+            let (a, b) = (loop_frame(sp.lower, t, fps), loop_frame(sp.upper, t, fps));
+            return Some((pic, Moment::Parts(a, b, fps)));
         }
         // Live: quantised to the frame rate so equal moments look equal.
         let step = 1000.0 / fps as f64;
         Some((pic, Moment::Live((t / step).floor() * step)))
     }
 
+    /// The loop's frame `frame` as a whole picture, drawn when it is new: the frame it holds
+    /// moves on by the changes already seen, and by drawing the frames between that were not (each
+    /// keeps its change). None: the loop is too big for the cache, or can't be drawn.
+    fn loop_pix(&mut self, key: LoopKey, frame: u32) -> Option<&Pixmap> {
+        let (id, w, h, fps) = key;
+        let (pic, part) = (id & ((1 << PART_SHIFT) - 1), id >> PART_SHIFT);
+        if self.too_big.contains(&key) {
+            return None;
+        }
+        let split = self.splits.get(pic).copied().flatten();
+        let (settle, period) = match (part, split) {
+            (0, _) => self.timing.get(pic)?.0?,
+            (1, Some(sp)) => sp.lower,
+            (2, Some(sp)) => sp.upper,
+            _ => return None,
+        };
+        let frames = loop_frames(period, fps);
+        let frame = frame % frames;
+        let whole = w as usize * h as usize * 4;
+        if !self.cache.contains_key(&key) {
+            if whole > CACHE_MAX / 4 || !self.make_room(whole, Some(key)) {
+                self.too_big.insert(key);
+                return None;
+            }
+            self.cache_bytes += whole;
+            self.cache.insert(
+                key,
+                Loop {
+                    frames,
+                    bytes: whole,
+                    seen: 0,
+                    content: None,
+                    at: None,
+                    pix: Pixmap::new(w, h)?,
+                    deltas: (0..frames).map(|_| None).collect(),
+                },
+            );
+        }
+        let mut kept = 0;
+        if self.cache.get(&key)?.at != Some(frame) {
+            // The frames to pass through, one after the other: just this one when the loop holds
+            // no frame yet or is far behind.
+            let at = self.cache.get(&key)?.at;
+            let steps = at.map_or(1, |at| (frame + frames - at) % frames);
+            let (first, steps) = match at {
+                Some(at) if steps <= ROLL_MAX => (at + 1, steps),
+                _ => (frame, 1),
+            };
+            for s in 0..steps {
+                let i = (first + s) % frames;
+                let ft = settle as f64 + i as f64 * 1000.0 / fps.max(1) as f64;
+                let lc = self.cache.get_mut(&key)?;
+                if let Some(Some(d)) = lc.deltas.get(i as usize)
+                    && lc.at.is_some_and(|at| (at + 1) % frames == i)
+                {
+                    d.put(&mut lc.pix, 0, 0);
+                    lc.content = lc.content.map(|c| union(c, d.rect));
+                    lc.at = Some(i);
+                    continue;
+                }
+                let doc = self.docs.get(pic)?;
+                let tmp = match &mut self.sprite {
+                    Some(p) if p.width() == w && p.height() == h => {
+                        p.fill(tiny_skia::Color::TRANSPARENT);
+                        p
+                    }
+                    slot => slot.insert(Pixmap::new(w, h)?),
+                };
+                match (part, split) {
+                    (1, Some(sp)) => doc.draw_parts(
+                        0..sp.k,
+                        ft,
+                        &mut tmp.as_mut(),
+                        AREA,
+                        true,
+                        &mut self.scratch,
+                    ),
+                    (2, Some(sp)) => doc.draw_parts(
+                        sp.k..doc.parts(),
+                        ft,
+                        &mut tmp.as_mut(),
+                        AREA,
+                        true,
+                        &mut self.scratch,
+                    ),
+                    _ => doc.draw(ft, &mut tmp.as_mut(), AREA, 1.0, true, &mut self.scratch),
+                }
+                let before = lc.content.take();
+                if lc.at.is_some_and(|at| (at + 1) % frames == i)
+                    && let Some(slot) = lc.deltas.get_mut(i as usize)
+                    && slot.is_none()
+                {
+                    let d = Delta::between(lc.pix.data(), tmp.data(), w as usize);
+                    kept += d.bytes();
+                    lc.seen += 1;
+                    lc.content = before.map(|c| union(c, d.rect));
+                    *slot = Some(d);
+                }
+                std::mem::swap(&mut lc.pix, tmp);
+                lc.at = Some(i);
+            }
+        }
+        if kept > 0 {
+            // The loop grows by what its new frames changed: it may push the others out, but if it
+            // is too big all by itself it is not kept.
+            // Some frames in, what the whole loop will need is known well enough: a loop that
+            // will not fit is not drawn to the end (and so not drawn twice) to find out.
+            let projected = self.cache.get(&key).map_or(0, |l| {
+                let moved = (l.bytes + kept).saturating_sub(whole);
+                whole + moved * l.frames as usize / l.seen.max(1) as usize
+            });
+            let too_much = self
+                .cache
+                .get(&key)
+                .is_some_and(|l| l.seen >= SAMPLE_FRAMES)
+                && projected > CACHE_MAX;
+            if too_much || !self.make_room(kept, Some(key)) {
+                if let Some(l) = self.cache.remove(&key) {
+                    self.cache_bytes = self.cache_bytes.saturating_sub(l.bytes);
+                }
+                self.too_big.insert(key);
+                return None;
+            }
+            self.cache_bytes += kept;
+            if let Some(l) = self.cache.get_mut(&key) {
+                l.bytes += kept;
+            }
+        }
+        self.cache.get(&key).map(|l| &l.pix)
+    }
+
+    /// Makes room for `more` bytes: the frames drawn ahead go first, then the loops but `keep`.
+    /// Whether it fits now.
+    fn make_room(&mut self, more: usize, keep: Option<LoopKey>) -> bool {
+        if self.cache_bytes + self.ahead_bytes + more <= CACHE_MAX {
+            return true;
+        }
+        self.ahead.clear();
+        self.ahead_bytes = 0;
+        if self.cache_bytes + more > CACHE_MAX {
+            // (Its other layers stay too: a picture needs them together.)
+            let group = |k: &LoopKey| (k.0 & ((1 << PART_SHIFT) - 1), k.1, k.2, k.3);
+            self.cache
+                .retain(|k, _| keep.is_some_and(|keep| group(k) == group(&keep)));
+            self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
+        }
+        self.cache_bytes + more <= CACHE_MAX
+    }
+
+    /// The loop's time for `frame`.
+    fn loop_time(&self, pic: usize, frame: u32, fps: u32) -> f64 {
+        let settle = self.timing.get(pic).and_then(|t| t.0).map_or(0, |s| s.0);
+        settle as f64 + frame as f64 * 1000.0 / fps.max(1) as f64
+    }
+
+    /// Draws a role's picture, handing its pixels to `use_it`. What it painted, when that was a
+    /// frame of a loop.
     #[allow(clippy::too_many_arguments)]
     fn sprite(
         &mut self,
@@ -1284,52 +1813,181 @@ impl Art {
         fps: u32,
         now: i64,
         use_it: impl FnOnce(&Pixmap),
-    ) {
-        let Some((pic, moment)) = self.moment(role, since, w, h, fps, now) else {
-            return;
-        };
-        let doc = &self.docs[pic];
-        match moment {
-            Moment::Loop(frame, fps) => {
-                let key = (pic, w, h, frame, fps);
-                if let Some(p) = self.cache.get(&key) {
+    ) -> Option<Painted> {
+        let (pic, moment) = self.moment(role, since, w, h, fps, now)?;
+        let t = match moment {
+            Moment::Loop(frame, f) => {
+                let key = (pic, w, h, f);
+                if let Some(p) = self.loop_pix(key, frame) {
                     use_it(p);
-                    return;
+                    return Some(Painted {
+                        key,
+                        frame,
+                        sets: self.sets,
+                    });
                 }
-                let Some(mut p) = Pixmap::new(w, h) else {
-                    return;
-                };
-                let ft = doc.warmup_ms() as f64 + frame as f64 * 1000.0 / fps as f64;
-                doc.draw(ft, &mut p.as_mut(), AREA, 1.0, true, &mut self.scratch);
-                use_it(&p);
-                if self.cache_bytes + p.data().len() > CACHE_MAX {
-                    self.cache.clear();
-                    self.cache_bytes = 0;
-                }
-                self.cache_bytes += p.data().len();
-                self.cache.insert(key, p);
+                self.loop_time(pic, frame, f)
             }
-            Moment::Live(t) => {
-                let sprite = match &mut self.sprite {
-                    Some(p) if p.width() == w && p.height() == h => {
-                        p.fill(tiny_skia::Color::TRANSPARENT);
-                        p
+            Moment::Parts(a, b, f) => {
+                let (ka, kb) = (part_key(pic, 1, w, h, f), part_key(pic, 2, w, h, f));
+                if self.parts_pix(ka, a, kb, b) {
+                    let content = self.layer_content(kb);
+                    let tmp = match &mut self.sprite {
+                        Some(p) if p.width() == w && p.height() == h => p,
+                        slot => slot.insert(Pixmap::new(w, h)?),
+                    };
+                    if let (Some(lower), Some(upper)) = (self.cache.get(&ka), self.cache.get(&kb)) {
+                        tmp.data_mut().copy_from_slice(lower.pix.data());
+                        blend_at(tmp, &upper.pix, (0, 0), content);
+                        use_it(tmp);
+                        return None;
                     }
-                    slot => match Pixmap::new(w, h) {
-                        Some(p) => slot.insert(p),
-                        None => return,
-                    },
+                }
+                let warmup = self.timing.get(pic).map_or(0, |t| t.1);
+                let t = (now - since).max(0) as f64 + warmup as f64;
+                (t * f as f64 / 1000.0).floor() * 1000.0 / f as f64
+            }
+            Moment::Live(t) => t,
+        };
+        let fps = Art::fps(role.pace(), fps).max(1);
+        let n = (t * fps as f64 / 1000.0).round() as i64;
+        let p = self.ahead_pix((pic, w, h, fps), since, n)?;
+        use_it(p);
+        None
+    }
+
+    /// Brings both layers of a split picture to their frames: whether both are kept.
+    fn parts_pix(&mut self, lower: LoopKey, a: u32, upper: LoopKey, b: u32) -> bool {
+        self.loop_pix(lower, a).is_some()
+            && self.loop_pix(upper, b).is_some()
+            && self.cache.contains_key(&lower)
+    }
+
+    /// Where anything is in a layer's current frame.
+    fn layer_content(&mut self, key: LoopKey) -> Rect {
+        self.cache.get_mut(&key).map_or((0, 0, 0, 0), |l| {
+            *l.content.get_or_insert_with(|| content_of(&l.pix))
+        })
+    }
+
+    /// Puts the frame of a split picture into `back` (its lower layer as it is, the upper over
+    /// it), when its job is a plain one. The part of `back` it covers.
+    fn draw_layers(&mut self, back: &mut Pixmap, j: &Job, fps: u32, now: i64) -> Option<Rect> {
+        if j.pet.is_some() || j.grow.is_some() || j.alpha < 1.0 {
+            return None;
+        }
+        let (w, h) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
+        let (pic, Moment::Parts(a, b, f)) = self.moment(j.role, j.since, w, h, fps, now)? else {
+            return None;
+        };
+        let (ka, kb) = (part_key(pic, 1, w, h, f), part_key(pic, 2, w, h, f));
+        if !self.parts_pix(ka, a, kb, b) {
+            return None;
+        }
+        let content = self.layer_content(kb);
+        let (lower, upper) = (self.cache.get(&ka)?, self.cache.get(&kb)?);
+        copy_pixmap(&mut back.as_mut(), &lower.pix, j.rect.0, j.rect.1);
+        blend_at(back, &upper.pix, (j.rect.0, j.rect.1), content);
+        clip(j.rect, back.width(), back.height())
+    }
+
+    /// Frame `n` (steps of 1000 / fps ms) of a picture drawn live: the frames from it on are
+    /// drawn together when it is not among those drawn already.
+    fn ahead_pix(&mut self, key: LoopKey, since: i64, n: i64) -> Option<&Pixmap> {
+        let (pic, w, h, fps) = key;
+        let whole = w as usize * h as usize * 4;
+        let id = (key, since);
+        let fresh = match self.ahead.get(&id) {
+            Some(a) => !(a.first..a.first + a.pix.len() as i64).contains(&n),
+            None => {
+                // Several frames at once when they fit beside the loops (the other pictures'
+                // go first), else one at a time.
+                let room = |a: &Art| CACHE_MAX.saturating_sub(a.cache_bytes + a.ahead_bytes);
+                if room(self) < whole * AHEAD_FRAMES {
+                    self.ahead.clear();
+                    self.ahead_bytes = 0;
+                }
+                let frames = if room(self) >= whole * AHEAD_FRAMES {
+                    AHEAD_FRAMES
+                } else {
+                    1
                 };
-                doc.draw(t, &mut sprite.as_mut(), AREA, 1.0, true, &mut self.scratch);
-                use_it(sprite);
+                self.ahead_bytes += whole * frames;
+                self.ahead.insert(
+                    id,
+                    Ahead {
+                        first: n,
+                        frames,
+                        pix: vec![],
+                    },
+                );
+                true
+            }
+        };
+        if fresh {
+            let doc = self.docs.get(pic)?;
+            let a = self.ahead.get_mut(&id)?;
+            a.first = n;
+            while a.pix.len() < a.frames {
+                a.pix.push(Pixmap::new(w, h)?);
+            }
+            for (k, p) in a.pix.iter_mut().enumerate() {
+                p.fill(tiny_skia::Color::TRANSPARENT);
+                let t = (n + k as i64) as f64 * 1000.0 / fps as f64;
+                doc.draw(t, &mut p.as_mut(), AREA, 1.0, true, &mut self.scratch);
             }
         }
+        let a = self.ahead.get(&id)?;
+        a.pix.get(usize::try_from(n - a.first).ok()?)
+    }
+
+    /// Brings the next frame of a loop into `back` by what it changes, when the picture's place
+    /// holds the frame before (`prev`) and the change is known: what changed (None: nothing) and
+    /// what the place holds now. None: not that case, draw the picture.
+    fn step_loop(
+        &mut self,
+        back: &mut Pixmap,
+        j: &Job,
+        fps: u32,
+        now: i64,
+        prev: Option<Painted>,
+    ) -> Option<(Option<Rect>, Painted)> {
+        if j.pet.is_some() || j.grow.is_some() || j.alpha < 1.0 {
+            return None;
+        }
+        let prev = prev?;
+        let (w, h) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
+        let (pic, Moment::Loop(frame, f)) = self.moment(j.role, j.since, w, h, fps, now)? else {
+            return None;
+        };
+        let key = (pic, w, h, f);
+        let now = Painted {
+            key,
+            frame,
+            sets: self.sets,
+        };
+        let lc = self.cache.get(&key)?;
+        // (After new pictures the same number is another picture.)
+        if prev.key != key || prev.sets != self.sets || prev.frame >= lc.frames {
+            return None;
+        }
+        if prev.frame == frame {
+            return Some((None, now));
+        }
+        if (prev.frame + 1) % lc.frames != frame {
+            return None;
+        }
+        let d = lc.deltas.get(frame as usize)?.as_ref()?;
+        Some((d.put(back, j.rect.0, j.rect.1), now))
     }
 
     /// Frees cached frames (the overlay hid, or its size changed).
     pub fn trim(&mut self) {
         self.cache.clear();
         self.cache_bytes = 0;
+        self.too_big.clear();
+        self.ahead.clear();
+        self.ahead_bytes = 0;
         self.sprite = None;
     }
 
@@ -1584,6 +2242,26 @@ fn draw_close(pm: &mut PixmapMut, scale: f32, (x, y, w, h): (i32, i32, i32, i32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_state_draws_below_the_floor() {
+        for setting in 5..=60u32 {
+            for state in [
+                State::Idle,
+                State::Limit,
+                State::Waiting,
+                State::Working,
+                State::Done,
+            ] {
+                let f = Art::fps(state, setting);
+                assert!(
+                    f >= setting.min(crate::overlay::MIN_FPS),
+                    "{state:?} {setting}"
+                );
+                assert!(f <= setting, "{state:?} {setting}");
+            }
+        }
+    }
 
     fn cell(state: State) -> Cell {
         Cell {
@@ -2074,6 +2752,389 @@ mod tests {
     }
 
     #[test]
+    fn a_pictures_timing_is_worked_out_once() {
+        let mut art = Art::new(&Pictures::default());
+        // Building loops within the cap (its frames are cached); sleeping starts 4 s in, in its
+        // loop of 18 s; the celebration's confetti never repeats within the cap: drawn live.
+        let work = Role::Session(State::Working);
+        let sleep = Role::Session(State::Idle);
+        let done = Role::Session(State::Done);
+        let (w, h) = (64, 64);
+        assert!(matches!(
+            art.moment(work, 0, w, h, 15, 1500),
+            Some((_, Moment::Loop(..)))
+        ));
+        assert!(matches!(
+            art.moment(sleep, 0, w, h, 10, 1500),
+            Some((_, Moment::Loop(..)))
+        ));
+        assert!(matches!(
+            art.moment(done, 0, w, h, 15, 1500),
+            Some((_, Moment::Live(_)))
+        ));
+        // One entry per picture, kept as the picture reports it.
+        assert_eq!(art.timing.len(), art.docs.len());
+        for (d, t) in art.docs.iter().zip(&art.timing) {
+            assert_eq!(*t, (d.steady(LOOP_CAP_MS), d.warmup_ms()));
+        }
+    }
+
+    #[test]
+    fn new_pictures_keep_their_own_timing() {
+        let mut art = Art::new(&Pictures::default());
+        let work = Role::Session(State::Working);
+        art.moment(work, 0, 64, 64, 15, 0);
+        let other = Pictures {
+            working: Pictures::default().idle,
+            ..Pictures::default()
+        };
+        art.set_pictures(&other);
+        art.moment(work, 0, 64, 64, 15, 0);
+        assert_eq!(art.timing.len(), art.docs.len());
+        for (d, t) in art.docs.iter().zip(&art.timing) {
+            assert_eq!(*t, (d.steady(LOOP_CAP_MS), d.warmup_ms()));
+        }
+    }
+
+    /// A frame composed after `t` for one Clawd (nothing under or over him), and the same
+    /// frame painted whole by an Art that has never seen the loop.
+    fn composed_and_painted(
+        art: &mut Art,
+        comp: &mut Composer,
+        state: State,
+        size: u32,
+        fps: u32,
+        t: i64,
+    ) -> (Option<Rect>, Vec<u8>, Vec<u8>) {
+        let g = Geometry::new(size, &[0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let c = cell(state);
+        let cells = std::slice::from_ref(&c);
+        let d = art.compose(
+            comp,
+            (w, h),
+            1.0,
+            &g,
+            cells,
+            &[],
+            None,
+            Labels::Never,
+            fps,
+            t,
+        );
+        let mut p = Pixmap::new(w, h).unwrap();
+        Art::new(&Pictures::default()).paint(
+            &mut p.as_mut(),
+            1.0,
+            &g,
+            cells,
+            &[],
+            None,
+            Labels::Never,
+            fps,
+            t,
+        );
+        (d, comp.bytes().to_vec(), p.data().to_vec())
+    }
+
+    #[test]
+    fn a_loop_played_by_its_changes_is_the_picture_drawn_whole() {
+        let mut art = Art::new(&Pictures::default());
+        let mut comp = Composer::default();
+        // Building loops in a second (15 frames): three rounds, the first drawing each frame.
+        let mut small = 0;
+        let mut frames = 0;
+        for i in 0..50 {
+            let t = 1000 + i * 67;
+            let (d, got, want) =
+                composed_and_painted(&mut art, &mut comp, State::Working, 64, 15, t);
+            assert_eq!(got, want, "frame {i}");
+            if i > 20
+                && let Some(d) = d
+            {
+                // Replayed: only what moved is told, not the whole square.
+                frames += 1;
+                if d.2 * d.3 < 81 * 64 {
+                    small += 1;
+                }
+            }
+        }
+        assert!(frames > 20 && small == frames, "{small} of {frames}");
+    }
+
+    #[test]
+    fn frames_that_come_late_or_twice_are_still_the_right_ones() {
+        let mut art = Art::new(&Pictures::default());
+        let mut comp = Composer::default();
+        let mut t = 500;
+        // Uneven steps: a frame skipped, one repeated, the loop's end passed (and the loop
+        // seen more than once, so that it is played from what it kept).
+        for step in [
+            67, 67, 130, 5, 67, 400, 67, 67, 70, 1000, 66, 201, 67, 67, 67, 67, 134, 67,
+        ]
+        .iter()
+        .cycle()
+        .take(90)
+        {
+            t += step;
+            let (_, got, want) =
+                composed_and_painted(&mut art, &mut comp, State::Working, 64, 15, t);
+            assert_eq!(got, want, "at {t}");
+        }
+    }
+
+    #[test]
+    fn a_long_loop_is_kept_by_its_changes_within_the_cache() {
+        // Sleeping: 18 s at 10 frames a second, drawn twice over.
+        let mut art = Art::new(&Pictures::default());
+        let mut comp = Composer::default();
+        let mut wrong = 0;
+        for i in 0..400 {
+            let t = i * 100 + 3;
+            let (_, got, want) = composed_and_painted(&mut art, &mut comp, State::Idle, 48, 10, t);
+            wrong += (got != want) as u32;
+            assert!(art.cache_bytes <= CACHE_MAX, "{}", art.cache_bytes);
+        }
+        assert_eq!(wrong, 0);
+        assert!(art.too_big.is_empty());
+        // The second round came from what the first kept: no picture is drawn for it.
+        let key = *art.cache.keys().next().expect("a loop");
+        let lc = &art.cache[&key];
+        assert!(lc.deltas.iter().filter(|d| d.is_some()).count() as u32 >= lc.frames - 1);
+    }
+
+    #[test]
+    fn a_loop_too_big_for_the_cache_is_drawn_live() {
+        let mut art = Art::new(&Pictures::default());
+        let work = Role::Session(State::Working);
+        // One picture over half the cache: never kept.
+        let (w, h) = (1200, 1000);
+        let (pic, Moment::Loop(frame, fps)) = art.moment(work, 0, w, h, 15, 1500).unwrap() else {
+            panic!("a loop");
+        };
+        assert!(art.loop_pix((pic, w, h, fps), frame).is_none());
+        assert!(art.too_big.contains(&(pic, w, h, fps)));
+        // Then it is a live picture from then on, and still draws.
+        assert!(matches!(
+            art.moment(work, 0, w, h, 15, 1500),
+            Some((_, Moment::Live(_)))
+        ));
+        let mut drawn = false;
+        art.sprite(work, 0, w, h, 15, 1500, |p| {
+            drawn = p.data().iter().any(|b| *b != 0)
+        });
+        assert!(drawn);
+        // And a loop whose changes outgrow the cache stops being kept, not the overlay.
+        let mut art = Art::new(&Pictures::default());
+        let (w, h) = (300, 240);
+        let (pic, Moment::Loop(_, fps)) = art.moment(work, 0, w, h, 15, 1500).unwrap() else {
+            panic!("a loop");
+        };
+        let key = (pic, w, h, fps);
+        assert!(art.loop_pix(key, 0).is_some());
+        // Another loop fills the cache: it makes way when this one grows.
+        let other = (pic, 10, 10, fps);
+        let held = CACHE_MAX - art.cache_bytes - 100;
+        art.cache.insert(
+            other,
+            Loop {
+                frames: 1,
+                bytes: held,
+                seen: 0,
+                content: None,
+                at: None,
+                pix: Pixmap::new(10, 10).unwrap(),
+                deltas: vec![None],
+            },
+        );
+        art.cache_bytes += held;
+        assert!(art.loop_pix(key, 1).is_some());
+        assert!(!art.cache.contains_key(&other) && !art.too_big.contains(&key));
+        assert_eq!(
+            art.cache_bytes,
+            art.cache.values().map(|l| l.bytes).sum::<usize>()
+        );
+        // One that outgrows the cache by itself is no longer kept.
+        art.cache_bytes = CACHE_MAX - 10;
+        if let Some(l) = art.cache.get_mut(&key) {
+            l.bytes = CACHE_MAX - 10;
+        }
+        assert!(art.loop_pix(key, 2).is_none());
+        assert!(art.too_big.contains(&key) && !art.cache.contains_key(&key));
+        assert!(art.cache_bytes <= CACHE_MAX);
+    }
+
+    #[test]
+    fn a_picture_too_long_to_keep_is_drawn_as_two_layers_that_add_up() {
+        // The beacon at the user's size: whole it does not fit, so its waves (2 s) and its body
+        // (24 s) are kept apart, and drawn one over the other.
+        let mut art = Art::new(&Pictures::default());
+        let mut comp = Composer::default();
+        let g = Geometry::new(136, &[0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let scale = 1.7;
+        let (bw, bh) = (
+            (w as f32 * scale).ceil() as u32,
+            (h as f32 * scale).ceil() as u32,
+        );
+        let c = cell(State::Waiting);
+        let cells = std::slice::from_ref(&c);
+        let (mut layered, mut worst) = (0, 0);
+        for i in 0..120 {
+            let t = 2000 + i * 100;
+            art.compose(
+                &mut comp,
+                (bw, bh),
+                scale,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            let mut p = Pixmap::new(bw, bh).unwrap();
+            Art::new(&Pictures::default()).paint(
+                &mut p.as_mut(),
+                scale,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            if matches!(
+                art.moment(Role::Session(State::Waiting), 0, 291, 231, 15, t),
+                Some((_, Moment::Parts(..)))
+            ) {
+                layered += 1;
+                // (A ring's edge pixel may take another one of the sixteen coverage steps when
+                // the time it is drawn for comes by another way, a lap earlier.)
+                let off = comp
+                    .bytes()
+                    .iter()
+                    .zip(p.data())
+                    .filter(|(a, b)| a.abs_diff(**b) > 2)
+                    .count();
+                worst = worst.max(off);
+                assert!(diff(comp.bytes(), p.data()) <= 24, "at {t}");
+            }
+        }
+        assert!(layered > 80, "{layered}");
+        assert!(worst <= 40, "{worst} bytes off by more than a rounding");
+        assert!(art.cache_bytes + art.ahead_bytes <= CACHE_MAX);
+        // Memory: the two layers, not the whole loop.
+        assert!(art.cache_bytes < 4 << 20, "{}", art.cache_bytes);
+    }
+
+    #[test]
+    fn a_loop_that_will_not_fit_is_given_up_early() {
+        // The beacon's waves (24 s at 10 frames a second) need more than the cache: found out
+        // within a dozen frames, not after the cache is full.
+        let pictures = Pictures {
+            waiting: "working-beacon".into(),
+            ..Pictures::default()
+        };
+        let mut art = Art::new(&pictures);
+        let mut comp = Composer::default();
+        let g = Geometry::new(136, &[0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let c = cell(State::Waiting);
+        let mut first_live = None;
+        for i in 0..80 {
+            art.compose(
+                &mut comp,
+                (w, h),
+                1.7,
+                &g,
+                std::slice::from_ref(&c),
+                &[],
+                None,
+                Labels::Never,
+                15,
+                2000 + i * 100,
+            );
+            if first_live.is_none() && !art.too_big.is_empty() {
+                first_live = Some(i);
+            }
+        }
+        let i = first_live.expect("given up");
+        assert!(i <= 2 * SAMPLE_FRAMES as i64 + 2, "after {i} frames");
+        assert!(art.cache_bytes <= CACHE_MAX);
+    }
+
+    #[test]
+    fn pictures_drawn_live_come_in_batches_and_are_the_same_frames() {
+        let mut art = Art::new(&Pictures::default());
+        let mut comp = Composer::default();
+        // The celebration never repeats within the cap: live, six frames drawn at once.
+        for i in 0..40 {
+            let t = 3000 + i * 67;
+            let (_, got, want) = composed_and_painted(&mut art, &mut comp, State::Done, 64, 15, t);
+            assert_eq!(got, want, "frame {i}");
+        }
+        assert!(!art.ahead.is_empty());
+        assert!(art.cache_bytes + art.ahead_bytes <= CACHE_MAX);
+        let window = art.ahead.values().next().unwrap();
+        assert_eq!(window.pix.len(), AHEAD_FRAMES);
+    }
+
+    #[test]
+    fn what_a_frame_changes_is_found_and_put_back_exactly() {
+        let (w, h) = (7usize, 5usize);
+        let a: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        // Nothing changed: nothing to put.
+        let d = Delta::between(&a, &a, w);
+        assert!(d.runs.is_empty() && d.rect == (0, 0, 0, 0) && d.bytes() == 0);
+        // A pixel here, two there (one row on, another further), and a run across a row's end.
+        let mut b = a.clone();
+        for px in [8usize, 9, 10, 30, 33, 34] {
+            b[px * 4] ^= 0xff;
+        }
+        let d = Delta::between(&a, &b, w);
+        assert_eq!(d.rect, (1, 1, 6, 4));
+        let mut p = Pixmap::new(w as u32, h as u32).unwrap();
+        p.data_mut().copy_from_slice(&a);
+        let r = d.put(&mut p, 0, 0).unwrap();
+        assert_eq!(r, d.rect);
+        assert_eq!(p.data(), &b[..]);
+        // Pixels gone transparent are a run with no pixels of its own.
+        let mut e = a.clone();
+        e[16..28].fill(0);
+        let d = Delta::between(&a, &e, w);
+        assert_eq!(d.runs, vec![(4, 3 | CLEARED)]);
+        assert!(d.data.is_empty());
+        let mut p = Pixmap::new(w as u32, h as u32).unwrap();
+        p.data_mut().copy_from_slice(&a);
+        d.put(&mut p, 0, 0);
+        assert_eq!(p.data(), &e[..]);
+        // Far apart pixels are different runs; near ones are one.
+        let mut c = a.clone();
+        c[0] ^= 1;
+        c[4 * 20] ^= 1;
+        c[4 * 22] ^= 1;
+        let d = Delta::between(&a, &c, w);
+        assert_eq!(d.runs, vec![(0, 1), (20, 3)]);
+        // Put into a bigger pixmap at an offset (and half off its edge): only what is there.
+        let mut big = Pixmap::new(20, 20).unwrap();
+        let d = Delta::between(&vec![0; w * h * 4], &a, w);
+        let r = d.put(&mut big, 15, 17).unwrap();
+        assert_eq!(r, (15, 17, 5, 3));
+        let first = big.pixel(15, 17).unwrap();
+        assert_eq!(
+            [first.red(), first.green(), first.blue(), first.alpha()],
+            [a[0], a[1], a[2], a[3]]
+        );
+        assert_eq!(big.pixel(14, 17).unwrap().alpha(), 0);
+        // Wholly outside: nothing, and nothing breaks.
+        assert_eq!(d.put(&mut big, 40, 40), None);
+        assert_eq!(d.put(&mut big, -40, -40), None);
+    }
+
+    #[test]
     fn every_state_draws_and_loops_come_from_the_cache() {
         let mut art = Art::new(&Pictures::default());
         let g = Geometry::new(64, &[0], Labels::Never, false, false);
@@ -2266,5 +3327,368 @@ mod tests {
         }
         let per = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         println!("Working + 3 agents: {per:.1} µs per frame");
+    }
+
+    #[test]
+    fn composing_stays_right_through_changes_of_size_scale_state_and_time() {
+        for seed0 in [12345u64, 7] {
+            let mut art = Art::new(&Pictures::default());
+            let mut comp = Composer::default();
+            let mut seed = seed0;
+            let mut rnd = move |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let states = [
+                State::Working,
+                State::Idle,
+                State::Waiting,
+                State::Done,
+                State::Limit,
+            ];
+            let (mut size, mut scale, mut state, mut fps, mut t) =
+                (64u32, 1.0f32, State::Working, 15u32, 1000i64);
+            for i in 0..400 {
+                if rnd(25) == 0 {
+                    size = [48, 64, 136][rnd(3) as usize];
+                }
+                if rnd(25) == 0 {
+                    scale = [1.0, 1.7, 2.0][rnd(3) as usize];
+                }
+                if rnd(25) == 0 {
+                    state = states[rnd(5) as usize];
+                }
+                if rnd(40) == 0 {
+                    fps = [10, 15, 25][rnd(3) as usize];
+                }
+                t += [67, 67, 67, 100, 5, 0, 1000, 25_000, 400][rnd(9) as usize];
+                let g = Geometry::new(size, &[0], Labels::Never, false, false);
+                let (w, h) = g.size();
+                let (bw, bh) = (
+                    (w as f32 * scale).ceil() as u32,
+                    (h as f32 * scale).ceil() as u32,
+                );
+                let c = cell(state);
+                let cells = std::slice::from_ref(&c);
+                art.compose(
+                    &mut comp,
+                    (bw, bh),
+                    scale,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    fps,
+                    t,
+                );
+                let mut p = Pixmap::new(bw, bh).unwrap();
+                Art::new(&Pictures::default()).paint(
+                    &mut p.as_mut(),
+                    scale,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    fps,
+                    t,
+                );
+                assert_eq!(comp.bytes().len(), p.data().len());
+                let d = diff(comp.bytes(), p.data());
+                assert!(
+                    d <= 24,
+                    "step {i}: {state:?} size {size} scale {scale} fps {fps} t {t}: diff {d}"
+                );
+                assert!(art.cache_bytes <= CACHE_MAX, "{}", art.cache_bytes);
+                // (A live picture's one frame may sit beside a full cache.)
+                assert!(art.cache_bytes + art.ahead_bytes <= CACHE_MAX + (bw * bh * 4) as usize);
+            }
+        }
+    }
+
+    /// The user's own pictures, several Clawds (one list row each), subagents, and states that
+    /// begin at their own time: each frame composed from the one before is the frame painted whole.
+    #[test]
+    fn composing_stays_right_for_many_cells_with_states_that_begin_when_they_change() {
+        let pics = Pictures {
+            limit: "429".into(),
+            agent: "working-typing".into(),
+            waiting: "working-beacon".into(),
+            ..Pictures::default()
+        };
+        for seed0 in [1u64] {
+            let mut art = Art::new(&pics);
+            let mut comp = Composer::default();
+            let mut seed = seed0;
+            let mut rnd = move |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let states = [
+                State::Working,
+                State::Idle,
+                State::Waiting,
+                State::Done,
+                State::Limit,
+            ];
+            let mut t = 1000i64;
+            let mut cells = vec![cell(State::Working), cell(State::Done)];
+            cells[1].pid = 2;
+            let (mut scale, mut list) = (1.7f32, false);
+            for i in 0..150 {
+                t += [67, 67, 67, 100, 5, 1000, 400][rnd(7) as usize];
+                for c in cells.iter_mut() {
+                    if rnd(18) == 0 {
+                        c.state = states[rnd(5) as usize];
+                        c.since = t;
+                    }
+                    if c.pid == 2 && rnd(30) == 0 {
+                        let n = c.minis.len();
+                        if n < 3 && rnd(2) == 0 {
+                            c.minis.push(agent(&format!("a{i}"), t, None));
+                        } else if let Some(a) = c.minis.iter_mut().find(|a| a.end.is_none()) {
+                            a.end = Some((End::Finished, t));
+                        }
+                    }
+                    c.minis.retain(|a| a.gone_at().is_none_or(|g| g > t));
+                }
+                if rnd(40) == 0 {
+                    scale = [1.0, 1.7][rnd(2) as usize];
+                }
+                if rnd(20) == 0 {
+                    list = !list;
+                }
+                let minis: Vec<usize> = cells.iter().map(|c| c.minis.len()).collect();
+                let mut g = Geometry::new(64, &minis, Labels::Never, true, false);
+                let rows: Vec<Cell> = if list { cells.clone() } else { vec![] };
+                if list {
+                    g = g.with_list(rows.len());
+                }
+                let (w, h) = g.size();
+                let (bw, bh) = (
+                    (w as f32 * scale).ceil() as u32,
+                    (h as f32 * scale).ceil() as u32,
+                );
+                art.compose(
+                    &mut comp,
+                    (bw, bh),
+                    scale,
+                    &g,
+                    &cells,
+                    &rows,
+                    None,
+                    Labels::Never,
+                    15,
+                    t,
+                );
+                let mut p = Pixmap::new(bw, bh).unwrap();
+                Art::new(&pics).paint(
+                    &mut p.as_mut(),
+                    scale,
+                    &g,
+                    &cells,
+                    &rows,
+                    None,
+                    Labels::Never,
+                    15,
+                    t,
+                );
+                let d = diff(comp.bytes(), p.data());
+                assert!(d <= 24, "seed {seed0} step {i} t {t}: diff {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_put_anywhere_touches_only_its_place_inside_the_target() {
+        let mut seed = 99u64;
+        let mut rnd = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..400 {
+            let (w, h) = (1 + rnd(9) as usize, 1 + rnd(9) as usize);
+            let a: Vec<u8> = (0..w * h * 4).map(|_| rnd(3) as u8 * 80).collect();
+            let b: Vec<u8> = (0..w * h * 4).map(|_| rnd(3) as u8 * 80).collect();
+            let d = Delta::between(&a, &b, w);
+            let (dw, dh) = (1 + rnd(14) as u32, 1 + rnd(14) as u32);
+            let (x, y) = (rnd(24) as i32 - 12, rnd(24) as i32 - 12);
+            let mut p = Pixmap::new(dw, dh).unwrap();
+            let before: Vec<u8> = (0..dw * dh * 4).map(|_| rnd(251) as u8).collect();
+            let mut before = before;
+            // Where the picture lies, the target holds the picture the change starts from.
+            for py in 0..h as i32 {
+                for px in 0..w as i32 {
+                    let (cx, cy) = (x + px, y + py);
+                    if cx >= 0 && cy >= 0 && cx < dw as i32 && cy < dh as i32 {
+                        let (s, o) = (
+                            (py as usize * w + px as usize) * 4,
+                            (cy as usize * dw as usize + cx as usize) * 4,
+                        );
+                        before[o..o + 4].copy_from_slice(&a[s..s + 4]);
+                    }
+                }
+            }
+            p.data_mut().copy_from_slice(&before);
+            let r = d.put(&mut p, x, y);
+            // What the same change makes of every pixel the picture's place covers.
+            let mut want = before.clone();
+            for py in 0..h as i32 {
+                for px in 0..w as i32 {
+                    let (cx, cy) = (x + px, y + py);
+                    if cx < 0 || cy < 0 || cx >= dw as i32 || cy >= dh as i32 {
+                        continue;
+                    }
+                    let (s, o) = (
+                        (py as usize * w + px as usize) * 4,
+                        (cy as usize * dw as usize + cx as usize) * 4,
+                    );
+                    if a[s..s + 4] != b[s..s + 4] {
+                        want[o..o + 4].copy_from_slice(&b[s..s + 4]);
+                    }
+                }
+            }
+            assert_eq!(p.data(), &want[..]);
+            if let Some((rx, ry, rw, rh)) = r {
+                assert!(rx >= 0 && ry >= 0 && rx + rw <= dw as i32 && ry + rh <= dh as i32);
+            }
+            for (i, (u, v)) in before.iter().zip(p.data()).enumerate() {
+                if u != v {
+                    let (px, py) = ((i / 4) as i32 % dw as i32, (i / 4) as i32 / dw as i32);
+                    let (rx, ry, rw, rh) = r.expect("changed but not told");
+                    assert!(px >= rx && px < rx + rw && py >= ry && py < ry + rh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_set_of_pictures_is_shown_at_once() {
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let c = cell(State::Working);
+        let cells = std::slice::from_ref(&c);
+        // A picture that stands still, for the very moment the old one shows its first frame
+        // (the frame number is the same, so is the picture's number in the list).
+        let other = Pictures {
+            working: "static-base".into(),
+            ..Pictures::default()
+        };
+        for i in 0..16 {
+            let mut art = Art::new(&Pictures::default());
+            let mut comp = Composer::default();
+            let t = 3000 + i * 67;
+            for k in -10..=0 {
+                art.compose(
+                    &mut comp,
+                    (w, h),
+                    1.0,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    15,
+                    t + k * 67,
+                );
+            }
+            art.set_pictures(&other);
+            art.compose(
+                &mut comp,
+                (w, h),
+                1.0,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            let mut p = Pixmap::new(w, h).unwrap();
+            Art::new(&other).paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            assert!(diff(comp.bytes(), p.data()) <= 2, "at {i}");
+        }
+    }
+
+    #[test]
+    fn a_new_set_of_pictures_is_shown_in_every_clawd_of_the_stack() {
+        let g = Geometry::new(64, &[0, 0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let cells = [cell(State::Working), cell(State::Working)];
+        let other = Pictures {
+            working: "static-base".into(),
+            ..Pictures::default()
+        };
+        for i in 0..16 {
+            let mut art = Art::new(&Pictures::default());
+            let mut comp = Composer::default();
+            let t = 3000 + i * 67;
+            let mut run = |art: &mut Art, t: i64| {
+                art.compose(
+                    &mut comp,
+                    (w, h),
+                    1.0,
+                    &g,
+                    &cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    15,
+                    t,
+                );
+            };
+            for k in -10..=0 {
+                run(&mut art, t + k * 67);
+            }
+            art.set_pictures(&other);
+            run(&mut art, t);
+            let mut p = Pixmap::new(w, h).unwrap();
+            Art::new(&other).paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                &cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            assert!(diff(comp.bytes(), p.data()) <= 2, "at {i}");
+        }
+    }
+
+    #[test]
+    fn a_change_holds_no_more_memory_than_it_is_counted_for() {
+        let (w, h) = (64usize, 64usize);
+        let a = vec![0u8; w * h * 4];
+        let mut b = a.clone();
+        for (i, px) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % 3 != 0 {
+                *px = [1, 2, 3, 255];
+            }
+        }
+        let d = Delta::between(&a, &b, w);
+        assert!(d.data.len() > 1000);
+        assert_eq!(d.data.capacity(), d.data.len());
+        assert_eq!(d.runs.capacity(), d.runs.len());
     }
 }

@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/abhimangs/arch-tracker)](https://github.com/abhimangs/arch-tracker/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Screen time for KDE Plasma, GNOME, Hyprland and Sway on Wayland. arch-tracker records which app has your focus, which sites
+Screen time for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland. arch-tracker records which app has your focus, which sites
 you use (with subdomains kept apart), what runs in your terminal, and how long your AI coding agents
 work, then shows it all in a local dashboard with a tray icon. It runs as a small user service (under
 20 MB of memory, close to 0 % CPU) and nothing leaves your computer.
@@ -15,7 +15,7 @@ work, then shows it all in a local dashboard with a tray icon. It runs as a smal
 
 | Source | What you get | How |
 | --- | --- | --- |
-| Windows | The focused app and window title, to the second; windows that sit visible beside it | On Plasma a KWin script, loaded at runtime (your `kwinrc` is not touched); on GNOME a small Shell extension; on Hyprland and Sway their IPC sockets |
+| Windows | The focused app and window title, to the second; windows that sit visible beside it | On Plasma a KWin script, loaded at runtime (your `kwinrc` is not touched); on GNOME a small Shell extension; on Hyprland, Sway and niri their IPC sockets |
 | Browser | The active tab's host and page title; each subdomain separate | A small extension for Chromium-based browsers (Brave, Chrome, Chromium, Helium, Vivaldi, Edge, Opera…) and Firefox-based ones (Firefox, Zen, LibreWolf, Floorp, Waterfox), over native messaging. Plasma Browser Integration and Chromium's session file are fallbacks |
 | Incognito | Time only, counted as "Private browsing" | Hosts and titles from private windows are never stored |
 | Terminals | The program in front of you and its project (git root) | kitty remote control (exact tab); `/proc` for ghostty and others; tmux panes |
@@ -66,7 +66,7 @@ fullscreen ones too, and shows what Claude is doing:
 | Asleep | The session is open, between turns |
 | Building, hammer in hand | Working on your prompt |
 | Blinking a beacon | Needs you: a permission prompt, a question or plan to approve, an MCP form, or another dialog |
-| Celebrating | Finished, until you look at that session (its tab in front while you are at the computer; a restart doesn't forget it) |
+| Celebrating | Finished, until you look at that session (its tab in front while you use the keyboard or mouse after it finished; one that finishes in the tab in front, or that you come back to, celebrates 10 seconds first; a restart doesn't forget it) |
 | Watching the clock | Its turn ran into your usage limit: until the limit resets (the label says when) or Claude goes on |
 | Small Clawds below him | Its subagents at work: each comes out of him, builds while it works, celebrates when it is done and goes |
 
@@ -115,7 +115,7 @@ yours (`~/.codex/pets`, WebP or PNG sheets) or find one in the community gallery
 only when you search it); installing puts it in `~/.codex/pets`, where Codex's own pet settings find
 it too. Without a pet, a Codex session is Clawd with Codex's mark.
 
-The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland and Sway; GNOME has none). The
+The overlay draws with Wayland's layer shell (KDE Plasma, Hyprland, Sway and niri; GNOME has none). The
 pictures are fan-made Clawd animations from [clawd-pet](https://github.com/abderrahimghazali/clawd-pet)
 (MIT), played by a small built-in SVG animation player, checked frame by frame against Chromium's
 drawing of all 148. Each frame redraws only the pictures that moved, straight into the buffer the
@@ -164,14 +164,17 @@ Screenshots use made-up data (`arch-tracker demo`) in the OLED theme; `node scri
 
 ## Install
 
-Requires Arch Linux (or a derivative) with KDE Plasma 6, GNOME 45 to 51, Hyprland or Sway on
-Wayland (see [GNOME](#gnome) and [Hyprland and Sway](#hyprland-and-sway) for what differs there).
+Requires Arch Linux (or a derivative) on x86_64 or aarch64 (ARM64), with KDE Plasma 6, GNOME
+45 to 51, Hyprland, Sway or niri on Wayland (see [GNOME](#gnome) and [Hyprland, Sway and
+niri](#hyprland-sway-and-niri) for what differs there). On any other desktop (COSMIC, labwc,
+river, Wayfire, X11 sessions) windows can't be read, which `arch-tracker doctor` says; idle time,
+media, terminals and agents still work.
 
-**From a release:** download `arch-tracker-<version>-1-x86_64.pkg.tar.zst` from
-[Releases](https://github.com/abhimangs/arch-tracker/releases) and install it:
+**From a release:** download `arch-tracker-<version>-1-x86_64.pkg.tar.zst` (or `-1-aarch64.pkg.tar.zst` on
+ARM64) from [Releases](https://github.com/abhimangs/arch-tracker/releases) and install it:
 
 ```sh
-sudo pacman -U arch-tracker-*-x86_64.pkg.tar.zst
+sudo pacman -U arch-tracker-*-"$(uname -m)".pkg.tar.zst
 ```
 
 **From source:**
@@ -185,7 +188,17 @@ makepkg -si
 AUR packages (`arch-tracker` and `arch-tracker-bin`) are ready in [packaging/aur](packaging/aur)
 for when they are published there.
 
-Then, as your own user:
+What starts it is a systemd user session: the package's user unit waits for
+`graphical-session.target`, which Plasma, GNOME, and Hyprland or Sway under uwsm start. On a system
+without systemd (Artix with OpenRC, runit, s6 or dinit, plus elogind) the package's autostart entry,
+`/etc/xdg/autostart/arch-tracker.desktop`, runs `arch-tracker daemon` from the session instead; where
+nothing runs autostart entries, add `arch-tracker daemon` to the compositor's startup. On a systemd
+system the entry does nothing (`--autostart`), so only the unit starts it, and a second copy exits at
+once anyway. A daemon started that way ends with its session (when its session bus or Wayland display
+goes away), so the next login starts a fresh one. See [Hyprland, Sway and niri](#hyprland-sway-and-niri)
+for bare compositors.
+
+Then, as your own user (on a system without systemd, log out and in instead of the first line):
 
 ```sh
 systemctl --user enable --now arch-tracker
@@ -237,23 +250,35 @@ which has focus, the same as the KWin script does on Plasma. Idle time comes fro
 monitor. The tray icon needs the AppIndicator extension (`gnome-shell-extension-appindicator`),
 and Plasma Browser Integration is Plasma's only.
 
-### Hyprland and Sway
+### Hyprland, Sway and niri
 
 The tracker finds the compositor on its own. Its service starts with `graphical-session.target`,
-which uwsm (Hyprland) and sway-systemd (Sway) start for you. Without them, start it from the
-compositor's config, which also hands it the session's variables:
+which uwsm (Hyprland, Sway and others) and sway-systemd (Sway) start for you. A compositor started
+from a tty, ly, greetd or emptty, or from a login manager's plain session, does not start it: the
+service stays enabled but inactive, and `arch-tracker doctor` says so. Start the compositor with
+uwsm, or start the service from the compositor's config, which also hands it the session's
+variables:
 
 ```
-# hyprland.conf
+-- hyprland.lua (Hyprland 0.57 and later; it usually starts the session target by itself)
+hl.on("hyprland.start", function() hl.exec_cmd("systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker") end)
+# hyprland.conf (before 0.57)
 exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker
 # sway config
 exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK && systemctl --user start arch-tracker
+# niri config.kdl
+spawn-at-startup "sh" "-c" "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET && systemctl --user start arch-tracker"
+# any other compositor, from its startup
+systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start arch-tracker
 ```
+
+niri's windows come from its event stream, so each change reaches the tracker at once; it finds the socket from `NIRI_SOCKET` or the one niri left in `$XDG_RUNTIME_DIR`.
 
 Idle time, media, terminals, agents and the browser extension work as on Plasma. The tray icon
 needs a StatusNotifierItem tray (Waybar's `tray` module), notifications need a notification daemon
-(mako, dunst, SwayNC), and Plasma Browser Integration is Plasma's only. hyprlock and swaylock don't
-tell logind the screen is locked, so a locked screen counts as idle rather than locked.
+(mako, dunst, SwayNC), and Plasma Browser Integration is Plasma's only. hyprlock, swaylock, gtklock and
+waylock don't tell anyone the screen is locked, so a running one counts as the lock: from the
+moment it starts (the tracker watches their programs being run) until it ends, both seen at once.
 
 ### kitty
 
@@ -263,6 +288,43 @@ kitty is read exactly when remote control is on. Add to `kitty.conf`:
 allow_remote_control socket-only
 listen_on unix:/tmp/kitty.sock
 ```
+
+### Nix
+
+The flake builds the same files as the Arch package (the binary, the systemd user unit, the browser
+bridge, the GNOME extension and the man page) for x86_64 and aarch64 Linux:
+
+```sh
+nix build github:abhimangs/arch-tracker       # result/bin/arch-tracker
+nix run github:abhimangs/arch-tracker -- doctor
+nix develop github:abhimangs/arch-tracker     # cargo, clippy and rustfmt
+```
+
+On NixOS, add the package and a user unit to your configuration (the unit does what the Arch one does):
+
+```nix
+{ inputs, pkgs, ... }:
+let
+  arch-tracker = inputs.arch-tracker.packages.${pkgs.system}.default;
+in {
+  environment.systemPackages = [ arch-tracker ];
+  systemd.user.services.arch-tracker = {
+    description = "arch-tracker screen-time and activity tracker";
+    partOf = [ "graphical-session.target" ];
+    after = [ "graphical-session.target" ];
+    wantedBy = [ "graphical-session.target" ];
+    serviceConfig = {
+      Type = "notify";
+      ExecStart = "${arch-tracker}/bin/arch-tracker daemon";
+      Restart = "on-failure";
+      RestartSec = 5;
+      Nice = 10;
+    };
+  };
+}
+```
+
+The browser steps are the same: run `arch-tracker setup` as your own user.
 
 ## Commands
 
@@ -346,18 +408,19 @@ about 0.1 % of one core (16 seconds of CPU in those three hours). The dashboard 
 same process at no measurable cost, and the tray icon uses the existing D-Bus connection. The
 systemd unit caps memory at 64 MB.
 
-The whole app stays under half a percent of one core in every state, and idles at about 0.01 %:
+The whole app stays under half a percent of one core in every state, and idles at about 0.02 %:
 nothing runs on a timer while nothing changes. While the screen is locked or you are away (no keyboard
 or mouse for the idle threshold), the tracker looks at its windows and terminals not at all and at
 running programs once a minute instead of every 10 seconds; media players, the tray and the readers of
 Claude Code's, Codex's, opencode's and Hermes' records act only when something changes.
 
 The Claude overlay costs nothing while no session is open, holds still at no cost while the screen is
-locked or you are away, and hides while a fullscreen window is in front. On screen it uses about
-0.1 % of one core while Clawd builds at 15 frames a second (0.14 % at 136 px), 0.1 % asleep and
-0.2 % with his beacon; with the list of sessions open about 0.3 %. A governor holds its thread
-near 0.2 % whatever happens (more sessions, a bigger Clawd, a higher frame rate) by spacing the frames
-out, plus 1 to 3 MB of memory.
+locked or you are away, and hides while a fullscreen window is in front. On screen he is drawn at 10 to 15
+frames a second, evenly spaced, so he never stutters: about 0.2 % of one core while he builds at 15
+frames a second, 0.25 % asleep, 0.35 % celebrating and 0.4 % with his beacon (measured at 64 px on a
+1024 x 768 screen; a bigger Clawd costs more). A governor skips frames evenly when his thread uses
+more than 0.2 % (a bigger Clawd, a higher frame rate), but never below 10 a second. He needs 1 to 3 MB
+of memory.
 
 ## How it works
 
@@ -365,7 +428,7 @@ One Rust binary runs as a systemd user service. Event sources (the window manage
 logind, MPRIS, the browser bridge, terminals) feed a single tracker that opens and closes intervals
 in SQLite, writing in batches every 30 seconds. The dashboard is served by the same process from
 embedded files. Windows come from whichever desktop runs: a KWin script on Plasma, a Shell extension
-on GNOME, or Hyprland's and Sway's IPC sockets; each becomes the same snapshot of windows, so
+on GNOME, or Hyprland's, Sway's and niri's IPC sockets; each becomes the same snapshot of windows, so
 everything after it is shared.
 
 ## Contributing

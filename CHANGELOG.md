@@ -6,30 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Changed
-
-- The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
-  The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
-  draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
-  frames a second, and a governor spaces its frames out when its thread would use more than 0.2 % of
-  a core. The tracker does nothing on a timer while nothing changes: while the screen is locked or
-  you are away it skips windows and terminals and looks at programs once a minute; media is polled
-  every 2 minutes instead of 15 seconds (players announce their changes), the tray's total every 5
-  minutes, the agent check every 15 seconds when no agent runs, the readers of Claude Code's,
-  Codex's, opencode's and Hermes' records only when their files change, and the notices' report not
-  at all while you are away.
-
-### Fixed
-
-- A folder under "Not projects" still showed up: a git repository counted anyway when you were in a
-  folder inside it, an editor's title named it, and the agents' pages, the Apps page and the live
-  view listed its folder. Now it is left out everywhere, with everything inside it; home and the
-  folders holding your projects leave out only themselves.
-- Clawd kept animating behind the lock screen (KWin goes on asking for frames): he now holds still
-  while the screen is locked or you are away, and hides while a fullscreen window is in front.
-
 ### Added
 
+- niri: windows come from niri's IPC event stream, so the tracker sees each change at once, and a click on an
+  agent brings its window forward. The socket is found from `NIRI_SOCKET` or the one niri left in the runtime
+  folder, and `doctor` shows the `spawn-at-startup` line to add to niri's config.
+- A locked screen on Hyprland, Sway and other desktops whose lock screens tell nobody (hyprlock,
+  swaylock, gtklock, waylock): a running one now counts as locked, not idle, and the unlock is
+  noticed the moment it ends.
+- Arm64 (aarch64) Arch Linux: the packages build for ARM64 as well as x86_64, and CI builds and
+  tests on an arm64 runner.
+- A Nix flake: `nix build`, `nix run` and `nix develop` for x86_64 and aarch64 Linux, installing the
+  same files as the Arch package.
 - Codex sessions on the overlay, with the same ranking, numbers, list and notices as Claude's: from
   what Codex's own background server says of each conversation (working, waiting for your approval
   or answer, done, stopped on an error, out of its plan's limit), over its local socket, read-only.
@@ -80,6 +68,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- CI runs the tracker under a headless Hyprland as well as Sway and GNOME: it opens two terminals,
+  focuses one through Hyprland's own dispatch, and checks that the tracker follows each change.
+- The whole app stays under half a percent of one core in every state and idles at about 0.01 %.
+  The overlay redraws only the pictures that move (straight into the buffer the compositor reads),
+  draws its label, list and badges once, reads a burst of pointer motion at once, defaults to 15
+  frames a second, and a governor skips frames when its thread would use more than 0.2 % of a core,
+  never below 10 a second. The tracker does nothing on a timer while nothing changes: while the screen is locked or
+  you are away it skips windows and terminals and looks at programs once a minute; media is polled
+  every 2 minutes instead of 15 seconds (players announce their changes), the tray's total every 5
+  minutes, the agent check every 15 seconds when no agent runs, the readers of Claude Code's,
+  Codex's, opencode's and Hermes' records only when their files change, and the notices' report not
+  at all while you are away.
 - Clawd sleeps only once you have looked at the finished session: a wait that ends while you are
   elsewhere is "done" too, a "done" survives a restart of the daemon, and a tab in front of you
   counts only while you are at the computer. The tab in front is noticed within two seconds even
@@ -101,6 +101,82 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A turn that finished while its terminal tab was in front showed as done for only 2.5 seconds
+  before Clawd went to sleep, too short to notice (a tab in front is not always the one you watch,
+  say on a second screen): he now celebrates for 10 seconds, and sleeps then only if the tab is
+  still in front.
+- Clicking a session in Clawd's list did nothing while a Codex turn ran in a kitty tab, and kitty's tabs went
+  untracked then: kitty lists a helper process it can't read with a null folder, which spoiled its whole
+  answer. Such a field now reads as empty.
+- A finished session went to sleep the instant its tab came to the front, or the instant you were
+  back at the keyboard with it in front, so a quick look elsewhere and back hid it at once: coming
+  to it now gives the same 10 seconds.
+- A short turn could finish without Clawd ever showing it done: when Claude Code wrote "busy" and
+  "idle" before he read its status file, he saw only "idle". The time Claude Code stamps on each
+  status now tells him a turn went by, so it shows as done until you look at it.
+- Changing Clawd's pictures in the settings left every Clawd after the first in the stacked layout showing
+  its old picture until something else made him redraw.
+- hyprlock, swaylock and the other lock screens are seen the moment they start (the tracker watches
+  their programs being run), not at the next look at running programs up to 10 seconds later.
+- `doctor`, `status` and the dashboard no longer call window tracking healthy before the desktop
+  has sent a single window (a GNOME extension that is off looked fine for its first minutes), and
+  the Hyprland advice gives the Lua line Hyprland 0.57 and later read as well as the old one.
+- Choosing another picture for a state in the dashboard could leave the old one on screen (when the
+  new picture's frame had the same number at that moment); it is replaced at once.
+- The overlay costs a fraction of what it did on a scaled screen (a 4K output at 1.7: working 1.75 % of
+  a core, waiting 1.0 %, done 0.75 %, now each under 0.4 %). Pictures that repeat (building, sleeping,
+  the beacon's waves and body) are kept as what each frame changes and replayed, the ones that don't
+  are drawn a few frames at a time, only what moved is copied and shown, and when a picture is still
+  too dear at 15 frames a second Clawd runs at 10 (evenly spaced) instead of at the setting. The
+  frames kept take at most 8 MB.
+- `arch-tracker doctor` says when it can't reach the systemd user manager instead of printing empty
+  parentheses, and exits 1 when it printed any FIX line.
+- `arch-tracker doctor` no longer sends you in a circle when the service is enabled but never runs
+  because the compositor was started from a tty or a plain login-manager session (so
+  graphical-session.target never starts): it says so and prints the line to add to the compositor's
+  startup (and mentions uwsm). On a system without systemd (Artix) it no longer talks about
+  systemctl; the package now installs an autostart entry that starts `arch-tracker daemon` there.
+- The small Clawds of a workflow's agents leave when the agent ends (a finished one celebrates, a failed
+  one fades), read from the workflow's own journal, and they are called "Workflow step" instead of
+  "workflow-subagent". A stopped agent is also noticed when Claude Code writes bookkeeping lines after
+  the stop.
+- Claude Code's token cost and Clawd's agent lookup also read `$CLAUDE_CONFIG_DIR/projects` when that
+  is set.
+- GNOME's lock screen is heard at once (gnome-shell announces it as org.gnome.ScreenSaver, not on
+  the freedesktop name), instead of waiting for the next check of logind.
+- Budgie and GNOME Flashback, which name GNOME but run no gnome-shell, are reported as unsupported
+  desktops instead of asking for a GNOME Shell extension that can't load.
+- On an X11 session, idle time says once that it needs Wayland instead of retrying for ever, and
+  `doctor` marks the session as X11. Without WAYLAND_DISPLAY in the daemon's environment (a unit
+  started before the session exported it), idle finds the Wayland socket in the runtime folder.
+- On Plasma 5, `status` and `doctor` now say the window script needs Plasma 6.
+- A second daemon exits quietly with status 75, which the unit does not restart, instead of failing
+  and being restarted into the lock every 5 seconds. The autostart entry for systems without systemd
+  (`arch-tracker daemon --autostart`) does nothing at all where systemd runs.
+- The dashboard's "tracker is not running" hints say how to start it without systemd too.
+- A Hyprland that answers an empty reply to the Lua focus command (a success) no longer gets the old
+  command sent after it.
+- Clawd no longer stutters: the governor that spaced out frames to save CPU could cut them to 5 or 6
+  a second (and stayed there); now he is drawn at 10 frames a second at least (or the setting, if
+  lower), evenly spaced, in every state, even a sleeping one.
+- Clawd no longer keeps a small Clawd for a subagent that its session stopped itself (Claude Code
+  writes no "stopped" mark for those): the end of the agent's transcript tells.
+- Clicking an agent's notice on Hyprland did not bring its window forward on Hyprland 0.57 and later,
+  which read only a Lua config and refuse the old focus command. The Lua form is asked first now,
+  and the old one still covers the versions before it.
+- On a desktop it can't read windows from (COSMIC, labwc, an X11 session…) the tracker took itself
+  for KDE Plasma. It now names the desktop, and `status` and `doctor` say that windows can't be
+  read there while the rest works.
+- Clawd could vanish until the daemon restarted: when he changed size while the compositor still
+  held a frame of the old size, copying the next frame ran past that buffer and stopped his thread.
+  Such a buffer is now filled whole, and if the overlay ever fails it starts over by itself, waiting
+  longer each time it fails again soon, but never giving up.
+- A folder under "Not projects" still showed up: a git repository counted anyway when you were in a
+  folder inside it, an editor's title named it, and the agents' pages, the Apps page and the live
+  view listed its folder. Now it is left out everywhere, with everything inside it; home and the
+  folders holding your projects leave out only themselves.
+- Clawd kept animating behind the lock screen (KWin goes on asking for frames): he now holds still
+  while the screen is locked or you are away, and hides while a fullscreen window is in front.
 - Clawd stays exactly where you drop him: he hangs from the corner nearest to him (not to his label
   area), can be dragged right up to every screen edge, and no longer jumps by the width of his label
   when he changes sides of the screen or when a session changes during the drag.
@@ -127,6 +203,33 @@ All notable changes to this project are documented here. The format follows
   be saved.
 - A folder linked back into itself among the desktop entries is no longer indexed dozens of
   times, and a malformed /proc line or stored interval can no longer stop a report.
+- Without systemd, a daemon started by the session's autostart or the compositor ends with its
+  session (its session bus or Wayland display goes away, the data saved as on a stop) instead of
+  living on with a dead bus and keeping the next login's copy from starting.
+- Hyprland, Sway and niri: a socket left behind by a compositor that crashed no longer holds the
+  window tracking; it finds the compositor that runs now.
+- On a desktop whose windows can't be read (Xfce, Cinnamon, COSMIC, X11) the dashboard says so
+  instead of "hasn't reported windows", and on Plasma 5 it says Plasma 6 is needed.
+- A CLAUDE_CONFIG_DIR that links to ~/.claude no longer has its transcripts read twice.
+- The AUR files for 0.2.0 match that release: no aarch64 tarball for arch-tracker-bin (aur-bump
+  adds it for a release that has one), and the install note mentions the autostart entry only
+  when the package installed it.
+- A turn that finished in the tab in front went to sleep after 10 seconds even when you had turned
+  away just before (you count as at the computer for 30 seconds after your last input). It now
+  sleeps only once you have used the keyboard or mouse after it finished; until then it stays done,
+  and when you come back to it, it celebrates 10 seconds, then sleeps. The compositor says when
+  input pauses for 5 seconds and when it comes back: once per pause, never per key.
+- A permission turned down in the Claude app while it was in front made Clawd celebrate a finished
+  turn; he goes back to sleep, as for a session in a terminal.
+- A Codex turn that finished in its terminal tab in front stayed done until you switched away and
+  back; it now celebrates 10 seconds and sleeps, like Claude's.
+- A quick command of yours (a `!` shell command, a slash command) that went by between two reads of
+  a session's status no longer shows as a finished turn: it counts only if Claude answered since.
+- A frame Clawd drew while the compositor still held every buffer was kept in the buffers but never
+  told to the compositor as changed, so it could keep stale pixels there; the next frame shown now
+  reports that area too.
+- After /resume of an earlier conversation in the same session, or when file events were lost, the
+  small Clawds of subagents that had finished long before came back and celebrated again.
 
 ## [0.2.0] - 2026-11-28
 

@@ -33,17 +33,36 @@ pub(crate) const MAX_LINE: usize = 512 << 10;
 /// a little room for deeper layouts. Links are never followed, so this is the only bound needed.
 const MAX_DEPTH: usize = 8;
 
-/// Where Claude Code keeps its transcripts.
+/// Where Claude Code keeps its transcripts: $CLAUDE_CONFIG_DIR/projects (when set), ~/.claude/projects
+/// and $XDG_CONFIG_HOME/claude/projects.
 pub fn roots() -> Vec<PathBuf> {
     let home = crate::util::home();
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    vec![
-        home.join(".claude/projects"),
-        config.join("claude/projects"),
-    ]
+    let own = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
+    roots_in(&home, &config, own.map(PathBuf::from).as_deref())
+}
+
+/// The transcript folders for these places, each once: two that are the same folder (a
+/// CLAUDE_CONFIG_DIR that links to ~/.claude) are told apart by where they really are.
+fn roots_in(home: &Path, config: &Path, claude_config: Option<&Path>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let all = [
+        claude_config.map(|d| d.join("projects")),
+        Some(home.join(".claude/projects")),
+        Some(config.join("claude/projects")),
+    ];
+    for p in all.into_iter().flatten() {
+        let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen.contains(&real) {
+            seen.push(real);
+            v.push(p);
+        }
+    }
+    v
 }
 
 /// Reads new replies a few seconds after Claude Code writes them (inotify, which only watches)
@@ -695,6 +714,43 @@ impl Entry {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn transcripts_are_looked_for_in_claude_config_dir_too() {
+        let (h, x) = (Path::new("/h"), Path::new("/h/.config"));
+        assert_eq!(
+            roots_in(h, x, None),
+            vec![
+                PathBuf::from("/h/.claude/projects"),
+                PathBuf::from("/h/.config/claude/projects")
+            ]
+        );
+        assert_eq!(
+            roots_in(h, x, Some(Path::new("/cfg/claude-work"))),
+            vec![
+                PathBuf::from("/cfg/claude-work/projects"),
+                PathBuf::from("/h/.claude/projects"),
+                PathBuf::from("/h/.config/claude/projects")
+            ]
+        );
+        // Set to a folder already listed: once.
+        assert_eq!(roots_in(h, x, Some(Path::new("/h/.claude"))).len(), 2);
+    }
+
+    #[test]
+    fn a_claude_config_dir_that_links_to_dot_claude_is_read_once() {
+        let d = tmp("link");
+        let home = d.join("home");
+        std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+        let link = d.join("work");
+        std::os::unix::fs::symlink(home.join(".claude"), &link).unwrap();
+        let roots = roots_in(&home, &home.join(".config"), Some(&link));
+        assert_eq!(
+            roots,
+            vec![link.join("projects"), home.join(".config/claude/projects")]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("at-claude-{name}-{}", std::process::id()));
