@@ -1,12 +1,15 @@
 //! Lock screens that tell nobody: hyprlock, swaylock and the like lock the screen through the
 //! compositor (ext-session-lock) without logind's LockedHint or the ScreenSaver signal. On the
 //! desktops that use them a running one is the lock: it is looked for in the process table the
-//! tracker reads anyway, and its end is told by a pidfd, the moment you unlock.
+//! tracker reads anyway, and its end is told by a pidfd, the moment you unlock. Its start is told
+//! by inotify on the lock screens' own programs: running one opens its file (IN_OPEN, which an
+//! exec reports too), so the process table is looked at right then instead of at the next tick.
 
 use crate::daemon::Event;
 use crate::sources::terminal::procfs::ProcTable;
 use anyhow::{Context, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -24,6 +27,100 @@ pub fn find(procs: &ProcTable) -> Option<(u32, String)> {
         .iter()
         .find(|s| is_locker(&s.comm))
         .map(|s| (s.pid, s.comm.clone()))
+}
+
+/// The lock screens' programs found in the usual places and on PATH.
+fn programs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec!["/usr/bin".into(), "/usr/local/bin".into()];
+    if let Some(path) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path) {
+            if d.is_absolute() && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    for d in &dirs {
+        for name in LOCKERS {
+            // The real file, so a link in two places is watched once.
+            if let Ok(p) = std::fs::canonicalize(d.join(name))
+                && p.is_file()
+                && !found.contains(&p)
+            {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+/// Sends LockerStarted shortly after any lock screen program is run (or opened): the tracker then
+/// looks for it at once. Nothing runs while none starts. The number of programs watched.
+pub fn watch_starts(tx: UnboundedSender<Event>) -> Result<usize> {
+    watch_programs(&programs(), tx)
+}
+
+fn watch_programs(paths: &[PathBuf], tx: UnboundedSender<Event>) -> Result<usize> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    // SAFETY: inotify_init1 returns a new descriptor or -1.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("inotify_init1");
+    }
+    // SAFETY: fd is the new descriptor, owned from here on.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut watched = 0;
+    for p in paths {
+        if add_watch(&fd, p) {
+            watched += 1;
+        }
+    }
+    if watched == 0 {
+        return Ok(0);
+    }
+    // SAFETY: the OwnedFd lives inside the AsyncFd and is neither replaced nor closed while
+    // registered.
+    let afd = unsafe { AsyncFd::register(fd) }.context("watching the lock screens")?;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok(mut ready) = afd.readable().await else {
+                return;
+            };
+            // Drain what is there (one start can report several opens).
+            loop {
+                // SAFETY: reads into our own buffer from our own descriptor.
+                let n = unsafe {
+                    libc::read(
+                        afd.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+            ready.clear_ready();
+            // The open comes early in exec, before the process takes the program's name: wait a
+            // moment so the process table shows it.
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if tx.send(Event::LockerStarted).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(watched)
+}
+
+fn add_watch(fd: &OwnedFd, p: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: adds a watch on a file to our own inotify instance.
+    unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), libc::IN_OPEN) >= 0 }
 }
 
 /// Sends LockerGone(pid) once the process ends (an error: it is gone already, or can't be
@@ -108,6 +205,37 @@ mod tests {
         assert!(matches!(ev, Some(Event::LockerGone(p)) if p == child.id()));
         // A process that is gone can't be watched.
         assert!(watch(child.id(), tokio::sync::mpsc::unbounded_channel().0).is_err());
+    }
+
+    #[tokio::test]
+    async fn running_a_lock_screen_program_is_told_at_once() {
+        // A copy of sleep stands in for a lock screen program in a folder of our own.
+        let dir = std::env::temp_dir().join(format!("at-locker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("swaylock");
+        let sleep = std::fs::canonicalize("/usr/bin/sleep")
+            .or_else(|_| std::fs::canonicalize("/bin/sleep"))
+            .unwrap();
+        std::fs::copy(&sleep, &prog).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(watch_programs(std::slice::from_ref(&prog), tx).unwrap(), 1);
+        let mut child = std::process::Command::new(&prog).arg("5").spawn().unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("told in time");
+        assert!(matches!(ev, Some(Event::LockerStarted)));
+        // By then the process has the program's name, so the table finds it.
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", child.id())).unwrap();
+        assert_eq!(comm.trim(), "swaylock");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing to watch: nothing runs.
+        assert_eq!(
+            watch_programs(&[], tokio::sync::mpsc::unbounded_channel().0).unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

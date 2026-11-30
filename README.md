@@ -276,7 +276,7 @@ Idle time, media, terminals, agents and the browser extension work as on Plasma.
 needs a StatusNotifierItem tray (Waybar's `tray` module), notifications need a notification daemon
 (mako, dunst, SwayNC), and Plasma Browser Integration is Plasma's only. hyprlock, swaylock, gtklock and
 waylock don't tell anyone the screen is locked, so a running one counts as the lock: from the
-tracker's next look until you unlock, which it knows the moment the lock screen ends.
+moment it starts (the tracker watches their programs being run) until it ends, both seen at once.
 
 ### kitty
 

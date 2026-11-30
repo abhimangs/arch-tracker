@@ -101,6 +101,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- hyprlock, swaylock and the other lock screens are seen the moment they start (the tracker watches
+  their programs being run), not at the next look at running programs up to 10 seconds later.
 - `doctor`, `status` and the dashboard no longer call window tracking healthy before the desktop
   has sent a single window (a GNOME extension that is off looked fine for its first minutes), and
   the Hyprland advice gives the Lua line Hyprland 0.57 and later read as well as the old one.

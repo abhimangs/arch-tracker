@@ -560,6 +560,11 @@ impl Tracker {
                     tracing::info!("screen {}", if l { "locked" } else { "unlocked" });
                 }
             }
+            Event::LockerStarted => {
+                if self.locker.is_none() && self.paused.is_none() && !self.suspended {
+                    self.look_for_locker(Some(&ProcTable::read()));
+                }
+            }
             Event::LockerGone(pid) => {
                 let procs = (self.locker == Some(pid) && self.paused.is_none() && !self.suspended)
                     .then(ProcTable::read);

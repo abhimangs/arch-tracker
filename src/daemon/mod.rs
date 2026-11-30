@@ -37,6 +37,8 @@ pub enum Event {
     Locked(bool),
     /// A lock screen that tells nobody else (hyprlock, swaylock…) ended: see sources::locker.
     LockerGone(u32),
+    /// A lock screen program was just run: look for it now.
+    LockerStarted,
     Sleep {
         going: bool,
         done: Option<oneshot::Sender<()>>,
@@ -156,6 +158,14 @@ async fn run_async() -> Result<()> {
              terminals and agents still work",
             crate::sources::wm::SUPPORTED
         ),
+    }
+
+    // Plasma and GNOME say themselves when they lock; elsewhere a lock screen is seen as it starts.
+    if !matches!(wm, Wm::Kwin | Wm::Gnome) {
+        match crate::sources::locker::watch_starts(tx.clone()) {
+            Ok(n) => tracing::debug!("watching {n} lock screen programs"),
+            Err(e) => tracing::warn!("lock screens are seen at the next look only: {e:#}"),
+        }
     }
 
     idle::start(

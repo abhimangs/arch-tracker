@@ -145,6 +145,8 @@ hyprland)
 -- Hyprland reads this Lua config (0.57 and later). One monitor on the DRM device; the test adds a
 -- headless one with hyprctl.
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "1" })
+-- The startup line arch-tracker doctor and the README give, here leaving a mark the test looks for.
+hl.on("hyprland.start", function() hl.exec_cmd("touch \"$XDG_RUNTIME_DIR/started-by-lua\"") end)
 EOF
   dbus-run-session -- bash -c "$HELPERS"'
     set -euo pipefail
@@ -199,6 +201,9 @@ EOF
       sleep 2
     done
     [ -n "$HIS" ] || { echo "FAILED: Hyprland did not come up in 30 seconds"; exit 1; }
+    for _ in $(seq 50); do [ -e "$XDG_RUNTIME_DIR/started-by-lua" ] && break; sleep 0.2; done
+    [ -e "$XDG_RUNTIME_DIR/started-by-lua" ] || { echo "FAILED: the hl.on(hyprland.start) line in the Lua config ran nothing"; exit 1; }
+    echo "ok: a hl.on(\"hyprland.start\") line in the Lua config runs its command"
     WAYLAND_DISPLAY=$(wayland_socket) || { echo "FAILED: Hyprland left no Wayland socket"; exit 1; }
     export WAYLAND_DISPLAY
     hctl output create headless HEADLESS-1 | grep -qx ok || { echo "FAILED: no headless output"; exit 1; }
