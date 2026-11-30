@@ -8,12 +8,13 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zbus::{Connection, MatchRule, MessageStream, OwnedFd, OwnedObjectPath, OwnedVariant};
 
 pub async fn spawn(session: Connection, tx: UnboundedSender<Event>) {
-    // Screen saver / lock (session bus).
-    {
+    // Screen saver / lock (session bus): KDE and others speak org.freedesktop.ScreenSaver,
+    // gnome-shell org.gnome.ScreenSaver.
+    for saver in SAVERS {
         let conn = session.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            if let Err(e) = watch_screensaver(conn, tx).await {
+            if let Err(e) = watch_screensaver(conn, tx, saver).await {
                 tracing::warn!("lock-screen signal unavailable: {e:#}");
             }
         });
@@ -26,22 +27,60 @@ pub async fn spawn(session: Connection, tx: UnboundedSender<Event>) {
     });
 }
 
-async fn watch_screensaver(conn: Connection, tx: UnboundedSender<Event>) -> Result<()> {
-    let rule = MatchRule::builder()
+/// A screen saver service: its bus name (also its interface) and object path.
+#[derive(Clone, Copy)]
+struct Saver {
+    name: &'static str,
+    path: &'static str,
+}
+
+const SAVERS: [Saver; 2] = [
+    Saver {
+        name: "org.freedesktop.ScreenSaver",
+        path: "/ScreenSaver",
+    },
+    Saver {
+        name: "org.gnome.ScreenSaver",
+        path: "/org/gnome/ScreenSaver",
+    },
+];
+
+fn saver_rule(saver: Saver) -> Result<MatchRule<'static>> {
+    Ok(MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.ScreenSaver")
+        .interface(saver.name)
         .member("ActiveChanged")
-        .build()?;
-    let mut stream = MessageStream::for_match_rule(rule, &conn, None).await?;
-    if let Ok(reply) = conn
-        .call_method(
-            Some("org.freedesktop.ScreenSaver"),
-            "/ScreenSaver",
-            Some("org.freedesktop.ScreenSaver"),
-            "GetActive",
-            &(),
-        )
-        .await
+        .build()?)
+}
+
+/// Whether anything owns `name` now. GetActive is only asked of an owner, so that asking never
+/// starts a service over D-Bus activation.
+async fn has_owner(conn: &Connection, name: &'static str) -> bool {
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await else {
+        return false;
+    };
+    match zbus::names::BusName::try_from(name) {
+        Ok(n) => dbus.name_has_owner(n).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+async fn watch_screensaver(
+    conn: Connection,
+    tx: UnboundedSender<Event>,
+    saver: Saver,
+) -> Result<()> {
+    let mut stream = MessageStream::for_match_rule(saver_rule(saver)?, &conn, None).await?;
+    if has_owner(&conn, saver.name).await
+        && let Ok(reply) = conn
+            .call_method(
+                Some(saver.name),
+                saver.path,
+                Some(saver.name),
+                "GetActive",
+                &(),
+            )
+            .await
         && let Ok(active) = reply.body().deserialize::<bool>()
     {
         let _ = tx.send(Event::Locked(active));
@@ -168,4 +207,23 @@ async fn session_path(sys: &Connection) -> Option<OwnedObjectPath> {
     let v: OwnedVariant = display.body().deserialize().ok()?;
     let (_, session_path): (String, OwnedObjectPath) = v.try_into().ok()?;
     (session_path.as_str() != "/").then_some(session_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_screen_savers_are_listened_to_with_their_own_interface() {
+        let names: Vec<&str> = SAVERS.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            ["org.freedesktop.ScreenSaver", "org.gnome.ScreenSaver"]
+        );
+        let gnome = SAVERS.iter().find(|s| s.name == "org.gnome.ScreenSaver");
+        assert_eq!(gnome.map(|s| s.path), Some("/org/gnome/ScreenSaver"));
+        let rule = saver_rule(SAVERS[1]).unwrap().to_string();
+        assert!(rule.contains("interface='org.gnome.ScreenSaver'"), "{rule}");
+        assert!(rule.contains("member='ActiveChanged'"), "{rule}");
+    }
 }
