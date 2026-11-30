@@ -123,6 +123,7 @@ All notable changes to this project are documented here. The format follows
 - A second daemon exits quietly with status 75, which the unit does not restart, instead of failing
   and being restarted into the lock every 5 seconds. The autostart entry for systems without systemd
   (`arch-tracker daemon --autostart`) does nothing at all where systemd runs.
+- The dashboard's "tracker is not running" hints say how to start it without systemd too.
 - A Hyprland that answers an empty reply to the Lua focus command (a success) no longer gets the old
   command sent after it.
 - Clawd no longer stutters: the governor that spaced out frames to save CPU could cut them to 5 or 6

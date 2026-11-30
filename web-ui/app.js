@@ -221,7 +221,7 @@
   }
 
   const errorHtml = (e) =>
-    `<p class="empty">Couldn't load this page: ${esc(e.message)}. Check that the tracker is running (systemctl --user status arch-tracker), then reload.</p>`;
+    `<p class="empty">Couldn't load this page: ${esc(e.message)}. Check that the tracker is running (systemctl --user status arch-tracker, or without systemd: arch-tracker daemon), then reload.</p>`;
 
   function head(title, meta = "", actions = "") {
     return `<div class="page-head"><div class="titles"><h1>${title}</h1>${meta ? `<span class="meta">${meta}</span>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>`;
@@ -3106,7 +3106,7 @@
     if (s.sources.kwin && !s.sources.kwin.ok) {
       const desk = s.sources.kwin.desktop || "KDE Plasma";
       const fix = {
-        "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker.",
+        "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker (without systemd: stop the daemon, then run arch-tracker daemon).",
         GNOME: "Check that the arch-tracker GNOME Shell extension is on (gnome-extensions enable arch-tracker@archtracker.dev), then log out and back in.",
       }[desk] || "The tracker keeps reconnecting; arch-tracker doctor says what it needs.";
       out.push(`<div class="notice"><p>${esc(desk === "KDE Plasma" ? "KWin" : desk)} hasn't reported windows for a few minutes. ${esc(fix)}</p></div>`);
