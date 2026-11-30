@@ -158,11 +158,11 @@ async fn run_async() -> Result<()> {
         ),
     }
 
-    if wm == Wm::Gnome {
-        idle::spawn_mutter(conn.clone(), tx.clone());
-    } else {
-        idle::spawn(tx.clone());
-    }
+    idle::start(
+        idle::backend(wm == Wm::Gnome, crate::sources::wm::x11()),
+        &conn,
+        tx.clone(),
+    );
     session::spawn(conn.clone(), tx.clone()).await;
     media::spawn(conn.clone(), tx.clone()).await;
 

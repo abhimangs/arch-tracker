@@ -85,7 +85,11 @@ fn detect_from(var: impl Fn(&str) -> Option<String>, run: &Path) -> Wm {
     if desktop.split(':').any(|d| d == "kde") {
         return Wm::Kwin;
     }
-    if desktop.split(':').any(|d| d == "gnome") {
+    // Budgie and GNOME Flashback name GNOME too, but run no gnome-shell: no extension can load.
+    let no_shell = desktop
+        .split(':')
+        .any(|d| d == "budgie" || d.starts_with("gnome-flashback"));
+    if desktop.split(':').any(|d| d == "gnome") && !no_shell {
         return Wm::Gnome;
     }
     if desktop.split(':').any(|d| d == "niri") {
@@ -117,10 +121,24 @@ fn detect_from(var: impl Fn(&str) -> Option<String>, run: &Path) -> Wm {
     if !first.is_empty() {
         return Wm::Unsupported(first.chars().take(40).collect());
     }
-    if var("XDG_SESSION_TYPE").is_some_and(|t| t.eq_ignore_ascii_case("x11")) {
+    if x11_from(&var) {
         return Wm::Unsupported("an X11 session".into());
     }
     Wm::Kwin
+}
+
+/// Whether the session runs on X11 (XDG_SESSION_TYPE). Windows can still come from KWin's script or
+/// the GNOME extension there, but ext-idle-notify (and so the overlay) needs Wayland.
+pub fn x11() -> bool {
+    is_x11(var("XDG_SESSION_TYPE").as_deref())
+}
+
+fn is_x11(session_type: Option<&str>) -> bool {
+    session_type.is_some_and(|t| t.eq_ignore_ascii_case("x11"))
+}
+
+fn x11_from(var: &impl Fn(&str) -> Option<String>) -> bool {
+    is_x11(var("XDG_SESSION_TYPE").as_deref())
 }
 
 /// The newest Hyprland instance with a socket.
@@ -235,6 +253,20 @@ mod tests {
             d(&[("XDG_CURRENT_DESKTOP", "labwc:wlroots")]),
             Wm::Unsupported("labwc".into())
         );
+        // Budgie and GNOME Flashback say GNOME but have no gnome-shell to load an extension.
+        assert_eq!(
+            d(&[("XDG_CURRENT_DESKTOP", "Budgie:GNOME")]),
+            Wm::Unsupported("Budgie".into())
+        );
+        assert_eq!(
+            d(&[("XDG_CURRENT_DESKTOP", "GNOME-Flashback:GNOME")]),
+            Wm::Unsupported("GNOME-Flashback".into())
+        );
+        assert_eq!(
+            d(&[("XDG_CURRENT_DESKTOP", "GNOME-Classic:GNOME")]),
+            Wm::Gnome
+        );
+        assert!(is_x11(Some("X11")) && !is_x11(Some("wayland")) && !is_x11(None));
         assert_eq!(
             d(&[("XDG_SESSION_TYPE", "x11")]),
             Wm::Unsupported("an X11 session".into())

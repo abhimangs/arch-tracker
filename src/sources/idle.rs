@@ -89,6 +89,42 @@ impl Dispatch<ExtIdleNotificationV1, Which> for State {
     }
 }
 
+/// Where idle time comes from.
+#[derive(Debug, PartialEq)]
+pub enum Backend {
+    /// Mutter's idle monitor over D-Bus (GNOME, Wayland or X11).
+    Mutter,
+    /// ext-idle-notify on the Wayland socket.
+    Wayland,
+    /// An X11 session without Mutter: there is no idle source for it.
+    X11,
+}
+
+pub fn backend(gnome: bool, x11: bool) -> Backend {
+    if gnome {
+        Backend::Mutter
+    } else if x11 {
+        Backend::X11
+    } else {
+        Backend::Wayland
+    }
+}
+
+/// What the status says when the session is X11: said once, nothing retries.
+pub const X11_IDLE: &str = "X11 is not supported for idle time (it needs a Wayland session)";
+
+/// Starts the idle source for this session.
+pub fn start(backend: Backend, conn: &zbus::Connection, tx: UnboundedSender<Event>) {
+    match backend {
+        Backend::Mutter => spawn_mutter(conn.clone(), tx),
+        Backend::Wayland => spawn(tx),
+        Backend::X11 => {
+            tracing::warn!("idle detection unavailable: {X11_IDLE}");
+            let _ = tx.send(Event::IdleUnavailable(X11_IDLE.into()));
+        }
+    }
+}
+
 /// Runs the Wayland connection on its own thread (blocking dispatch, no polling). After an
 /// error it reports IdleUnavailable and reconnects, waiting longer after each failure.
 pub fn spawn(tx: UnboundedSender<Event>) {
@@ -187,8 +223,38 @@ async fn mutter(conn: &zbus::Connection, tx: &UnboundedSender<Event>) -> Result<
 const RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(5);
 const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// WAYLAND_DISPLAY when the daemon has it, else the compositor's socket in the runtime folder (a
+/// unit started before the session exported its variables).
+fn connect() -> Result<Connection> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+        && let Some(path) = wayland_socket(&super::wm::runtime_dir())
+        && let Ok(stream) = std::os::unix::net::UnixStream::connect(&path)
+    {
+        return Ok(Connection::from_socket(stream)?);
+    }
+    Ok(Connection::connect_to_env()?)
+}
+
+/// The Wayland socket ("wayland-<n>", not its ".lock") in `run`: the only one, else the newest.
+fn wayland_socket(run: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::read_dir(run)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("wayland-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && e.file_type().is_ok_and(|t| t.is_socket())
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p)
+}
+
 fn run(tx: UnboundedSender<Event>) -> Result<std::convert::Infallible> {
-    let conn = Connection::connect_to_env().context("connecting to Wayland (WAYLAND_DISPLAY)")?;
+    let conn = connect().context("connecting to Wayland (WAYLAND_DISPLAY)")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();
     let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=9, ()).context("no wl_seat")?;
@@ -208,5 +274,36 @@ fn run(tx: UnboundedSender<Event>) -> Result<std::convert::Infallible> {
     let mut state = State { tx };
     loop {
         queue.blocking_dispatch(&mut state)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_has_no_idle_source_to_retry_but_gnome_has_mutter() {
+        assert_eq!(backend(false, false), Backend::Wayland);
+        assert_eq!(backend(false, true), Backend::X11);
+        assert_eq!(backend(true, true), Backend::Mutter);
+        assert_eq!(backend(true, false), Backend::Mutter);
+    }
+
+    #[test]
+    fn the_wayland_socket_is_found_without_wayland_display() {
+        let d = std::env::temp_dir().join(format!("at-idle-wl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(wayland_socket(&d), None);
+        // A lock file and a plain file named like a socket are not sockets.
+        std::fs::write(d.join("wayland-0.lock"), "").unwrap();
+        std::fs::write(d.join("wayland-1"), "").unwrap();
+        assert_eq!(wayland_socket(&d), None);
+        let _first = std::os::unix::net::UnixListener::bind(d.join("wayland-0")).unwrap();
+        assert_eq!(wayland_socket(&d), Some(d.join("wayland-0")));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _second = std::os::unix::net::UnixListener::bind(d.join("wayland-2")).unwrap();
+        assert_eq!(wayland_socket(&d), Some(d.join("wayland-2")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

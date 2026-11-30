@@ -832,6 +832,7 @@ impl Tracker {
                 if let Err(e) = kwin::load_script(&conn).await {
                     tracing::warn!("KWin script reload failed: {e:#}");
                 }
+                kwin::probe_version(&conn).await;
             });
         }
         self.reconcile(now);
@@ -1845,7 +1846,8 @@ impl Tracker {
             "sources": {
                 "kwin": {"ok": now - self.kwin_last <= KWIN_STALE_MS, "last_ms": self.kwin_last,
                          "windows": self.kwin.as_ref().map(|k| k.windows.len()).unwrap_or(0),
-                         "desktop": self.wm.name(), "supported": self.wm.supported()},
+                         "desktop": self.wm.name(), "supported": self.wm.supported(),
+                         "x11": crate::sources::wm::x11(), "error": kwin::version_problem()},
                 "idle": {"ok": self.idle_version > 0, "protocol_version": self.idle_version, "error": self.idle_error},
                 "logind": {"ok": self.sys_conn.is_some()},
                 "browser_extension": self.ext.values().map(|c| json!({"browser_pid": c.pid,

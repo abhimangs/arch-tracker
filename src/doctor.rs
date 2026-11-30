@@ -314,6 +314,8 @@ pub async fn run() -> anyhow::Result<()> {
             "The KWin script is reloaded automatically. If this persists: systemctl --user restart arch-tracker",
         ),
     };
+    let x11 = src["kwin"]["x11"].as_bool() == Some(true);
+    let kwin_error = src["kwin"]["error"].as_str();
     if src["kwin"]["supported"].as_bool() == Some(false) {
         r.line(
             false,
@@ -324,13 +326,18 @@ pub async fn run() -> anyhow::Result<()> {
             ),
         );
     } else {
+        let fix = match kwin_error {
+            Some(e) => format!("{e}: the window script works on KDE Plasma 6 only."),
+            None => fix.to_string(),
+        };
         r.line(
             src["kwin"]["ok"].as_bool().unwrap_or(false),
             &format!(
-                "{desktop} window tracking through {source} ({} windows)",
+                "{desktop}{} window tracking through {source} ({} windows)",
+                if x11 { " (X11 session)" } else { "" },
                 src["kwin"]["windows"]
             ),
-            fix,
+            &fix,
         );
     }
     r.line(

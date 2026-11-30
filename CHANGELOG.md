@@ -107,6 +107,16 @@ All notable changes to this project are documented here. The format follows
   the stop.
 - Claude Code's token cost and Clawd's agent lookup also read `$CLAUDE_CONFIG_DIR/projects` when that
   is set.
+- GNOME's lock screen is heard at once (gnome-shell announces it as org.gnome.ScreenSaver, not on
+  the freedesktop name), instead of waiting for the next check of logind.
+- Budgie and GNOME Flashback, which name GNOME but run no gnome-shell, are reported as unsupported
+  desktops instead of asking for a GNOME Shell extension that can't load.
+- On an X11 session, idle time says once that it needs Wayland instead of retrying for ever, and
+  `doctor` marks the session as X11. Without WAYLAND_DISPLAY in the daemon's environment (a unit
+  started before the session exported it), idle finds the Wayland socket in the runtime folder.
+- On Plasma 5, `status` and `doctor` now say the window script needs Plasma 6.
+- A Hyprland that answers an empty reply to the Lua focus command (a success) no longer gets the old
+  command sent after it.
 - Clawd no longer stutters: the governor that spaced out frames to save CPU could cut them to 5 or 6
   a second (and stayed there); now he is drawn at 10 frames a second at least (or the setting, if
   lower), evenly spaced, in every state, even a sleeping one.
