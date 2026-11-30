@@ -291,6 +291,47 @@ mod tests {
     }
 
     #[test]
+    fn a_live_compositor_socket_beats_a_stale_plasma_name() {
+        let d = std::env::temp_dir().join(format!("at-wm-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let inst = d.join("hypr/sig1");
+        std::fs::create_dir_all(&inst).unwrap();
+        std::fs::write(inst.join(".socket.sock"), "").unwrap();
+        let sway = d.join("sway.sock");
+        let niri = d.join("niri.sock");
+        std::fs::write(&sway, "").unwrap();
+        std::fs::write(&niri, "").unwrap();
+        let (sway_s, niri_s) = (
+            sway.to_string_lossy().to_string(),
+            niri.to_string_lossy().to_string(),
+        );
+        let env = |pairs: Vec<(&'static str, String)>| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+        };
+        for stale in ["KDE", "GNOME", "KDE:GNOME"] {
+            let kde = |extra: (&'static str, String)| {
+                detect_from(env(vec![("XDG_CURRENT_DESKTOP", stale.into()), extra]), &d)
+            };
+            assert_eq!(
+                kde(("HYPRLAND_INSTANCE_SIGNATURE", "sig1".into())),
+                Wm::Hyprland(inst.clone())
+            );
+            assert_eq!(kde(("SWAYSOCK", sway_s.clone())), Wm::Sway(sway.clone()));
+            assert_eq!(kde(("NIRI_SOCKET", niri_s.clone())), Wm::Niri(niri.clone()));
+        }
+        // A variable whose socket is gone does not override the session's own name.
+        let gone = detect_from(
+            env(vec![
+                ("XDG_CURRENT_DESKTOP", "KDE".into()),
+                ("SWAYSOCK", "/gone/sway.sock".into()),
+            ]),
+            &d,
+        );
+        assert_eq!(gone, Wm::Kwin);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_nearest_process_with_a_window_wins_and_the_title_breaks_ties() {
         let wins = [("a", 900, "zsh"), ("b", 900, "claude"), ("c", 1, "desktop")];
         assert_eq!(
