@@ -101,6 +101,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The overlay costs a fraction of what it did on a scaled screen (a 4K output at 1.7: working 1.75 % of
+  a core, waiting 1.0 %, done 0.75 %, now each under 0.4 %). Pictures that repeat (building, sleeping,
+  the beacon's waves and body) are kept as what each frame changes and replayed, the ones that don't
+  are drawn a few frames at a time, only what moved is copied and shown, and when a picture is still
+  too dear at 15 frames a second Clawd runs at 10 (evenly spaced) instead of at the setting. The
+  frames kept take at most 8 MB.
 - `arch-tracker doctor` says when it can't reach the systemd user manager instead of printing empty
   parentheses, and exits 1 when it printed any FIX line.
 - `arch-tracker doctor` no longer sends you in a circle when the service is enabled but never runs

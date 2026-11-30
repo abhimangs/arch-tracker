@@ -47,9 +47,9 @@ const LIST_LINGER: Duration = Duration::from_millis(350);
 /// While the pointer is on the overlay, its events are read at most this often: a burst of
 /// motion costs one wake-up, not one per event.
 const POINTER_BATCH: Duration = Duration::from_millis(30);
-/// The share of one core the overlay's thread may use (a fifth of a percent): beyond it, frames
-/// are skipped (every second, third... one, never below MIN_FPS) until it is back under.
-const BUDGET: f64 = 0.002;
+/// The share of one core the overlay's thread may use (0.4 %: the whole app may use 0.5 %): beyond
+/// it, frames are skipped (every second, third... one, never below MIN_FPS) until it is back under.
+const BUDGET: f64 = 0.004;
 /// While Clawd moves, he is drawn at least this often (or at the frame rate in the settings, if
 /// that is lower): the governor never goes below it, even over BUDGET.
 pub const MIN_FPS: u32 = 10;
@@ -374,6 +374,9 @@ struct Governor {
     want: u32,
     /// Draw every this-many-th frame of the animation (1: all of them).
     skip: u32,
+    /// Skipping can't save enough (the rate is too near MIN_FPS to skip a frame and stay above
+    /// it): the animation itself runs at MIN_FPS.
+    low: bool,
 }
 
 /// The most frames that may be skipped between two drawn ones at a rate of `want`: the rate
@@ -396,6 +399,7 @@ impl Governor {
             frames: 0,
             want: 15,
             skip: 1,
+            low: false,
         }
     }
 
@@ -417,8 +421,15 @@ impl Governor {
         // else): the setting stays.
         if self.frames >= 4 && !wall.is_zero() {
             let per_frame = used.as_secs_f64() / self.frames as f64;
-            let skip = (self.want as f64 * per_frame / BUDGET).ceil();
+            let load = self.want as f64 * per_frame / BUDGET;
+            let skip = load.ceil();
             self.skip = (skip.min(u32::MAX as f64) as u32).clamp(1, max_skip(self.want));
+            // Over budget with every frame skipped that may be, and the rate that is left still
+            // above MIN_FPS: a slower animation is all that is left.
+            // (Once slowed it stays so until the cost is clearly under the budget again, so the rate
+            // does not flip between two every window.)
+            let over = if self.low { 0.8 } else { 1.0 };
+            self.low = load > self.skip as f64 * over && self.want / self.skip > MIN_FPS;
         }
         self.frames = 0;
     }
@@ -1689,7 +1700,13 @@ impl Runtime {
             self.hover.and_then(|(x, y)| geo.hit(x, y))
         };
         let labels = self.settings.labels;
-        let fps = self.settings.fps;
+        // Over its share even drawing every frame the setting asks for: Clawd drops to MIN_FPS (the
+        // animation at that rate, so frames stay evenly spaced) until it is cheaper.
+        let fps = if self.gov.low {
+            self.settings.fps.min(MIN_FPS)
+        } else {
+            self.settings.fps
+        };
         let now = now_ms();
         let cells = &self.cells;
         let rows: &[Cell] = if geo.list > 0 { &self.rows } else { &[] };
@@ -1727,25 +1744,28 @@ impl Runtime {
         } else {
             &[]
         };
-        let fastest = self
-            .cells
-            .iter()
-            .chain(listed)
-            .map(|c| {
-                if c.minis.is_empty() {
-                    Art::fps(c.state, fps)
-                } else {
-                    Art::fps(State::Working, fps)
-                }
-            })
-            .max()
-            .unwrap_or(fps)
-            .max(1);
+        let fastest = |fps: u32| {
+            self.cells
+                .iter()
+                .chain(listed)
+                .map(|c| {
+                    if c.minis.is_empty() {
+                        Art::fps(c.state, fps)
+                    } else {
+                        Art::fps(State::Working, fps)
+                    }
+                })
+                .max()
+                .unwrap_or(fps)
+                .max(1)
+        };
         // The governor skips frames (evenly, down to MIN_FPS) when the thread has used more than
-        // its share.
-        self.gov.want = fastest;
+        // its share; the setting's own rate is what it judges.
+        let (full, now_rate) = (fastest(self.settings.fps), fastest(fps));
+        let skip = if self.gov.low { 1 } else { self.gov.skip };
+        self.gov.want = full;
         self.gov.frames += 1;
-        self.next_frame = Some(Instant::now() + frame_wait(fastest, self.gov.skip));
+        self.next_frame = Some(Instant::now() + frame_wait(now_rate, skip));
     }
 
     fn publish_status(&mut self) {
@@ -1796,12 +1816,34 @@ mod tests {
     }
 
     #[test]
-    fn the_default_rate_is_never_skipped() {
+    fn the_default_rate_is_never_skipped_but_slows_to_the_floor_when_too_dear() {
         // 15 frames a second can't lose a frame and stay at 10: spacing is 1/15 s, always.
         let mut g = governor(15);
         window(&mut g, 30, 2000);
         assert_eq!(g.skip, 1);
         assert_eq!(frame_wait(15, g.skip), Duration::from_secs_f32(1.0 / 15.0));
+        // What is left is the animation at MIN_FPS (its frames evenly 1/10 s apart).
+        assert!(g.low);
+        assert_eq!(frame_wait(MIN_FPS, 1), Duration::from_secs_f32(0.1));
+        // Cheap again: back to the setting at once.
+        window(&mut g, 30, 4);
+        assert!(!g.low);
+        // Within the budget at 15 frames a second: never slowed (0.35 % of a core).
+        window(&mut g, 30, 7);
+        assert!(!g.low && g.skip == 1);
+    }
+
+    #[test]
+    fn a_rate_that_skipping_already_brings_to_the_floor_does_not_slow_further() {
+        for want in [10, 20, 30, 60] {
+            let mut g = governor(want);
+            window(&mut g, 100, 2000);
+            assert!(!g.low, "{want}");
+        }
+        // Between: 25 skips to 12.5, which is still above the floor.
+        let mut g = governor(25);
+        window(&mut g, 100, 2000);
+        assert!(g.low);
     }
 
     #[test]
@@ -1811,6 +1853,7 @@ mod tests {
         window(&mut g, 120, 120);
         assert_eq!(g.skip, 6);
         assert_eq!(frame_wait(60, g.skip), Duration::from_secs_f32(0.1));
+        assert!(!g.low);
         // A cheap stretch next: all frames again at once (no slow climb back).
         window(&mut g, 120, 4);
         assert_eq!(g.skip, 1);
