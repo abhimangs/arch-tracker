@@ -66,7 +66,7 @@ fullscreen ones too, and shows what Claude is doing:
 | Asleep | The session is open, between turns |
 | Building, hammer in hand | Working on your prompt |
 | Blinking a beacon | Needs you: a permission prompt, a question or plan to approve, an MCP form, or another dialog |
-| Celebrating | Finished, until you look at that session (its tab in front while you are at the computer; a restart doesn't forget it) |
+| Celebrating | Finished, until you look at that session (its tab in front while you are at the computer; one that finishes in the tab in front celebrates 10 seconds first; a restart doesn't forget it) |
 | Watching the clock | Its turn ran into your usage limit: until the limit resets (the label says when) or Claude goes on |
 | Small Clawds below him | Its subagents at work: each comes out of him, builds while it works, celebrates when it is done and goes |
 

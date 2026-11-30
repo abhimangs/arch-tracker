@@ -37,8 +37,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use window::{Place, UiEvent, Window};
 
-/// A turn that ends while you are looking at its tab celebrates this long, then sleeps.
-const SEEN_DONE: Duration = Duration::from_millis(2500);
+/// A turn that ends while its tab is in front celebrates this long, then sleeps if the tab is
+/// still in front. Long enough to be noticed: a tab in front is not always the one you watch (a
+/// second screen, another window beside it), and 2.5 s went by before anyone saw him.
+const SEEN_DONE: Duration = Duration::from_secs(10);
 /// The longest the compositor's events wait for the next frame while the pointer is elsewhere
 /// (how late a pointer coming onto Clawd can be noticed).
 const BATCH_MAX: Duration = Duration::from_millis(250);
@@ -1927,7 +1929,14 @@ mod tests {
         write_status(&mut rt, &dir, a, "busy");
         write_status(&mut rt, &dir, a, "idle");
         assert_eq!(state(&rt, a), Some(State::Done));
-        assert!(rt.seen_at.contains_key(&a));
+        // Long enough to be seen (a tab in front isn't always watched): still done a few seconds on.
+        let due = rt.seen_at[&a];
+        assert!(
+            due >= Instant::now() + Duration::from_secs(9),
+            "done shows ~10 s, not a blink"
+        );
+        rt.check_seen();
+        assert_eq!(state(&rt, a), Some(State::Done));
         rt.seen_at.insert(a, Instant::now());
         rt.check_seen();
         assert_eq!(state(&rt, a), Some(State::Idle));

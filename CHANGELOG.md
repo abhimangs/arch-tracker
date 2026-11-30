@@ -101,6 +101,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A turn that finished while its terminal tab was in front showed as done for only 2.5 seconds
+  before Clawd went to sleep, too short to notice (a tab in front is not always the one you watch,
+  say on a second screen): he now celebrates for 10 seconds, and sleeps then only if the tab is
+  still in front.
 - A short turn could finish without Clawd ever showing it done: when Claude Code wrote "busy" and
   "idle" before he read its status file, he saw only "idle". The time Claude Code stamps on each
   status now tells him a turn went by, so it shows as done until you look at it.
