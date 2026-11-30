@@ -639,6 +639,9 @@ fn ago(ms: i64) -> String {
 pub struct Art {
     /// The pictures played so far, parsed once; `index` finds them by name.
     docs: Vec<Doc>,
+    /// Per picture: its loop's length when it fits LOOP_CAP_MS, and its warm-up. Worked out once
+    /// (walking the picture's nodes for them every frame cost more than drawing it).
+    timing: Vec<(Option<u64>, u64)>,
     index: HashMap<String, usize>,
     pictures: Pictures,
     /// (picture, width, height, frame) -> pixels, for pictures that loop within a second or two.
@@ -656,10 +659,14 @@ pub struct Art {
 
 const CACHE_MAX: usize = 4 << 20;
 
+/// Pictures whose animations all repeat within this many ms have their frames cached.
+const LOOP_CAP_MS: u64 = 2000;
+
 impl Art {
     pub fn new(pictures: &Pictures) -> Art {
         Art {
             docs: vec![],
+            timing: vec![],
             index: HashMap::new(),
             pictures: pictures.clone(),
             cache: HashMap::new(),
@@ -744,6 +751,7 @@ impl Art {
                 return Some(*i);
             }
             if let Some(d) = super::pictures::svg(&name).and_then(|s| Doc::parse(&s).ok()) {
+                self.timing.push((d.period_ms(LOOP_CAP_MS), d.warmup_ms()));
                 self.docs.push(d);
                 self.index.insert(name, self.docs.len() - 1);
                 return Some(self.docs.len() - 1);
@@ -1261,10 +1269,10 @@ impl Art {
         now: i64,
     ) -> Option<(usize, Moment)> {
         let pic = self.doc(role)?;
-        let doc = &self.docs[pic];
-        let t = (now - since).max(0) as f64 + doc.warmup_ms() as f64;
+        let (period, warmup) = *self.timing.get(pic)?;
+        let t = (now - since).max(0) as f64 + warmup as f64;
         let fps = Art::fps(role.pace(), fps).max(1);
-        if let Some(period) = doc.period_ms(2000) {
+        if let Some(period) = period {
             let frames = (period * fps as u64 / 1000).max(1);
             if frames as usize * (w as usize * h as usize * 4) <= CACHE_MAX / 2 {
                 let frame = ((t as u64 % period) * fps as u64 / 1000) as u32 % frames as u32;
@@ -2093,6 +2101,29 @@ mod tests {
             !inked(&p, (mx, my + mh / 2, mw, mh / 2)),
             "starts from his middle"
         );
+    }
+
+    #[test]
+    fn a_pictures_timing_is_worked_out_once() {
+        let mut art = Art::new(&Pictures::default());
+        // Building loops within the cap (its frames are cached); sleeping takes 18 s to repeat,
+        // so it is drawn live.
+        let work = Role::Session(State::Working);
+        let sleep = Role::Session(State::Idle);
+        let (w, h) = (64, 64);
+        assert!(matches!(
+            art.moment(work, 0, w, h, 15, 1500),
+            Some((_, Moment::Loop(..)))
+        ));
+        assert!(matches!(
+            art.moment(sleep, 0, w, h, 10, 1500),
+            Some((_, Moment::Live(_)))
+        ));
+        // One entry per picture, kept as the picture reports it.
+        assert_eq!(art.timing.len(), art.docs.len());
+        for (d, t) in art.docs.iter().zip(&art.timing) {
+            assert_eq!(*t, (d.period_ms(LOOP_CAP_MS), d.warmup_ms()));
+        }
     }
 
     #[test]
