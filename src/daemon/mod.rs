@@ -9,7 +9,7 @@ use crate::sources::wm::Wm;
 use crate::sources::{browser, idle, kwin, media, session};
 use crate::store::Store;
 use crate::util;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -501,6 +501,22 @@ fn set_mode_700(p: &std::path::Path) {
     let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
 }
 
+/// The daemon lock is held by another copy. The process exits with ALREADY_RUNNING_EXIT, which the
+/// systemd unit does not restart (an autostart entry and the unit can both start the daemon).
+#[derive(Debug)]
+pub struct AlreadyRunning;
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another arch-tracker daemon is already running")
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// EX_TEMPFAIL; packaging/arch-tracker.service has it in RestartPreventExitStatus.
+pub const ALREADY_RUNNING_EXIT: i32 = 75;
+
 /// One daemon per user: an flock held for the daemon's lifetime.
 fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new()
@@ -510,7 +526,23 @@ fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File> {
         .open(path)?;
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
-        bail!("another arch-tracker daemon is already running");
+        return Err(AlreadyRunning.into());
     }
     Ok(f)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_daemon_gets_the_already_running_error() {
+        let p = std::env::temp_dir().join(format!("at-lock-{}.lock", std::process::id()));
+        let first = acquire_lock(&p).unwrap();
+        let second = acquire_lock(&p).unwrap_err();
+        assert!(second.downcast_ref::<AlreadyRunning>().is_some());
+        drop(first);
+        assert!(acquire_lock(&p).is_ok());
+        let _ = std::fs::remove_file(&p);
+    }
 }

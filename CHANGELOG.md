@@ -120,6 +120,8 @@ All notable changes to this project are documented here. The format follows
   `doctor` marks the session as X11. Without WAYLAND_DISPLAY in the daemon's environment (a unit
   started before the session exported it), idle finds the Wayland socket in the runtime folder.
 - On Plasma 5, `status` and `doctor` now say the window script needs Plasma 6.
+- A second daemon (the autostart entry next to the systemd unit) exits quietly with status 75, which
+  the unit does not restart, instead of failing and being restarted into the lock every 5 seconds.
 - A Hyprland that answers an empty reply to the Lua focus command (a success) no longer gets the old
   command sent after it.
 - Clawd no longer stutters: the governor that spaced out frames to save CPU could cut them to 5 or 6

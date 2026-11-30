@@ -119,6 +119,9 @@ fn main() {
     }
     if let Err(e) = real_main() {
         eprintln!("arch-tracker: {e:#}");
+        if e.downcast_ref::<daemon::AlreadyRunning>().is_some() {
+            std::process::exit(daemon::ALREADY_RUNNING_EXIT);
+        }
         std::process::exit(1);
     }
 }

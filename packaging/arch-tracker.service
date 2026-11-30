@@ -8,6 +8,8 @@ After=graphical-session.target
 Type=notify
 ExecStart=/usr/bin/arch-tracker daemon
 Restart=on-failure
+# Another copy (the XDG autostart entry) already runs: do not restart into the lock every 5 s.
+RestartPreventExitStatus=75
 RestartSec=5
 Nice=10
 MemoryMax=64M
