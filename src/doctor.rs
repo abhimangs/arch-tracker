@@ -261,30 +261,120 @@ fn sh(cmd: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Whether this machine boots with systemd (it makes /run/systemd/system at boot) and
+/// systemctl can be run; OpenRC, runit, s6 and dinit systems (Artix) have neither.
+pub fn has_systemd() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+        && Command::new("systemctl").arg("--version").output().is_ok()
+}
+
+/// How to start the tracker for the first time on this machine.
+pub fn start_command() -> &'static str {
+    start_command_for(has_systemd())
+}
+
+fn start_command_for(systemd: bool) -> &'static str {
+    if systemd {
+        "systemctl --user enable --now arch-tracker"
+    } else {
+        "run `arch-tracker daemon` from your session's startup (this system has no systemd)"
+    }
+}
+
+/// What to add to a bare compositor's startup so the service starts with the session.
+fn startup_snippet(desktop: &str) -> &'static str {
+    match desktop {
+        "Hyprland" => {
+            "Add to hyprland.conf: exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker"
+        }
+        "Sway" => {
+            "Add to the sway config: exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK && systemctl --user start arch-tracker"
+        }
+        "niri" => {
+            "Add to config.kdl: spawn-at-startup \"sh\" \"-c\" \"systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET && systemctl --user start arch-tracker\""
+        }
+        _ => {
+            "Other compositors (river, labwc, ...): run this from the compositor's startup:\nsystemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start arch-tracker"
+        }
+    }
+}
+
+/// What to do about an arch-tracker service that is not running. `target_active` is whether
+/// graphical-session.target is (None: could not ask); the service waits for that target, which a
+/// compositor started from a tty or a plain login-manager session never starts.
+fn unit_fix(target_active: Option<bool>, desktop: &str) -> String {
+    if target_active == Some(false) {
+        format!(
+            "graphical-session.target is not active, so nothing starts the enabled service: your compositor was not started as a systemd session.\nStart it with uwsm (or use a login manager entry that runs it), or start the service from the compositor yourself.\n{}",
+            startup_snippet(desktop)
+        )
+    } else {
+        "systemctl --user enable --now arch-tracker\njournalctl --user -u arch-tracker -e   (to see why it stopped)".into()
+    }
+}
+
+/// `fix` with its "restart the service" step said for a system without systemd.
+fn restart_advice(fix: &str, systemd: bool) -> String {
+    if systemd {
+        fix.to_string()
+    } else {
+        fix.replace(
+            "systemctl --user restart arch-tracker",
+            "restart the daemon (stop it, then run: arch-tracker daemon)",
+        )
+    }
+}
+
+/// The advice when there is no systemd: the daemon has to be started by the session.
+const NO_SYSTEMD_FIX: &str = "This system has no systemd, so there is no user service. Start `arch-tracker daemon` from your session:\nthe package's /etc/xdg/autostart/arch-tracker.desktop does it at login in desktops that run autostart entries; otherwise add `arch-tracker daemon` to your compositor's startup.\nIt must start inside the session, so it has WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS in its own environment.";
+
 pub async fn run() -> anyhow::Result<()> {
     let mut r = Report { ok: 0, bad: 0 };
     println!("arch-tracker doctor\n");
 
-    let unit = sh("systemctl", &["--user", "is-active", "arch-tracker"]).unwrap_or_default();
-    let enabled = sh("systemctl", &["--user", "is-enabled", "arch-tracker"]).unwrap_or_default();
-    r.line(
-        unit == "active",
-        &format!("systemd user service: {unit} ({enabled})"),
-        "systemctl --user enable --now arch-tracker\njournalctl --user -u arch-tracker -e   (to see why it stopped)",
-    );
-    let env = sh("systemctl", &["--user", "show-environment"]).unwrap_or_default();
-    r.line(
-        env.contains("WAYLAND_DISPLAY=") && env.contains("DBUS_SESSION_BUS_ADDRESS="),
-        "user manager has WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS",
-        "Your session did not export its environment to systemd. Log out and back in, or run:\nsystemctl --user import-environment WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS",
-    );
+    let systemd = has_systemd();
+    let wm = crate::sources::wm::detect();
+    if systemd {
+        let unit = sh("systemctl", &["--user", "is-active", "arch-tracker"]).unwrap_or_default();
+        let enabled =
+            sh("systemctl", &["--user", "is-enabled", "arch-tracker"]).unwrap_or_default();
+        let target = (unit != "active")
+            .then(|| {
+                sh(
+                    "systemctl",
+                    &["--user", "is-active", "graphical-session.target"],
+                )
+                .map(|t| t == "active")
+            })
+            .flatten();
+        r.line(
+            unit == "active",
+            &format!("systemd user service: {unit} ({enabled})"),
+            &unit_fix(target, wm.name()),
+        );
+        let env = sh("systemctl", &["--user", "show-environment"]).unwrap_or_default();
+        r.line(
+            env.contains("WAYLAND_DISPLAY=") && env.contains("DBUS_SESSION_BUS_ADDRESS="),
+            "user manager has WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS",
+            "Your session did not export its environment to systemd. Log out and back in, or run:\nsystemctl --user import-environment WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS",
+        );
+    } else {
+        r.note(
+            "service manager",
+            "no systemd: the daemon is started by the session's autostart",
+        );
+    }
 
     let status = ipc::call(&ipc::Request::Status).await;
     let Ok(s) = status else {
         r.line(
             false,
             "daemon answers on the control socket",
-            "Start it: systemctl --user start arch-tracker",
+            if systemd {
+                "Start it: systemctl --user start arch-tracker"
+            } else {
+                NO_SYSTEMD_FIX
+            },
         );
         println!("\n{} ok, {} to fix", r.ok, r.bad);
         return Ok(());
@@ -337,7 +427,7 @@ pub async fn run() -> anyhow::Result<()> {
                 if x11 { " (X11 session)" } else { "" },
                 src["kwin"]["windows"]
             ),
-            &fix,
+            &restart_advice(&fix, systemd),
         );
     }
     r.line(
@@ -500,6 +590,62 @@ mod tests {
         assert!(!ok && what.contains("missing program"), "{what}");
         assert!(bridge_state(&[other]).1.contains("does not allow"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_inactive_target_gets_the_startup_snippet() {
+        let fix = unit_fix(Some(false), "Hyprland");
+        assert!(
+            fix.contains("graphical-session.target is not active"),
+            "{fix}"
+        );
+        assert!(
+            fix.contains("exec-once = systemctl --user import-environment"),
+            "{fix}"
+        );
+        assert!(fix.contains("uwsm"), "{fix}");
+        // Enabling the unit again would not help: it waits for the target.
+        assert!(!fix.contains("enable --now"), "{fix}");
+        assert!(unit_fix(Some(false), "Sway").contains("exec systemctl --user import-environment"));
+        assert!(unit_fix(Some(false), "niri").contains("spawn-at-startup"));
+        // Plasma and desktops arch-tracker can't read get the generic line.
+        for d in ["KDE Plasma", "Cinnamon", "an X11 session"] {
+            let other = unit_fix(Some(false), d);
+            assert!(other.contains("Other compositors") && other.contains("start arch-tracker"));
+        }
+        // With the target up (or unknown) the old advice stands.
+        assert!(unit_fix(Some(true), "Sway").contains("enable --now"));
+        assert!(unit_fix(None, "Sway").contains("journalctl"));
+    }
+
+    #[test]
+    fn no_systemd_is_not_told_to_use_systemctl() {
+        assert!(start_command_for(true).starts_with("systemctl"));
+        let c = start_command_for(false);
+        assert!(
+            c.contains("arch-tracker daemon") && !c.contains("systemctl"),
+            "{c}"
+        );
+        assert!(NO_SYSTEMD_FIX.contains("/etc/xdg/autostart/arch-tracker.desktop"));
+        assert!(!NO_SYSTEMD_FIX.contains("systemctl"));
+        let fix = restart_advice("a\nsystemctl --user restart arch-tracker", false);
+        assert!(
+            !fix.contains("systemctl") && fix.contains("arch-tracker daemon"),
+            "{fix}"
+        );
+        assert!(
+            restart_advice("systemctl --user restart arch-tracker", true).contains("systemctl")
+        );
+    }
+
+    #[test]
+    fn the_autostart_entry_is_skipped_by_systemd() {
+        let e = include_str!("../packaging/arch-tracker.desktop");
+        assert!(e.lines().any(|l| l == "Exec=arch-tracker daemon"));
+        // systemd-xdg-autostart-generator skips these, so systemd systems keep only the unit.
+        assert!(e.lines().any(|l| l == "X-systemd-skip=true"));
+        assert!(e.lines().any(|l| l == "NoDisplay=true"));
+        assert!(!e.contains("OnlyShowIn"));
     }
 
     #[test]

@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `arch-tracker doctor` no longer sends you in a circle when the service is enabled but never runs
+  because the compositor was started from a tty or a plain login-manager session (so
+  graphical-session.target never starts): it says so and prints the line to add to the compositor's
+  startup (and mentions uwsm). On a system without systemd (Artix) it no longer talks about
+  systemctl; the package now installs an autostart entry that starts `arch-tracker daemon` there.
+
 ### Added
 
 - niri: windows come from niri's IPC event stream, so the tracker sees each change at once, and a click on an
