@@ -101,6 +101,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Choosing another picture for a state in the dashboard could leave the old one on screen (when the
+  new picture's frame had the same number at that moment); it is replaced at once.
 - The overlay costs a fraction of what it did on a scaled screen (a 4K output at 1.7: working 1.75 % of
   a core, waiting 1.0 %, done 0.75 %, now each under 0.4 %). Pictures that repeat (building, sleeping,
   the beacon's waves and body) are kept as what each frame changes and replayed, the ones that don't

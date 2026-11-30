@@ -658,6 +658,9 @@ pub struct Art {
     /// Pictures drawn live: the next few frames of each, drawn together (see `Ahead`).
     ahead: HashMap<(LoopKey, i64), Ahead>,
     ahead_bytes: usize,
+    /// How many times the pictures were changed (a picture's number in `docs` is not the same
+    /// picture after that).
+    sets: u32,
     scratch: Scratch,
     sprite: Option<Pixmap>,
     font: Option<Option<Font>>,
@@ -784,6 +787,9 @@ impl Delta {
         if !d.runs.is_empty() {
             d.rect = (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
         }
+        // What it holds is what the cache counts (a vector grown by pushes holds up to twice).
+        d.data.shrink_to_fit();
+        d.runs.shrink_to_fit();
         d
     }
 
@@ -975,6 +981,7 @@ impl Art {
             too_big: HashSet::new(),
             ahead: HashMap::new(),
             ahead_bytes: 0,
+            sets: 0,
             scratch: Scratch::default(),
             sprite: None,
             font: None,
@@ -1039,6 +1046,7 @@ impl Art {
     pub fn set_pictures(&mut self, p: &Pictures) {
         if *p != self.pictures {
             self.pictures = p.clone();
+            self.sets = self.sets.wrapping_add(1);
             self.docs.clear();
             self.timing.clear();
             self.splits.clear();
@@ -1391,7 +1399,7 @@ impl Art {
             Some((pic, Moment::Live(t))) => (pic, 1u8, t.to_bits()).hash(&mut h),
             None => 2u8.hash(&mut h),
         }
-        (w, ht, j.alpha.to_bits()).hash(&mut h);
+        (self.sets, w, ht, j.alpha.to_bits()).hash(&mut h);
         h.finish()
     }
 
@@ -3308,5 +3316,225 @@ mod tests {
         }
         let per = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         println!("Working + 3 agents: {per:.1} µs per frame");
+    }
+
+    #[test]
+    fn composing_stays_right_through_changes_of_size_scale_state_and_time() {
+        for seed0 in [12345u64, 7] {
+            let mut art = Art::new(&Pictures::default());
+            let mut comp = Composer::default();
+            let mut seed = seed0;
+            let mut rnd = move |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let states = [
+                State::Working,
+                State::Idle,
+                State::Waiting,
+                State::Done,
+                State::Limit,
+            ];
+            let (mut size, mut scale, mut state, mut fps, mut t) =
+                (64u32, 1.0f32, State::Working, 15u32, 1000i64);
+            for i in 0..400 {
+                if rnd(25) == 0 {
+                    size = [48, 64, 136][rnd(3) as usize];
+                }
+                if rnd(25) == 0 {
+                    scale = [1.0, 1.7, 2.0][rnd(3) as usize];
+                }
+                if rnd(25) == 0 {
+                    state = states[rnd(5) as usize];
+                }
+                if rnd(40) == 0 {
+                    fps = [10, 15, 25][rnd(3) as usize];
+                }
+                t += [67, 67, 67, 100, 5, 0, 1000, 25_000, 400][rnd(9) as usize];
+                let g = Geometry::new(size, &[0], Labels::Never, false, false);
+                let (w, h) = g.size();
+                let (bw, bh) = (
+                    (w as f32 * scale).ceil() as u32,
+                    (h as f32 * scale).ceil() as u32,
+                );
+                let c = cell(state);
+                let cells = std::slice::from_ref(&c);
+                art.compose(
+                    &mut comp,
+                    (bw, bh),
+                    scale,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    fps,
+                    t,
+                );
+                let mut p = Pixmap::new(bw, bh).unwrap();
+                Art::new(&Pictures::default()).paint(
+                    &mut p.as_mut(),
+                    scale,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    fps,
+                    t,
+                );
+                assert_eq!(comp.bytes().len(), p.data().len());
+                let d = diff(comp.bytes(), p.data());
+                assert!(
+                    d <= 24,
+                    "step {i}: {state:?} size {size} scale {scale} fps {fps} t {t}: diff {d}"
+                );
+                assert!(art.cache_bytes <= CACHE_MAX, "{}", art.cache_bytes);
+                // (A live picture's one frame may sit beside a full cache.)
+                assert!(art.cache_bytes + art.ahead_bytes <= CACHE_MAX + (bw * bh * 4) as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_put_anywhere_touches_only_its_place_inside_the_target() {
+        let mut seed = 99u64;
+        let mut rnd = move |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..400 {
+            let (w, h) = (1 + rnd(9) as usize, 1 + rnd(9) as usize);
+            let a: Vec<u8> = (0..w * h * 4).map(|_| rnd(3) as u8 * 80).collect();
+            let b: Vec<u8> = (0..w * h * 4).map(|_| rnd(3) as u8 * 80).collect();
+            let d = Delta::between(&a, &b, w);
+            let (dw, dh) = (1 + rnd(14) as u32, 1 + rnd(14) as u32);
+            let (x, y) = (rnd(24) as i32 - 12, rnd(24) as i32 - 12);
+            let mut p = Pixmap::new(dw, dh).unwrap();
+            let before: Vec<u8> = (0..dw * dh * 4).map(|_| rnd(251) as u8).collect();
+            let mut before = before;
+            // Where the picture lies, the target holds the picture the change starts from.
+            for py in 0..h as i32 {
+                for px in 0..w as i32 {
+                    let (cx, cy) = (x + px, y + py);
+                    if cx >= 0 && cy >= 0 && cx < dw as i32 && cy < dh as i32 {
+                        let (s, o) = (
+                            (py as usize * w + px as usize) * 4,
+                            (cy as usize * dw as usize + cx as usize) * 4,
+                        );
+                        before[o..o + 4].copy_from_slice(&a[s..s + 4]);
+                    }
+                }
+            }
+            p.data_mut().copy_from_slice(&before);
+            let r = d.put(&mut p, x, y);
+            // What the same change makes of every pixel the picture's place covers.
+            let mut want = before.clone();
+            for py in 0..h as i32 {
+                for px in 0..w as i32 {
+                    let (cx, cy) = (x + px, y + py);
+                    if cx < 0 || cy < 0 || cx >= dw as i32 || cy >= dh as i32 {
+                        continue;
+                    }
+                    let (s, o) = (
+                        (py as usize * w + px as usize) * 4,
+                        (cy as usize * dw as usize + cx as usize) * 4,
+                    );
+                    if a[s..s + 4] != b[s..s + 4] {
+                        want[o..o + 4].copy_from_slice(&b[s..s + 4]);
+                    }
+                }
+            }
+            assert_eq!(p.data(), &want[..]);
+            if let Some((rx, ry, rw, rh)) = r {
+                assert!(rx >= 0 && ry >= 0 && rx + rw <= dw as i32 && ry + rh <= dh as i32);
+            }
+            for (i, (u, v)) in before.iter().zip(p.data()).enumerate() {
+                if u != v {
+                    let (px, py) = ((i / 4) as i32 % dw as i32, (i / 4) as i32 / dw as i32);
+                    let (rx, ry, rw, rh) = r.expect("changed but not told");
+                    assert!(px >= rx && px < rx + rw && py >= ry && py < ry + rh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_set_of_pictures_is_shown_at_once() {
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
+        let (w, h) = g.size();
+        let c = cell(State::Working);
+        let cells = std::slice::from_ref(&c);
+        // A picture that stands still, for the very moment the old one shows its first frame
+        // (the frame number is the same, so is the picture's number in the list).
+        let other = Pictures {
+            working: "static-base".into(),
+            ..Pictures::default()
+        };
+        for i in 0..16 {
+            let mut art = Art::new(&Pictures::default());
+            let mut comp = Composer::default();
+            let t = 3000 + i * 67;
+            for k in -10..=0 {
+                art.compose(
+                    &mut comp,
+                    (w, h),
+                    1.0,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Never,
+                    15,
+                    t + k * 67,
+                );
+            }
+            art.set_pictures(&other);
+            art.compose(
+                &mut comp,
+                (w, h),
+                1.0,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            let mut p = Pixmap::new(w, h).unwrap();
+            Art::new(&other).paint(
+                &mut p.as_mut(),
+                1.0,
+                &g,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            );
+            assert!(diff(comp.bytes(), p.data()) <= 2, "at {i}");
+        }
+    }
+
+    #[test]
+    fn a_change_holds_no_more_memory_than_it_is_counted_for() {
+        let (w, h) = (64usize, 64usize);
+        let a = vec![0u8; w * h * 4];
+        let mut b = a.clone();
+        for (i, px) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % 3 != 0 {
+                *px = [1, 2, 3, 255];
+            }
+        }
+        let d = Delta::between(&a, &b, w);
+        assert!(d.data.len() > 1000);
+        assert_eq!(d.data.capacity(), d.data.len());
+        assert_eq!(d.runs.capacity(), d.runs.len());
     }
 }
