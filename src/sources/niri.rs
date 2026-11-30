@@ -249,9 +249,10 @@ pub fn spawn(sock: PathBuf, tx: UnboundedSender<Event>) {
 }
 
 /// The socket to connect to: the one found at start, or, when there was none (niri came up after
-/// the service) or it has gone, the one a niri that runs has left in `run` since.
+/// the service) or nothing listens on it any more (niri ended or crashed and left the file), the
+/// one a niri that runs has left in `run` since.
 fn socket_now(sock: &Path, run: &Path) -> PathBuf {
-    if sock.exists() {
+    if super::wm::listening(sock) {
         return sock.to_path_buf();
     }
     super::wm::niri_socket(run).unwrap_or_else(|| sock.to_path_buf())
@@ -634,6 +635,10 @@ mod tests {
         assert_eq!(socket_now(Path::new("/gone/niri.sock"), &dir), live);
         // One that is there is kept.
         assert_eq!(socket_now(&live, &dir), live);
+        // One that a crashed niri left (nobody listens on it) is passed over.
+        let dead = dir.join("niri.wayland-1.999999999.sock");
+        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        assert_eq!(socket_now(&dead, &dir), live);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -45,16 +45,20 @@ pub fn roots() -> Vec<PathBuf> {
     roots_in(&home, &config, own.map(PathBuf::from).as_deref())
 }
 
-/// The transcript folders for these places, each once.
+/// The transcript folders for these places, each once: two that are the same folder (a
+/// CLAUDE_CONFIG_DIR that links to ~/.claude) are told apart by where they really are.
 fn roots_in(home: &Path, config: &Path, claude_config: Option<&Path>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
     let all = [
         claude_config.map(|d| d.join("projects")),
         Some(home.join(".claude/projects")),
         Some(config.join("claude/projects")),
     ];
     for p in all.into_iter().flatten() {
-        if !v.contains(&p) {
+        let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen.contains(&real) {
+            seen.push(real);
             v.push(p);
         }
     }
@@ -731,6 +735,21 @@ mod tests {
         );
         // Set to a folder already listed: once.
         assert_eq!(roots_in(h, x, Some(Path::new("/h/.claude"))).len(), 2);
+    }
+
+    #[test]
+    fn a_claude_config_dir_that_links_to_dot_claude_is_read_once() {
+        let d = tmp("link");
+        let home = d.join("home");
+        std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+        let link = d.join("work");
+        std::os::unix::fs::symlink(home.join(".claude"), &link).unwrap();
+        let roots = roots_in(&home, &home.join(".config"), Some(&link));
+        assert_eq!(
+            roots,
+            vec![link.join("projects"), home.join(".config/claude/projects")]
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn tmp(name: &str) -> PathBuf {

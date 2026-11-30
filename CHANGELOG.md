@@ -203,6 +203,11 @@ All notable changes to this project are documented here. The format follows
 - Without systemd, a daemon started by the session's autostart or the compositor ends with its
   session (its session bus or Wayland display goes away, the data saved as on a stop) instead of
   living on with a dead bus and keeping the next login's copy from starting.
+- Hyprland, Sway and niri: a socket left behind by a compositor that crashed no longer holds the
+  window tracking; it finds the compositor that runs now.
+- On a desktop whose windows can't be read (Xfce, Cinnamon, COSMIC, X11) the dashboard says so
+  instead of "hasn't reported windows", and on Plasma 5 it says Plasma 6 is needed.
+- A CLAUDE_CONFIG_DIR that links to ~/.claude no longer has its transcripts read twice.
 
 ## [0.2.0] - 2026-11-28
 

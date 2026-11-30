@@ -3104,12 +3104,20 @@
       out.push(`<div class="notice"><p>Idle detection isn't working, so idle time is being counted. ${esc(s.sources.idle.error || "")}</p></div>`);
     }
     if (s.sources.kwin && !s.sources.kwin.ok && !s.sources.kwin.waiting) {
-      const desk = s.sources.kwin.desktop || "KDE Plasma";
-      const fix = {
-        "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker (without systemd: stop the daemon, then run arch-tracker daemon).",
-        GNOME: "Check that the arch-tracker GNOME Shell extension is on (gnome-extensions enable arch-tracker@archtracker.dev), then log out and back in.",
-      }[desk] || "The tracker keeps reconnecting; arch-tracker doctor says what it needs.";
-      out.push(`<div class="notice"><p>${esc(desk === "KDE Plasma" ? "KWin" : desk)} hasn't reported windows for a few minutes. ${esc(fix)}</p></div>`);
+      const k = s.sources.kwin;
+      const desk = k.desktop || "KDE Plasma";
+      if (k.supported === false) {
+        // Xfce, Cinnamon, COSMIC, an X11 session...: no source of windows to wait for.
+        out.push(`<div class="notice"><p>Windows can't be read on ${esc(desk)}, so apps and window titles aren't tracked. Idle time, media, terminals and agents still are. arch-tracker reads windows on KDE Plasma, GNOME, Hyprland, Sway and niri.</p></div>`);
+      } else {
+        const fix = k.error
+          ? `arch-tracker ${k.error}.`
+          : {
+              "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker (without systemd: stop the daemon, then run arch-tracker daemon).",
+              GNOME: "Check that the arch-tracker GNOME Shell extension is on (gnome-extensions enable arch-tracker@archtracker.dev), then log out and back in.",
+            }[desk] || "The tracker keeps reconnecting; arch-tracker doctor says what it needs.";
+        out.push(`<div class="notice"><p>${esc(desk === "KDE Plasma" ? "KWin" : desk)} hasn't reported windows for a few minutes. ${esc(fix)}</p></div>`);
+      }
     }
     for (const w of limitWarnings()) {
       out.push(

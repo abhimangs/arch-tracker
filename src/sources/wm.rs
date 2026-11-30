@@ -141,16 +141,35 @@ fn x11_from(var: &impl Fn(&str) -> Option<String>) -> bool {
     is_x11(var("XDG_SESSION_TYPE").as_deref())
 }
 
-/// The newest Hyprland instance with a socket.
+/// The newest Hyprland instance with a socket, of a Hyprland that still runs.
 fn hyprland_instance(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.join(".socket.sock").exists() && p.join(".socket2.sock").exists())
+        .filter(|p| hyprland_alive(p))
         .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
         .max()
         .map(|(_, p)| p)
+}
+
+/// Whether the Hyprland of an instance folder still runs: its hyprland.lock names its pid. A
+/// folder without one (or one that can't be read) is given the benefit of the doubt.
+fn hyprland_alive(inst: &Path) -> bool {
+    let Ok(lock) = std::fs::read_to_string(inst.join("hyprland.lock")) else {
+        return true;
+    };
+    match lock.lines().next().map(str::trim).map(str::parse::<u32>) {
+        Some(Ok(pid)) => Path::new("/proc").join(pid.to_string()).exists(),
+        _ => true,
+    }
+}
+
+/// Whether a compositor listens on this socket. One that crashed leaves the file behind, so
+/// that it exists says nothing; a connection that is taken (and closed at once) does.
+pub(super) fn listening(sock: &Path) -> bool {
+    !sock.as_os_str().is_empty() && std::os::unix::net::UnixStream::connect(sock).is_ok()
 }
 
 /// Sway's socket, "sway-ipc.<uid>.<pid>.sock", of a sway that still runs.
@@ -181,9 +200,10 @@ pub(super) fn niri_socket(run: &Path) -> Option<PathBuf> {
 }
 
 /// The Hyprland folder to connect to: the one found at start, or, when there was none (Hyprland
-/// came up after the service) or it has gone, the newest one a running Hyprland has left in `run`.
+/// came up after the service) or nothing listens there any more (it ended or crashed), the newest
+/// one a running Hyprland has left in `run`.
 pub(super) fn hyprland_now(dir: &Path, run: &Path) -> PathBuf {
-    if dir.join(".socket2.sock").exists() {
+    if !dir.as_os_str().is_empty() && listening(&dir.join(".socket2.sock")) {
         return dir.to_path_buf();
     }
     hyprland_instance(&run.join("hypr")).unwrap_or_else(|| dir.to_path_buf())
@@ -191,7 +211,7 @@ pub(super) fn hyprland_now(dir: &Path, run: &Path) -> PathBuf {
 
 /// Sway's socket to connect to: as for `hyprland_now`.
 pub(super) fn sway_now(sock: &Path, run: &Path) -> PathBuf {
-    if sock.exists() {
+    if listening(sock) {
         return sock.to_path_buf();
     }
     sway_socket(run).unwrap_or_else(|| sock.to_path_buf())
@@ -381,6 +401,41 @@ mod tests {
         assert_eq!(sway_now(&none_s, &d), sway);
         assert_eq!(sway_now(Path::new("/gone/sway.sock"), &d), sway);
         assert_eq!(sway_now(&sway, &d), sway);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_socket_a_crashed_compositor_left_is_passed_over() {
+        use std::os::unix::net::UnixListener;
+        let d = std::env::temp_dir().join(format!("at-wm-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // A socket file that nobody listens on any more, as a crash leaves it.
+        let dead = |p: &Path| drop(UnixListener::bind(p).unwrap());
+        let me = std::process::id();
+        let old = d.join("hypr/old");
+        std::fs::create_dir_all(&old).unwrap();
+        dead(&old.join(".socket.sock"));
+        dead(&old.join(".socket2.sock"));
+        std::fs::write(old.join("hyprland.lock"), "999999999\nwayland-1\n").unwrap();
+        let new = d.join("hypr/new");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join(".socket.sock"), "").unwrap();
+        std::fs::write(new.join(".socket2.sock"), "").unwrap();
+        std::fs::write(new.join("hyprland.lock"), format!("{me}\nwayland-1\n")).unwrap();
+        assert_eq!(hyprland_instance(&d.join("hypr")), Some(new.clone()));
+        assert_eq!(hyprland_now(&old, &d), new);
+        let old_sway = d.join("sway-ipc.1000.999999999.sock");
+        dead(&old_sway);
+        let new_sway = d.join(format!("sway-ipc.1000.{me}.sock"));
+        std::fs::write(&new_sway, "").unwrap();
+        assert!(old_sway.exists() && !listening(&old_sway));
+        assert_eq!(sway_now(&old_sway, &d), new_sway);
+        // One that a compositor listens on is kept.
+        let live = d.join("live.sock");
+        let _l = UnixListener::bind(&live).unwrap();
+        assert!(listening(&live));
+        assert_eq!(sway_now(&live, &d), live);
         let _ = std::fs::remove_dir_all(&d);
     }
 
