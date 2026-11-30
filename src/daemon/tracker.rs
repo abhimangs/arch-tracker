@@ -2048,8 +2048,13 @@ mod tests {
         assert!(!t.input_idle && !t.session_idle);
         t.flush(now_ms() + 1_000);
         let idle = kinds_in_db(&t, Kind::InputIdle);
-        assert_eq!(idle.len(), 1);
-        assert!(idle[0].1 <= now_ms(), "the idle span was closed");
+        // One span (two when it crosses local midnight, where spans are cut).
+        assert!(!idle.is_empty() && idle.len() <= 2, "{idle:?}");
+        assert!(idle.windows(2).all(|w| w[0].1 == w[1].0), "{idle:?}");
+        assert!(
+            idle[idle.len() - 1].1 <= now_ms(),
+            "the idle span was closed"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2067,10 +2072,19 @@ mod tests {
         t.reconcile(at + 1_000);
         t.flush(at + 60_000);
         let idle = kinds_in_db(&t, Kind::InputIdle);
-        assert_eq!(idle.len(), 2, "{idle:?}");
+        // Spans are cut at local midnight too, so the run of spans is checked, not their count.
+        assert!(idle.windows(2).all(|w| w[0].1 == w[1].0), "{idle:?}");
+        assert!(
+            idle.iter().any(|s| s.0 == at + 1_000),
+            "began again: {idle:?}"
+        );
+        assert!(
+            idle.iter().any(|s| s.1 == at + 1_000),
+            "ended at the jump: {idle:?}"
+        );
         assert_eq!(
-            idle[1],
-            (at + 1_000, at + 60_000),
+            idle.last().map(|s| s.1),
+            Some(at + 60_000),
             "the gap goes on after the jump"
         );
     }
