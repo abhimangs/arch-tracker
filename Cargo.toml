@@ -2,6 +2,7 @@
 name = "arch-tracker"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.91"
 description = "Local screen-time and activity tracker for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland"
 license = "MIT"
 repository = "https://github.com/abhimangs/arch-tracker"

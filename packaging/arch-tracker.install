@@ -1,22 +1,40 @@
 post_install() {
-  cat <<'EOF'
+  if [ -d /run/systemd/system ]; then
+    cat <<'EOF'
 arch-tracker installed. As your user (not root):
   systemctl --user enable --now arch-tracker
   arch-tracker setup        # registers the browser bridge, prints extension steps
   arch-tracker doctor       # checks everything
   arch-tracker open         # opens the dashboard (also: the tray icon)
-The dashboard is http://arch-tracker.localhost:7600/ (the port is in Settings).
+Without a systemd session (Hyprland or Sway from a tty, without uwsm), start it from the
+compositor's config instead: see "arch-tracker doctor".
 EOF
+  else
+    cat <<'EOF'
+arch-tracker installed. This system has no systemd, so there is no user service: log out and in
+once, and your session's autostart runs "arch-tracker daemon" (from
+/etc/xdg/autostart/arch-tracker.desktop; or add that command to your compositor's startup).
+As your user (not root):
+  arch-tracker setup        # registers the browser bridge, prints extension steps
+  arch-tracker doctor       # checks everything
+  arch-tracker open         # opens the dashboard (also: the tray icon)
+EOF
+  fi
+  echo 'The dashboard is http://arch-tracker.localhost:7600/ (the port is in Settings).'
 }
 
 post_upgrade() {
-  echo "arch-tracker upgraded. Restart it: systemctl --user restart arch-tracker"
+  if [ -d /run/systemd/system ]; then
+    echo "arch-tracker upgraded. Restart it: systemctl --user restart arch-tracker"
+  else
+    echo "arch-tracker upgraded. Restart it: stop the running daemon, then run: arch-tracker daemon"
+  fi
 }
 
 post_remove() {
   cat <<'EOF'
 arch-tracker removed. Per-user leftovers, if you want them gone:
-  systemctl --user disable arch-tracker
+  systemctl --user disable arch-tracker   (systemd only)
   ~/.local/share/arch-tracker and ~/.config/arch-tracker (your data and settings)
   NativeMessagingHosts/dev.archtracker.native.json in each browser's profile folder
 EOF

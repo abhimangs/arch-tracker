@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs arch-tracker's files into a package: the binary, the systemd user unit, both browser
+# Installs arch-tracker's files into a package: the binary, the systemd user unit, the autostart
+# entry for desktops without systemd, both browser
 # extensions and the Firefox bridge, the GNOME Shell extension, the app icon, the man page and the
 # license.
 # Every PKGBUILD calls it (packaging/ and packaging/aur/*), so they all install the same files.
@@ -10,6 +11,8 @@ src=$1 bin=$2 pkg=$3 name=$4
 
 install -Dm755 "$bin" "$pkg/usr/bin/arch-tracker"
 install -Dm644 "$src/packaging/arch-tracker.service" "$pkg/usr/lib/systemd/user/arch-tracker.service"
+# Where there is no systemd the session's autostart starts the daemon; systemd skips this entry.
+install -Dm644 "$src/packaging/arch-tracker.desktop" "$pkg/etc/xdg/autostart/arch-tracker.desktop"
 install -Dm644 "$src/extension/manifest.json" "$pkg/usr/share/arch-tracker/extension/manifest.json"
 install -Dm644 "$src/extension/background.js" "$pkg/usr/share/arch-tracker/extension/background.js"
 install -Dm644 "$src/extension/icon.png" "$pkg/usr/share/arch-tracker/extension/icon.png"

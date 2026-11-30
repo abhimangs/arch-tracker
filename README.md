@@ -188,7 +188,15 @@ makepkg -si
 AUR packages (`arch-tracker` and `arch-tracker-bin`) are ready in [packaging/aur](packaging/aur)
 for when they are published there.
 
-Then, as your own user:
+What starts it is a systemd user session: the package's user unit waits for
+`graphical-session.target`, which Plasma, GNOME, and Hyprland or Sway under uwsm start. On a system
+without systemd (Artix with OpenRC, runit, s6 or dinit, plus elogind) the package's autostart entry,
+`/etc/xdg/autostart/arch-tracker.desktop`, runs `arch-tracker daemon` from the session instead; where
+nothing runs autostart entries, add `arch-tracker daemon` to the compositor's startup. A second copy
+exits at once, so both together do no harm. See [Hyprland and Sway](#hyprland-and-sway) for bare
+compositors.
+
+Then, as your own user (on a system without systemd, log out and in instead of the first line):
 
 ```sh
 systemctl --user enable --now arch-tracker
@@ -243,8 +251,11 @@ and Plasma Browser Integration is Plasma's only.
 ### Hyprland, Sway and niri
 
 The tracker finds the compositor on its own. Its service starts with `graphical-session.target`,
-which uwsm (Hyprland) and sway-systemd (Sway) start for you. Without them, start it from the
-compositor's config, which also hands it the session's variables:
+which uwsm (Hyprland, Sway and others) and sway-systemd (Sway) start for you. A compositor started
+from a tty, ly, greetd or emptty, or from a login manager's plain session, does not start it: the
+service stays enabled but inactive, and `arch-tracker doctor` says so. Start the compositor with
+uwsm, or start the service from the compositor's config, which also hands it the session's
+variables:
 
 ```
 # hyprland.conf
@@ -253,6 +264,8 @@ exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESK
 exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK && systemctl --user start arch-tracker
 # niri config.kdl
 spawn-at-startup "sh" "-c" "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET && systemctl --user start arch-tracker"
+# any other compositor, from its startup
+systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start arch-tracker
 ```
 
 niri's windows come from its event stream, so each change reaches the tracker at once; it finds the socket from `NIRI_SOCKET` or the one niri left in `$XDG_RUNTIME_DIR`.

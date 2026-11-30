@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=arch-tracker
+Comment=Local screen-time and activity tracker (the daemon)
+Exec=arch-tracker daemon
+Icon=arch-tracker
+NoDisplay=true
+Terminal=false
+# systemd's xdg-autostart-generator skips this entry: systemd systems start the user unit instead.
+# Everywhere else (Artix with OpenRC, runit, s6, dinit) the session's autostart runs it. The
+# daemon holds a lock, so a second copy exits at once.
+X-systemd-skip=true
