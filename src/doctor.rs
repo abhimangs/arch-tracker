@@ -277,7 +277,7 @@ fn start_command_for(systemd: bool) -> &'static str {
     if systemd {
         "systemctl --user enable --now arch-tracker"
     } else {
-        "run `arch-tracker daemon` from your session's startup (this system has no systemd)"
+        "`arch-tracker daemon`, run from your session's startup (this system has no systemd)"
     }
 }
 
