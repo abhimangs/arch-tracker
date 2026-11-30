@@ -307,6 +307,9 @@ pub struct Tracker {
     /// Indices of the snapshot's visible windows (see visible_wins).
     kwin_vis: Vec<usize>,
     kwin_last: i64,
+    /// A window snapshot has arrived since the start (until then kwin_last is only a grace period:
+    /// an extension that is off, or a script that never runs, must not look healthy).
+    kwin_seen: bool,
     /// Next KWin script reload attempt while snapshots are missing, and the delay after it.
     kwin_retry_at: i64,
     kwin_backoff_ms: i64,
@@ -418,6 +421,7 @@ impl Tracker {
             kwin_vis: vec![],
             // Grace period: the first snapshot arrives right after the script loads.
             kwin_last: now,
+            kwin_seen: false,
             kwin_retry_at: 0,
             kwin_backoff_ms: KWIN_RETRY_MIN_MS,
             wm: crate::sources::wm::Wm::Kwin,
@@ -506,6 +510,7 @@ impl Tracker {
                 self.kwin = Some(*snap);
                 self.update_visible();
                 self.kwin_last = now;
+                self.kwin_seen = true;
                 self.kwin_retry_at = 0;
                 self.kwin_backoff_ms = KWIN_RETRY_MIN_MS;
                 self.refresh_terminals(now, false, None).await;
@@ -1844,7 +1849,9 @@ impl Tracker {
             }).collect::<Vec<_>>(),
             "open_spans": self.ledger.open_count(),
             "sources": {
-                "kwin": {"ok": now - self.kwin_last <= KWIN_STALE_MS, "last_ms": self.kwin_last,
+                "kwin": {"ok": self.kwin_seen && now - self.kwin_last <= KWIN_STALE_MS,
+                         "waiting": !self.kwin_seen && now - self.kwin_last <= KWIN_STALE_MS,
+                         "last_ms": self.kwin_last,
                          "windows": self.kwin.as_ref().map(|k| k.windows.len()).unwrap_or(0),
                          "desktop": self.wm.name(), "supported": self.wm.supported(),
                          "x11": crate::sources::wm::x11(), "error": kwin::version_problem()},
@@ -2267,6 +2274,17 @@ mod tests {
         assert!(t.status_json(0)["config_error"].is_null());
         t.handle(Event::ConfigError("again".into())).await;
         assert_eq!(t.status_json(0)["config_error"], "again");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_are_not_ok_before_the_first_snapshot() {
+        let t = test_tracker();
+        let s = t.status_json(t.kwin_last);
+        assert_eq!(
+            s["sources"]["kwin"]["ok"], false,
+            "an extension that is off is not healthy"
+        );
+        assert_eq!(s["sources"]["kwin"]["waiting"], true);
     }
 
     #[tokio::test(flavor = "current_thread")]

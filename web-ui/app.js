@@ -612,7 +612,7 @@
     const health = `<dl class="facts">
       <dt>Memory</dt><dd>${u.rss_bytes ? `${(u.rss_bytes / 1048576).toFixed(1)} MB` : "…"}</dd>
       <dt>CPU</dt><dd>${u.cpu_percent != null ? `${u.cpu_percent.toFixed(1)}% of one core` : "…"}</dd>
-      <dt>Windows</dt><dd>${src.kwin ? `${plural(src.kwin.windows, "window")} seen, ${src.kwin.ok ? "up to date" : "out of date"}` : "unknown"}</dd>
+      <dt>Windows</dt><dd>${src.kwin ? `${plural(src.kwin.windows, "window")} seen, ${src.kwin.ok ? "up to date" : src.kwin.waiting ? "none reported yet" : "out of date"}` : "unknown"}</dd>
       <dt>Idle detection</dt><dd>${src.idle && src.idle.ok ? "working" : esc((src.idle && src.idle.error) || "not available")}</dd>
       <dt>Lock and sleep</dt><dd>${src.logind && src.logind.ok ? "working" : "not available"}</dd>
       <dt>Started</dt><dd>${s.started_ms ? esc(hm(s.started_ms)) : "–"}</dd>
@@ -3103,7 +3103,7 @@
     if (s.sources.idle && !s.sources.idle.ok) {
       out.push(`<div class="notice"><p>Idle detection isn't working, so idle time is being counted. ${esc(s.sources.idle.error || "")}</p></div>`);
     }
-    if (s.sources.kwin && !s.sources.kwin.ok) {
+    if (s.sources.kwin && !s.sources.kwin.ok && !s.sources.kwin.waiting) {
       const desk = s.sources.kwin.desktop || "KDE Plasma";
       const fix = {
         "KDE Plasma": "The tracker reloads its KWin script automatically; if this stays, restart it with systemctl --user restart arch-tracker (without systemd: stop the daemon, then run arch-tracker daemon).",

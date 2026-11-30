@@ -314,7 +314,7 @@ fn start_command_for(systemd: bool) -> &'static str {
 fn startup_snippet(desktop: &str) -> &'static str {
     match desktop {
         "Hyprland" => {
-            "Add to hyprland.conf: exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker"
+            "Add to hyprland.lua (Hyprland 0.57 and later): hl.on(\"hyprland.start\", function() hl.exec_cmd(\"systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker\") end)\nor to hyprland.conf (before 0.57): exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker"
         }
         "Sway" => {
             "Add to the sway config: exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK && systemctl --user start arch-tracker"
@@ -426,7 +426,7 @@ pub async fn run() -> anyhow::Result<bool> {
     let (source, fix) = match desktop {
         "Hyprland" => (
             "Hyprland's IPC socket",
-            "The tracker finds Hyprland through HYPRLAND_INSTANCE_SIGNATURE or the sockets in $XDG_RUNTIME_DIR/hypr.\nAdd to hyprland.conf: exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\nthen: systemctl --user restart arch-tracker",
+            "The tracker finds Hyprland through HYPRLAND_INSTANCE_SIGNATURE or the sockets in $XDG_RUNTIME_DIR/hypr.\nAdd to hyprland.lua (0.57 and later): hl.on(\"hyprland.start\", function() hl.exec_cmd(\"systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\") end)\nor to hyprland.conf (before 0.57): exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\nthen: systemctl --user restart arch-tracker",
         ),
         "Sway" => (
             "Sway's IPC socket",

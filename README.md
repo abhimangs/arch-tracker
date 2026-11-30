@@ -258,7 +258,9 @@ uwsm, or start the service from the compositor's config, which also hands it the
 variables:
 
 ```
-# hyprland.conf
+-- hyprland.lua (Hyprland 0.57 and later; it usually starts the session target by itself)
+hl.on("hyprland.start", function() hl.exec_cmd("systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker") end)
+# hyprland.conf (before 0.57)
 exec-once = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE && systemctl --user start arch-tracker
 # sway config
 exec systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP SWAYSOCK && systemctl --user start arch-tracker

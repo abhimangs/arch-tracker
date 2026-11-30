@@ -452,6 +452,8 @@ fn print_status(v: &serde_json::Value) {
     } else if flag("/sources/kwin/ok") {
         let n = num("/sources/kwin/windows").unwrap_or(0);
         format!("ok, {n} from {desktop}")
+    } else if flag("/sources/kwin/waiting") {
+        format!("none reported by {desktop} yet (see arch-tracker doctor if this stays)")
     } else if desktop == "KDE Plasma" {
         "not reporting windows (the tracker reloads its KWin script; see arch-tracker doctor)"
             .into()

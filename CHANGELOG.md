@@ -101,6 +101,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `doctor`, `status` and the dashboard no longer call window tracking healthy before the desktop
+  has sent a single window (a GNOME extension that is off looked fine for its first minutes), and
+  the Hyprland advice gives the Lua line Hyprland 0.57 and later read as well as the old one.
 - Choosing another picture for a state in the dashboard could leave the old one on screen (when the
   new picture's frame had the same number at that moment); it is replaced at once.
 - The overlay costs a fraction of what it did on a scaled screen (a 4K output at 1.7: working 1.75 % of
