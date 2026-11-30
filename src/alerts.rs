@@ -25,8 +25,12 @@ use zbus::{Connection, MatchRule, MessageStream};
 const BUS: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const CHECK_EVERY: Duration = Duration::from_secs(60);
-/// Agents are looked at more often: a finished turn should be announced within seconds.
+/// Agents at work are looked at often: a finished turn should be announced within seconds.
 const AGENTS_EVERY: Duration = Duration::from_secs(3);
+/// Agents that all sit still (no turn under way, nothing waiting to be announced) are looked at
+/// half as often. The tracker's own list of them (and their busy flag) only changes every sample
+/// interval, 10 s, so a turn that starts is no more than this late in being noticed.
+const AGENTS_SETTLED_EVERY: Duration = Duration::from_secs(6);
 /// With no agent running (other than Claude sessions announced from their own status), less
 /// often: the tracker's list of them changes every ten seconds at most.
 const AGENTS_IDLE_EVERY: Duration = Duration::from_secs(15);
@@ -102,6 +106,7 @@ async fn run(
     let mut tick = tokio::time::interval(CHECK_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut agent_next = tokio::time::Instant::now() + AGENTS_EVERY;
+    let mut agents_hot_until = std::time::Instant::now();
     let mut watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
     // Claude sessions with a live status: announced from it, not from the transcripts.
     let mut hooks = crate::agentwatch::LiveWatch::new(crate::util::now_ms());
@@ -149,9 +154,15 @@ async fn run(
                     agent_next = tokio::time::Instant::now() + AGENTS_IDLE_EVERY;
                     continue;
                 }
-                agent_next = tokio::time::Instant::now() + AGENTS_EVERY;
                 let (cfg, live) = snapshot(&shared);
                 let n = &cfg.notifications;
+                agent_next = tokio::time::Instant::now()
+                    + agent_wait(
+                        agents.iter().any(|a| a.busy),
+                        std::time::Instant::now(),
+                        &mut agents_hot_until,
+                        n.agent_quiet_secs,
+                    );
                 if !n.enabled || !n.agents || live.paused {
                     watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
                     continue;
@@ -335,6 +346,26 @@ async fn send_all(
             }
             Err(e) => tracing::warn!("notification not shown: {e}"),
         }
+    }
+}
+
+/// How long to wait before the next look at the agents: AGENTS_EVERY while one is busy and for as
+/// long after as a notice can still come due (the quiet time that makes it "waiting", and the
+/// grace before a finished turn is announced), else AGENTS_SETTLED_EVERY. `hot_until` is kept
+/// between calls.
+fn agent_wait(
+    busy: bool,
+    now: std::time::Instant,
+    hot_until: &mut std::time::Instant,
+    quiet_secs: u64,
+) -> Duration {
+    if busy {
+        *hot_until = now + Duration::from_secs(quiet_secs) + 2 * AGENTS_EVERY;
+    }
+    if now < *hot_until {
+        AGENTS_EVERY
+    } else {
+        AGENTS_SETTLED_EVERY
     }
 }
 
@@ -825,6 +856,26 @@ mod tests {
     use crate::report::{Row, Session};
 
     const M: i64 = 60_000;
+
+    #[test]
+    fn idle_agents_are_looked_at_less_often() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut hot = t0;
+        // Nothing busy yet: the slow pace.
+        assert_eq!(agent_wait(false, at(0), &mut hot, 20), AGENTS_SETTLED_EVERY);
+        // Busy: the fast pace, and it holds while a notice can still come due (20 s of quiet
+        // plus the grace), even though the agent no longer shows as busy.
+        assert_eq!(agent_wait(true, at(10), &mut hot, 20), AGENTS_EVERY);
+        assert_eq!(agent_wait(false, at(20), &mut hot, 20), AGENTS_EVERY);
+        assert_eq!(agent_wait(false, at(35), &mut hot, 20), AGENTS_EVERY);
+        // Then back to the slow pace; busy again brings the fast one back.
+        assert_eq!(
+            agent_wait(false, at(37), &mut hot, 20),
+            AGENTS_SETTLED_EVERY
+        );
+        assert_eq!(agent_wait(true, at(40), &mut hot, 20), AGENTS_EVERY);
+    }
 
     fn cfg() -> Config {
         let mut c = Config::default();
