@@ -404,18 +404,19 @@ about 0.1 % of one core (16 seconds of CPU in those three hours). The dashboard 
 same process at no measurable cost, and the tray icon uses the existing D-Bus connection. The
 systemd unit caps memory at 64 MB.
 
-The whole app stays under half a percent of one core in every state, and idles at about 0.01 %:
+The whole app stays under half a percent of one core in every state, and idles at about 0.02 %:
 nothing runs on a timer while nothing changes. While the screen is locked or you are away (no keyboard
 or mouse for the idle threshold), the tracker looks at its windows and terminals not at all and at
 running programs once a minute instead of every 10 seconds; media players, the tray and the readers of
 Claude Code's, Codex's, opencode's and Hermes' records act only when something changes.
 
 The Claude overlay costs nothing while no session is open, holds still at no cost while the screen is
-locked or you are away, and hides while a fullscreen window is in front. On screen it uses about
-0.1 % of one core while Clawd builds at 15 frames a second (0.14 % at 136 px), 0.1 % asleep and
-0.2 % with his beacon; with the list of sessions open about 0.3 %. A governor holds its thread
-near 0.2 % whatever happens (more sessions, a bigger Clawd, a higher frame rate) by spacing the frames
-out, plus 1 to 3 MB of memory.
+locked or you are away, and hides while a fullscreen window is in front. On screen he is drawn at 10 to 15
+frames a second, evenly spaced, so he never stutters: about 0.2 % of one core while he builds at 15
+frames a second, 0.25 % asleep, 0.35 % celebrating and 0.4 % with his beacon (measured at 64 px on a
+1024 x 768 screen; a bigger Clawd costs more). A governor skips frames evenly when his thread uses
+more than 0.2 % (a bigger Clawd, a higher frame rate), but never below 10 a second. He needs 1 to 3 MB
+of memory.
 
 ## How it works
 
