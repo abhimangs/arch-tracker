@@ -211,6 +211,11 @@ All notable changes to this project are documented here. The format follows
   back; it now celebrates 10 seconds and sleeps, like Claude's.
 - A quick command of yours (a `!` shell command, a slash command) that went by between two reads of
   a session's status no longer shows as a finished turn: it counts only if Claude answered since.
+- A frame Clawd drew while the compositor still held every buffer was kept in the buffers but never
+  told to the compositor as changed, so it could keep stale pixels there; the next frame shown now
+  reports that area too.
+- After /resume of an earlier conversation in the same session, or when file events were lost, the
+  small Clawds of subagents that had finished long before came back and celebrated again.
 
 ## [0.2.0] - 2026-11-28
 

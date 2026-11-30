@@ -440,13 +440,20 @@ impl Watcher {
             return false;
         }
         let mut changed = false;
+        let mut live = live;
         match self.sessions.get(&pid) {
             Some(t) if t.sid == sid => {
                 if t.project.is_some() {
                     return false;
                 }
             }
-            Some(_) => changed = self.forget(pid),
+            Some(_) => {
+                changed = self.forget(pid);
+                // Another conversation of the same process (/clear, or /resume of an earlier
+                // one): the agents already in its folder are its past, not news (agents that
+                // ended there don't celebrate again).
+                live = false;
+            }
             None => {}
         }
         self.sessions.entry(pid).or_insert_with(|| Tracked {
@@ -759,7 +766,9 @@ impl Watcher {
         changed
     }
 
-    /// Events were lost (the queue overflowed): reads every agents folder again.
+    /// Events were lost (the queue overflowed): reads every agents folder again. Not as news: an
+    /// agent that ended and left the screen before stays gone (one still on screen ends as
+    /// usual).
     fn rescan(&mut self, now: i64) -> bool {
         let dirs: Vec<(PathBuf, u32)> = self
             .watches
@@ -775,7 +784,7 @@ impl Watcher {
                 changed |= self.read_journal_of(pid, &dir.join(JOURNAL), now);
                 for e in rd.flatten() {
                     if let Some(id) = e.file_name().to_str().and_then(meta_id) {
-                        changed |= self.read_agent(pid, &e.path(), id, true, now);
+                        changed |= self.read_agent(pid, &e.path(), id, false, now);
                     }
                 }
             }
@@ -1221,6 +1230,42 @@ mod tests {
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(9, new, cwd), root.clone(), false, 30));
         assert_eq!(w2.crew(9).unwrap().working(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agents_that_ended_before_do_not_celebrate_again() {
+        let base = std::env::temp_dir().join(format!("at-agents-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("projects");
+        let cwd = "/work/again";
+        let project = root.join(project_key(cwd));
+        let (first, second) = ("33333333-cccc", "44444444-dddd");
+        for (sid, json) in [
+            (first, r#"{"agentType":"x"}"#),
+            (second, r#"{"agentType":"x","finished":true}"#),
+        ] {
+            std::fs::create_dir_all(project.join(sid).join("subagents")).unwrap();
+            std::fs::write(project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+            std::fs::write(project.join(sid).join("subagents/agent-a1.meta.json"), json).unwrap();
+        }
+        let mut w = Watcher::new();
+        assert!(w.track(&rec(5, first, cwd), root.clone(), false, 10));
+        assert_eq!(w.crew(5).unwrap().working(), 1);
+        // It finishes, celebrates and leaves the screen.
+        let file = project.join(first).join("subagents/agent-a1.meta.json");
+        std::fs::write(&file, r#"{"agentType":"x","finished":true}"#).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(w.events(20));
+        assert!(w.prune(20 + CELEBRATE_MS + FADE_MS));
+        assert!(w.crew(5).unwrap().agents.is_empty());
+        // Events were lost: the folder is read again, and the finished agent stays gone.
+        assert!(!w.rescan(10_000));
+        assert!(w.crew(5).unwrap().agents.is_empty());
+        // /resume of an earlier conversation in the same process (written as it happens): its
+        // finished agents are its past.
+        w.track(&rec(5, second, cwd), root.clone(), true, 20_000);
+        assert!(w.crew(5).unwrap().agents.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
