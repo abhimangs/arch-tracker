@@ -101,6 +101,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A short turn could finish without Clawd ever showing it done: when Claude Code wrote "busy" and
+  "idle" before he read its status file, he saw only "idle". The time Claude Code stamps on each
+  status now tells him a turn went by, so it shows as done until you look at it.
 - Changing Clawd's pictures in the settings left every Clawd after the first in the stacked layout showing
   its old picture until something else made him redraw.
 - hyprlock, swaylock and the other lock screens are seen the moment they start (the tracker watches

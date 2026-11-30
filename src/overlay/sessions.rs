@@ -209,9 +209,19 @@ impl Table {
             s.cwd = r.cwd.clone();
             a.changed = true;
         }
+        // Another conversation in the same process (/clear) writes its status again: that is not
+        // a turn.
+        let other_talk =
+            !r.session_id.is_empty() && !s.session_id.is_empty() && s.session_id != r.session_id;
         if !r.session_id.is_empty() && s.session_id != r.session_id {
             s.session_id = r.session_id.clone();
         }
+        // Claude Code stamps the status each time it changes it: a later stamp on an idle status
+        // seen idle before means a whole turn went by between two reads of the file (a short
+        // one: both writes landed before the first was read).
+        let missed_turn = !a.created
+            && !other_talk
+            && matches!((s.status_at, r.status_updated_at), (Some(was), Some(at)) if at > was);
         if r.status_updated_at.is_some() {
             s.status_at = r.status_updated_at;
         }
@@ -247,6 +257,10 @@ impl Table {
                     let changed = s.set(State::Done, None, now);
                     s.resumable = turn;
                     changed
+                }
+                State::Idle if missed_turn => {
+                    s.turn_since = None;
+                    s.set(State::Done, None, now)
                 }
                 _ => false,
             },
@@ -441,6 +455,40 @@ mod tests {
     fn state(t: &Table, pid: u32) -> (State, Option<Need>) {
         let s = &t.sessions[&pid];
         (s.state, s.need)
+    }
+
+    #[test]
+    fn a_turn_that_went_by_between_two_reads_is_done_all_the_same() {
+        let at = |status: &str, stamp: i64| Record {
+            status_updated_at: Some(stamp),
+            ..rec(7, status, None)
+        };
+        let mut t = Table::default();
+        t.apply(&at("idle", 100), 0);
+        assert_eq!(state(&t, 7).0, State::Idle, "a new session at rest");
+        // The same stamp again (the file written for another reason): nothing happened.
+        assert!(!t.apply(&at("idle", 100), 10).changed);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // busy and idle both written before the file was read: only the later stamp shows it.
+        assert!(t.apply(&at("idle", 200), 20).changed);
+        assert_eq!(state(&t, 7).0, State::Done);
+        assert_eq!(t.sessions[&7].turn_since, None);
+        // Once seen, it rests; a stamp that doesn't move changes nothing.
+        t.looking_at(7, 30);
+        assert!(!t.apply(&at("idle", 200), 40).changed);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // /clear: another conversation id writes its status again, which is not a turn.
+        let cleared = Record {
+            session_id: "s2".into(),
+            ..at("idle", 300)
+        };
+        t.apply(&cleared, 50);
+        assert_eq!(state(&t, 7).0, State::Idle);
+        // A file without stamps (an older Claude Code) is left as before.
+        let mut u = Table::default();
+        u.apply(&rec(8, "idle", None), 0);
+        u.apply(&rec(8, "idle", None), 10);
+        assert_eq!(state(&u, 8).0, State::Idle);
     }
 
     #[test]
