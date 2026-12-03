@@ -13,15 +13,42 @@ fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s)
 }
 
+/// The folders of a path that name what is installed there: the packages under node_modules
+/// ("@anthropic-ai/claude-code/cli.js") and the program of a versions folder
+/// ("claude/versions/2.1.3"). Any other folder is the user's own ("~/work/amp/run.py" is not Amp).
+fn install_segments(path: &str) -> Vec<String> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut out = vec![];
+    if let Some(i) = segs.iter().rposition(|s| *s == "node_modules") {
+        out.extend(segs[i + 1..].iter().map(|s| s.to_string()));
+    }
+    for w in segs.windows(2) {
+        if w[1] == "versions" {
+            out.push(w[0].to_string());
+        }
+    }
+    out
+}
+
+/// Whether a program runs scripts: "node", "nodejs", "node22", "python3.13".
+fn interpreter(b0: &str) -> bool {
+    INTERPRETERS.iter().any(|i| {
+        b0.strip_prefix(i).is_some_and(|rest| {
+            rest.is_empty()
+                || rest == "js"
+                || rest.starts_with('.')
+                || rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    })
+}
+
 /// Path segments and basenames that describe what a command line runs.
 fn tokens(cmd: &[String]) -> Vec<String> {
     let mut out = vec![];
     let Some(argv0) = cmd.first() else { return out };
     let b0 = basename(argv0).to_string();
     out.push(b0.clone());
-    let interp = INTERPRETERS
-        .iter()
-        .any(|i| b0 == *i || b0.starts_with(&format!("{i}.")));
+    let interp = interpreter(&b0);
     if interp && let Some(script) = cmd.iter().skip(1).find(|a| !a.starts_with('-')) {
         out.push(
             basename(script)
@@ -30,20 +57,10 @@ fn tokens(cmd: &[String]) -> Vec<String> {
                 .trim_end_matches(".py")
                 .to_string(),
         );
-        out.extend(
-            script
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        );
+        out.extend(install_segments(script));
     }
     if !interp {
-        out.extend(
-            argv0
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        );
+        out.extend(install_segments(argv0));
     }
     out
 }
@@ -200,6 +217,50 @@ mod tests {
         assert_eq!(
             program_name_ex(&v(&["x y"]), Some(""), Some("/usr/bin/real"), &tools),
             "real"
+        );
+        // Installed as a versioned binary, or by npm under any interpreter name.
+        assert_eq!(
+            program_name(
+                &v(&["/home/user/.local/share/claude/versions/2.1.3"]),
+                &tools
+            ),
+            "claude"
+        );
+        assert_eq!(
+            program_name(
+                &v(&[
+                    "node22",
+                    "/home/user/.npm-global/lib/node_modules/@sourcegraph/amp/dist/main.js"
+                ]),
+                &tools
+            ),
+            "amp"
+        );
+        assert_eq!(
+            program_name(
+                &v(&[
+                    "nodejs",
+                    "/home/user/.local/share/cursor-agent/versions/2025.11.25/index.js"
+                ]),
+                &tools
+            ),
+            "cursor-agent"
+        );
+        // A folder of the user's that happens to share a tool's name is not that tool.
+        assert_eq!(
+            program_name(&v(&["python3", "/home/user/work/amp/fetch.py"]), &tools),
+            "python3"
+        );
+        assert_eq!(
+            program_name(&v(&["/home/user/projects/gemini/bin/serve"]), &tools),
+            "serve"
+        );
+        assert_eq!(
+            program_name(
+                &v(&["node", "/home/user/.local/share/claude/mcp/server.js"]),
+                &tools
+            ),
+            "node"
         );
         // An MCP helper launched by an agent is not the agent.
         assert_eq!(
