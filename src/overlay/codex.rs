@@ -71,6 +71,8 @@ pub struct Server {
     init_id: Option<u64>,
     /// The conversations named by the list being read (it comes in pages).
     listing: Vec<String>,
+    /// The ids of that list's requests: pages of an older list (asked again since) are ignored.
+    list_ids: Vec<u64>,
     /// Which conversation a thread/read was for.
     reading: HashMap<u64, String>,
     pub threads: HashMap<String, Thread>,
@@ -228,6 +230,7 @@ impl Server {
             next_id: 1,
             init_id: None,
             listing: vec![],
+            list_ids: vec![],
             reading: HashMap::new(),
             threads: HashMap::new(),
             resets: None,
@@ -273,7 +276,8 @@ impl Server {
     /// Asks which conversations are open, from the first page of the list.
     fn ask_open(&mut self) {
         self.listing.clear();
-        self.request("thread/loaded/list", serde_json::json!({}));
+        let id = self.request("thread/loaded/list", serde_json::json!({}));
+        self.list_ids = vec![id];
     }
 
     fn send(&mut self, v: serde_json::Value) {
@@ -305,6 +309,7 @@ impl Server {
         self.threads.clear();
         self.reading.clear();
         self.listing.clear();
+        self.list_ids.clear();
         self.inbuf.clear();
         self.outbuf.clear();
         self.partial.clear();
@@ -456,6 +461,11 @@ impl Server {
                 return false;
             }
             if let Some(ids) = result["data"].as_array() {
+                // A page of a list asked again since: the newer list says what is open (pruning
+                // by the older one would drop what only the newer one's pages name yet).
+                if !self.list_ids.contains(&id) {
+                    return false;
+                }
                 // One page of the list. Earlier pages name conversations too, so pruning waits
                 // for the last page.
                 let page: Vec<String> = ids
@@ -476,7 +486,8 @@ impl Server {
                     self.reading.insert(id, t.clone());
                 }
                 if let Some(c) = result["nextCursor"].as_str() {
-                    self.request("thread/loaded/list", serde_json::json!({"cursor": c}));
+                    let id = self.request("thread/loaded/list", serde_json::json!({"cursor": c}));
+                    self.list_ids.push(id);
                 }
                 return gone;
             }
@@ -743,6 +754,46 @@ mod tests {
         ));
         assert!(s.threads.contains_key("a"));
         assert!(!s.threads.contains_key("gone"));
+    }
+
+    #[test]
+    fn an_older_list_asked_again_prunes_nothing() {
+        let mut s = server();
+        let now = Instant::now();
+        let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        s.start();
+        s.message(&msg(r#"{"id":1,"result":{}}"#), now);
+        s.threads.insert(
+            "a".into(),
+            Thread {
+                cwd: "/x".into(),
+                app: false,
+                status: Status::Working,
+                limit: None,
+            },
+        );
+        // Page 1 of the first list (id 2) has a cursor: "b" is read (id 4), page 2 asked (id 5).
+        s.message(
+            &msg(r#"{"id":2,"result":{"data":["b"],"nextCursor":"c1"}}"#),
+            now,
+        );
+        // A Codex process started: the list is asked again before page 2 came.
+        s.relook();
+        // The old list's last page doesn't name "a": it is ignored, "a" stays.
+        assert!(!s.message(
+            &msg(r#"{"id":5,"result":{"data":[],"nextCursor":null}}"#),
+            now
+        ));
+        assert!(s.threads.contains_key("a"));
+        // The new list's answer counts.
+        let id = s.next_id - 1;
+        assert!(s.message(
+            &msg(&format!(
+                r#"{{"id":{id},"result":{{"data":[],"nextCursor":null}}}}"#
+            )),
+            now
+        ));
+        assert!(!s.threads.contains_key("a"));
     }
 
     #[test]
