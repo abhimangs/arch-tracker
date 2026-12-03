@@ -20,6 +20,10 @@ const FRAME_MAX: usize = 4 << 20;
 /// How long to wait before trying the server again: it isn't running, or went away.
 const RETRY_MIN: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// How long the server may take to answer the HTTP upgrade before the overlay gives up on it.
+const UPGRADE_MAX: Duration = Duration::from_secs(5);
+/// A message sent in pieces larger than this is dropped (the overlay reads only short answers).
+const PARTIAL_MAX: usize = 16 << 20;
 
 /// What a conversation is doing, as the server says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +52,8 @@ pub struct Thread {
 enum Conn {
     /// Not connected: tried again then.
     Down(Instant),
-    /// Waiting for the HTTP upgrade's answer.
-    Upgrading(UnixStream),
+    /// Waiting for the HTTP upgrade's answer, since when.
+    Upgrading(UnixStream, Instant),
     Open(UnixStream),
 }
 
@@ -63,6 +67,10 @@ pub struct Server {
     /// A message arriving in pieces.
     partial: Vec<u8>,
     next_id: u64,
+    /// The id of the initialize request: its reply starts the session.
+    init_id: Option<u64>,
+    /// The conversations named by the list being read (it comes in pages).
+    listing: Vec<String>,
     /// Which conversation a thread/read was for.
     reading: HashMap<u64, String>,
     pub threads: HashMap<String, Thread>,
@@ -163,6 +171,15 @@ fn unframe(buf: &[u8]) -> Option<Result<Frame, ()>> {
     Some(Ok((fin, op, payload, at + len)))
 }
 
+/// Adds a piece of a message that arrives in pieces; false when that would pass PARTIAL_MAX.
+fn add_partial(partial: &mut Vec<u8>, piece: &[u8]) -> bool {
+    if partial.len() + piece.len() > PARTIAL_MAX {
+        return false;
+    }
+    partial.extend_from_slice(piece);
+    true
+}
+
 /// A conversation's status from the server's words for it (None: not loaded).
 fn status_of(v: &serde_json::Value) -> Option<Status> {
     Some(match v["type"].as_str()? {
@@ -209,6 +226,8 @@ impl Server {
             outbuf: vec![],
             partial: vec![],
             next_id: 1,
+            init_id: None,
+            listing: vec![],
             reading: HashMap::new(),
             threads: HashMap::new(),
             resets: None,
@@ -220,7 +239,7 @@ impl Server {
     pub fn fd(&self) -> (RawFd, bool) {
         match &self.conn {
             Conn::Down(_) => (-1, false),
-            Conn::Upgrading(s) | Conn::Open(s) => (s.as_raw_fd(), !self.outbuf.is_empty()),
+            Conn::Upgrading(s, _) | Conn::Open(s) => (s.as_raw_fd(), !self.outbuf.is_empty()),
         }
     }
 
@@ -228,8 +247,33 @@ impl Server {
     pub fn retry_at(&self) -> Option<Instant> {
         match self.conn {
             Conn::Down(at) => Some(at),
-            _ => None,
+            // Give up on a server that doesn't answer the upgrade.
+            Conn::Upgrading(_, since) => Some(since + UPGRADE_MAX),
+            Conn::Open(_) => None,
         }
+    }
+
+    /// Tries the server now rather than at the next retry: a Codex process has just started.
+    pub fn soon(&mut self) {
+        if let Conn::Down(_) = self.conn {
+            self.conn = Conn::Down(Instant::now());
+            self.backoff = RETRY_MIN;
+        }
+    }
+
+    /// Says hello on a new connection; the server's reply starts the session.
+    fn start(&mut self) {
+        let id = self.request(
+            "initialize",
+            serde_json::json!({"clientInfo": {"name": "overlay", "title": null, "version": "1"}, "capabilities": {}}),
+        );
+        self.init_id = Some(id);
+    }
+
+    /// Asks which conversations are open, from the first page of the list.
+    fn ask_open(&mut self) {
+        self.listing.clear();
+        self.request("thread/loaded/list", serde_json::json!({}));
     }
 
     fn send(&mut self, v: serde_json::Value) {
@@ -248,15 +292,19 @@ impl Server {
     /// stopped working: in case a change wasn't announced to this connection).
     pub fn relook(&mut self) {
         if self.ready {
-            self.request("thread/loaded/list", serde_json::json!({}));
+            self.ask_open();
         }
     }
 
     fn down(&mut self) -> bool {
         let changed = !self.threads.is_empty();
         self.ready = false;
+        // Ids start again on the next connection.
+        self.next_id = 1;
+        self.init_id = None;
         self.threads.clear();
         self.reading.clear();
+        self.listing.clear();
         self.inbuf.clear();
         self.outbuf.clear();
         self.partial.clear();
@@ -285,12 +333,17 @@ impl Server {
                         "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
                     )
                     .into_bytes();
-                    self.conn = Conn::Upgrading(s);
+                    self.conn = Conn::Upgrading(s, now);
                 }
                 Err(_) => {
                     return self.down();
                 }
             }
+        }
+        if let Conn::Upgrading(_, since) = self.conn
+            && now >= since + UPGRADE_MAX
+        {
+            return self.down();
         }
         let mut changed = false;
         if self.flush().is_err() {
@@ -299,7 +352,7 @@ impl Server {
         let mut buf = [0u8; 16 << 10];
         loop {
             let read = match &mut self.conn {
-                Conn::Upgrading(s) | Conn::Open(s) => s.read(&mut buf),
+                Conn::Upgrading(s, _) | Conn::Open(s) => s.read(&mut buf),
                 Conn::Down(_) => return changed,
             };
             match read {
@@ -313,7 +366,7 @@ impl Server {
                 return self.down() || changed;
             }
         }
-        if matches!(self.conn, Conn::Upgrading(_)) {
+        if matches!(self.conn, Conn::Upgrading(..)) {
             let Some(end) = self.inbuf.windows(4).position(|w| w == b"\r\n\r\n") else {
                 return changed;
             };
@@ -322,15 +375,12 @@ impl Server {
             if !head.starts_with("HTTP/1.1 101") {
                 return self.down() || changed;
             }
-            let Conn::Upgrading(s) = std::mem::replace(&mut self.conn, Conn::Down(now)) else {
+            let Conn::Upgrading(s, _) = std::mem::replace(&mut self.conn, Conn::Down(now)) else {
                 unreachable!()
             };
             self.conn = Conn::Open(s);
             self.backoff = RETRY_MIN;
-            self.request(
-                "initialize",
-                serde_json::json!({"clientInfo": {"name": "overlay", "title": null, "version": "1"}, "capabilities": {}}),
-            );
+            self.start();
         }
         while let Some(f) = unframe(&self.inbuf) {
             let Ok((fin, op, payload, used)) = f else {
@@ -339,7 +389,9 @@ impl Server {
             self.inbuf.drain(..used);
             match op {
                 0x1 | 0x0 => {
-                    self.partial.extend_from_slice(&payload);
+                    if !add_partial(&mut self.partial, &payload) {
+                        return self.down() || changed;
+                    }
                     if fin {
                         let text = std::mem::take(&mut self.partial);
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text) {
@@ -373,7 +425,7 @@ impl Server {
 
     fn flush(&mut self) -> std::io::Result<()> {
         let s = match &mut self.conn {
-            Conn::Upgrading(s) | Conn::Open(s) => s,
+            Conn::Upgrading(s, _) | Conn::Open(s) => s,
             Conn::Down(_) => return Ok(()),
         };
         while !self.outbuf.is_empty() {
@@ -394,25 +446,34 @@ impl Server {
     fn message(&mut self, v: &serde_json::Value, _now: Instant) -> bool {
         if let Some(id) = v["id"].as_u64() {
             let result = &v["result"];
-            if id == 1 {
+            if self.init_id == Some(id) {
                 // Initialized: then the conversations already open.
+                self.init_id = None;
                 self.ready = true;
                 self.send(serde_json::json!({"method": "initialized"}));
-                self.request("thread/loaded/list", serde_json::json!({}));
+                self.ask_open();
                 self.request("account/rateLimits/read", serde_json::json!(null));
                 return false;
             }
             if let Some(ids) = result["data"].as_array() {
-                // A first page that doesn't name a conversation we know: it was closed unseen.
-                let open: Vec<&str> = ids.iter().filter_map(|t| t.as_str()).collect();
+                // One page of the list. Earlier pages name conversations too, so pruning waits
+                // for the last page.
+                let page: Vec<String> = ids
+                    .iter()
+                    .filter_map(|t| t.as_str())
+                    .map(String::from)
+                    .collect();
+                self.listing.extend(page.iter().cloned());
+                // Known but in no page: it was closed unseen.
                 let gone = result["nextCursor"].is_null()
-                    && self.threads.keys().any(|k| !open.contains(&k.as_str()));
+                    && self.threads.keys().any(|k| !self.listing.contains(k));
                 if gone {
-                    self.threads.retain(|k, _| open.contains(&k.as_str()));
+                    let listing = &self.listing;
+                    self.threads.retain(|k, _| listing.contains(k));
                 }
-                for t in ids.iter().filter_map(|t| t.as_str()) {
+                for t in &page {
                     let id = self.request("thread/read", serde_json::json!({"threadId": t}));
-                    self.reading.insert(id, t.to_string());
+                    self.reading.insert(id, t.clone());
                 }
                 if let Some(c) = result["nextCursor"].as_str() {
                     self.request("thread/loaded/list", serde_json::json!({"cursor": c}));
@@ -594,6 +655,7 @@ mod tests {
             "no question before the hello is answered"
         );
         let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        s.start();
         s.message(&msg(r#"{"id":1,"result":{}}"#), Instant::now());
         s.outbuf.clear();
         s.relook();
@@ -618,12 +680,124 @@ mod tests {
         assert!(s.threads.is_empty());
     }
 
+    /// What the overlay sent, one line per frame (the frames are masked, so unmask them).
+    fn sent(s: &Server) -> String {
+        let mut out = String::new();
+        let mut buf = s.outbuf.as_slice();
+        while let Some(Ok((_, _, payload, used))) = unframe(buf) {
+            out.push_str(&String::from_utf8_lossy(&payload));
+            out.push('\n');
+            buf = &buf[used..];
+        }
+        out
+    }
+
+    #[test]
+    fn greets_again_after_a_reconnect() {
+        let mut s = server();
+        let now = Instant::now();
+        let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        s.start();
+        s.message(&msg(r#"{"id":1,"result":{}}"#), now);
+        assert!(s.ready);
+        // The connection drops, then comes back: the ids start again from 1.
+        s.down();
+        assert!(!s.ready);
+        s.outbuf.clear();
+        s.start();
+        assert_eq!(s.init_id, Some(1));
+        s.message(&msg(r#"{"id":1,"result":{}}"#), now);
+        assert!(s.ready);
+        assert!(sent(&s).contains("thread/loaded/list"));
+    }
+
+    #[test]
+    fn prunes_only_after_the_last_page() {
+        let mut s = server();
+        let now = Instant::now();
+        let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        s.start();
+        s.message(&msg(r#"{"id":1,"result":{}}"#), now);
+        // Known from before: one still open (on page 1), one closed.
+        for id in ["a", "gone"] {
+            s.threads.insert(
+                id.into(),
+                Thread {
+                    cwd: "/x".into(),
+                    app: false,
+                    status: Status::Idle,
+                    limit: None,
+                },
+            );
+        }
+        // Page 1 (the list asked, id 2) names "a" and has a cursor: nothing is pruned yet.
+        assert!(!s.message(
+            &msg(r#"{"id":2,"result":{"data":["a"],"nextCursor":"c1"}}"#),
+            now
+        ));
+        assert!(s.threads.contains_key("gone"));
+        // Page 2 (the request with the cursor, id 5) is the last: "gone" is pruned, "a" is kept.
+        assert!(s.message(
+            &msg(r#"{"id":5,"result":{"data":["b"],"nextCursor":null}}"#),
+            now
+        ));
+        assert!(s.threads.contains_key("a"));
+        assert!(!s.threads.contains_key("gone"));
+    }
+
+    #[test]
+    fn soon_retries_a_missing_server_now() {
+        let mut s = server();
+        let now = Instant::now();
+        // The socket is missing: the next try is minutes away.
+        s.backoff = RETRY_MAX;
+        s.poll(now);
+        assert!(s.retry_at().unwrap() > now + Duration::from_secs(60));
+        s.soon();
+        assert!(s.retry_at().unwrap() <= Instant::now());
+        assert_eq!(s.backoff, RETRY_MIN);
+        // Connected already: nothing to do.
+        let (a, _b) = UnixStream::pair().unwrap();
+        s.conn = Conn::Open(a);
+        s.soon();
+        assert!(matches!(s.conn, Conn::Open(_)));
+    }
+
+    #[test]
+    fn gives_up_on_an_upgrade_that_never_answers() {
+        let mut s = server();
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        let since = Instant::now();
+        s.conn = Conn::Upgrading(a, since);
+        assert_eq!(s.retry_at(), Some(since + UPGRADE_MAX));
+        assert!(s.fd().0 >= 0);
+        // Within the deadline: still waiting.
+        s.poll(since + Duration::from_secs(1));
+        assert!(matches!(s.conn, Conn::Upgrading(..)));
+        // Past it: down, to try again later.
+        s.poll(since + UPGRADE_MAX + Duration::from_millis(1));
+        assert!(matches!(s.conn, Conn::Down(_)));
+    }
+
+    #[test]
+    fn a_message_in_pieces_has_a_size_cap() {
+        let mut partial = vec![];
+        let piece = vec![0u8; FRAME_MAX];
+        for _ in 0..PARTIAL_MAX / FRAME_MAX {
+            assert!(add_partial(&mut partial, &piece));
+        }
+        assert_eq!(partial.len(), PARTIAL_MAX);
+        assert!(!add_partial(&mut partial, &piece));
+        assert_eq!(partial.len(), PARTIAL_MAX);
+    }
+
     #[test]
     fn asks_for_what_is_already_open() {
         let mut s = server();
         let now = Instant::now();
         let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
-        s.next_id = 2;
+        s.start();
         s.message(&msg(r#"{"id":1,"result":{"userAgent":"x"}}"#), now);
         assert!(String::from_utf8_lossy(&s.outbuf).len() > 10);
         s.outbuf.clear();

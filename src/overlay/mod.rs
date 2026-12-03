@@ -407,6 +407,8 @@ struct Runtime {
     /// Codex's server (what its conversations do) and its terminal processes.
     codex: codex::Server,
     codex_procs: Vec<(u32, bool)>,
+    /// The Codex conversation each terminal process was given (see codex_thread).
+    codex_assigned: HashMap<u32, String>,
     gov: Governor,
     /// When pointer events were last handled (the next burst waits POINTER_BATCH).
     pointer_seen: Option<Instant>,
@@ -719,6 +721,7 @@ impl Runtime {
             chatgpt_front: false,
             codex: codex::Server::new(),
             codex_procs: vec![],
+            codex_assigned: HashMap::new(),
             gov: Governor::new(),
             pointer_seen: None,
             out,
@@ -856,7 +859,10 @@ impl Runtime {
         let mut t: Option<Instant> = None;
         // A frame that is due waits for the compositor to show the last one (its event wakes
         // the loop), not for a timer.
-        let frame = self.next_frame.filter(|_| !self.stalled(now));
+        // Nothing shown (no window, or hidden): no frame is due, whatever next_frame says.
+        let frame = self
+            .next_frame
+            .filter(|_| self.status.shown && !self.stalled(now));
         let gone = self
             .agents
             .next_gone()
@@ -928,7 +934,7 @@ impl Runtime {
     /// Clawd moves and the pointer is elsewhere; after a burst of pointer events, POINTER_BATCH.
     fn read_after(&self, now: Instant) -> Option<Instant> {
         self.win.as_ref()?;
-        if self.stalled(now) {
+        if !self.status.shown || self.stalled(now) {
             return None;
         }
         if self.hover.is_some() || self.drag.is_some() {
@@ -1001,8 +1007,8 @@ impl Runtime {
             Cmd::Quiet { freeze, hide } => {
                 if freeze != self.frozen {
                     self.frozen = freeze;
-                    // Moving again: from now on.
-                    if !freeze {
+                    // Moving again: from now on, if Clawd is shown to move.
+                    if !freeze && self.status.shown {
                         self.next_frame = Some(Instant::now());
                     }
                 }
@@ -1056,6 +1062,8 @@ impl Runtime {
                     self.codex_procs = list;
                     // A process started, stopped or began or ended work: what its conversation
                     // does is asked again (answers come in as they arrive).
+                    // A Codex process may have just started its server: tried now, not in minutes.
+                    self.codex.soon();
                     self.codex.relook();
                     self.sync_codex();
                 }
@@ -1259,6 +1267,7 @@ impl Runtime {
         self.order.retain(|p| *p != pid);
         self.seen_at.remove(&pid);
         self.limit_checks.remove(&pid);
+        self.codex_assigned.remove(&pid);
         self.pidfds.remove(&pid);
         self.ended.insert(pid, Instant::now());
         self.dirty = true;
@@ -1335,12 +1344,8 @@ impl Runtime {
         let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let thread = self
-            .codex
-            .threads
-            .values()
-            .find(|t| !t.app && !cwd.is_empty() && t.cwd == cwd);
-        let status = thread.map(|t| t.status);
+        let thread = self.codex_thread(pid, busy, &cwd);
+        let status = thread.as_ref().map(|t| t.status);
         let limit = thread.and_then(|t| t.limit);
         let a = self.table.codex(pid, &cwd, status, busy, now);
         if a.created {
@@ -1354,6 +1359,61 @@ impl Runtime {
         if a.changed {
             self.finished(pid);
         }
+    }
+
+    /// The Codex conversation of one terminal process: the one it had before (while it is still
+    /// open in its folder), else one no other process has. Among those, a working one goes to a
+    /// busy process and an idle one to the rest. When every one is taken, the first is shared.
+    fn codex_thread(&mut self, pid: u32, busy: bool, cwd: &str) -> Option<codex::Thread> {
+        let mut here: Vec<(&String, &codex::Thread)> = self
+            .codex
+            .threads
+            .iter()
+            .filter(|(_, t)| !t.app && !cwd.is_empty() && t.cwd == cwd)
+            .collect();
+        // Sorted, so that the same processes get the same conversations every time.
+        here.sort_by(|a, b| a.0.cmp(b.0));
+        let kept = self
+            .codex_assigned
+            .get(&pid)
+            .filter(|id| here.iter().any(|(k, _)| k == id))
+            .cloned();
+        let id = match kept {
+            Some(id) => id,
+            None => {
+                let taken: Vec<&String> = self
+                    .codex_assigned
+                    .iter()
+                    .filter(|(p, _)| **p != pid)
+                    .map(|(_, id)| id)
+                    .collect();
+                let free: Vec<(&String, &codex::Thread)> = here
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| !taken.contains(k))
+                    .collect();
+                let at_work = |t: &codex::Thread| {
+                    matches!(
+                        t.status,
+                        codex::Status::Working | codex::Status::Approval | codex::Status::Answer
+                    ) == busy
+                };
+                let pick = free
+                    .iter()
+                    .find(|(_, t)| at_work(t))
+                    .or(free.first())
+                    .or(here.first());
+                match pick {
+                    Some((k, _)) => (*k).clone(),
+                    None => {
+                        self.codex_assigned.remove(&pid);
+                        return None;
+                    }
+                }
+            }
+        };
+        self.codex_assigned.insert(pid, id.clone());
+        self.codex.threads.get(&id).cloned()
     }
 
     /// The ChatGPT app's conversations: each its own session, keyed by a number no process has
@@ -1800,7 +1860,12 @@ impl Runtime {
 
     fn frame(&mut self) {
         let Some(at) = self.next_frame else { return };
-        if Instant::now() < at || !self.want_shown() {
+        // Nothing to draw into: no frame is due until Clawd shows again (ensure_window asks).
+        if !self.want_shown() {
+            self.next_frame = None;
+            return;
+        }
+        if Instant::now() < at {
             return;
         }
         let (Some(w), Some(geo)) = (&mut self.win, &self.geo) else {
@@ -2015,6 +2080,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn no_window_means_no_frame_to_wait_for() {
+        // Never the real data folders: a scratch one.
+        let dir = std::env::temp_dir().join(format!("at-overlay-nowin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        rt.dirty = false;
+        // Codex's server is tried at once when first asked (no socket here, so it waits again):
+        // not this test's business.
+        rt.codex = codex::Server::at(dir.join("codex.sock"));
+        let _ = rt.codex.poll(Instant::now());
+        // Held still and moving again with no window (no session since start): no frame is due,
+        // so the loop may sleep (a 0 wait here spun the thread at 100 %).
+        rt.command(Cmd::Quiet {
+            freeze: true,
+            hide: false,
+        });
+        rt.command(Cmd::Quiet {
+            freeze: false,
+            hide: false,
+        });
+        assert!(rt.win.is_none());
+        assert_eq!(rt.next_frame, None);
+        assert_ne!(rt.timeout(), 0);
+        // A frame left due by some other path must not make the loop spin either.
+        rt.next_frame = Some(Instant::now() - Duration::from_millis(1));
+        assert_ne!(rt.timeout(), 0);
+        rt.frame();
+        assert_eq!(rt.next_frame, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_codex_terminals_in_one_folder_get_two_conversations() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let thread = |status| codex::Thread {
+            cwd: "/p/demo".into(),
+            app: false,
+            status,
+            limit: None,
+        };
+        rt.codex
+            .threads
+            .insert("t1".into(), thread(codex::Status::Idle));
+        rt.codex
+            .threads
+            .insert("t2".into(), thread(codex::Status::Working));
+        let (a, b) = (4_000_011, 4_000_012);
+        // The busy process gets the working conversation, the other the idle one.
+        assert_eq!(
+            rt.codex_thread(a, true, "/p/demo").unwrap().status,
+            codex::Status::Working
+        );
+        assert_eq!(
+            rt.codex_thread(b, false, "/p/demo").unwrap().status,
+            codex::Status::Idle
+        );
+        // Each keeps its own, however it is asked later.
+        assert_eq!(
+            rt.codex_thread(a, false, "/p/demo").unwrap().status,
+            codex::Status::Working
+        );
+        assert_eq!(
+            rt.codex_thread(b, true, "/p/demo").unwrap().status,
+            codex::Status::Idle
+        );
+        // A process that ends frees its conversation.
+        rt.end(a);
+        assert!(!rt.codex_assigned.contains_key(&a));
+        assert_eq!(rt.codex_assigned.get(&b).map(String::as_str), Some("t1"));
+        // Another folder's conversation is never picked.
+        assert!(rt.codex_thread(4_000_013, false, "/p/other").is_none());
+        // A single conversation in the folder is shared by all its processes, as before.
+        rt.codex.threads.remove("t2");
+        assert_eq!(
+            rt.codex_thread(a, true, "/p/demo").unwrap().status,
+            codex::Status::Idle
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Writes a session's status file the way Claude Code does, and reads it.
     fn write_status(rt: &mut Runtime, dir: &Path, pid: u32, status: &str) {
         let path = dir.join("sessions").join(format!("{pid}.json"));
@@ -2080,7 +2236,8 @@ mod tests {
             hide: false,
         });
         assert_eq!(state(&rt, a), Some(State::Done));
-        assert!(rt.next_frame.is_some());
+        // Nothing is shown here (no window): no frame to schedule.
+        assert_eq!(rt.next_frame, None);
         // Back at the keyboard with its tab in front: done still shows ~10 s, not a blink.
         rt.command(Cmd::Looking(Some(a)));
         assert_eq!(
