@@ -284,13 +284,22 @@ fn read(path: &Path, projects: &mut Projects) -> Result<Vec<Usage>> {
                 "NULL".to_string()
             }
         };
+        // Rows that differ only by base URL or billing mode are rows of their own; empty ones add
+        // nothing, so the keys stored before stay the same.
+        let extra = format!(
+            "CASE WHEN coalesce({b}, '') = '' AND coalesce({m}, '') = '' THEN ''
+                  ELSE char(31) || coalesce({b}, '') || char(31) || coalesce({m}, '') END",
+            b = u("billing_base_url"),
+            m = u("billing_mode"),
+        );
         format!(
-            "SELECT s.id, u.model || char(31) || {} || char(31) || {}, coalesce({}, s.started_at),
+            "SELECT s.id, u.model || char(31) || {} || char(31) || {} || {}, coalesce({}, s.started_at),
                     coalesce({}, {last}), u.model, {cwd}, coalesce({}, 0), u.input_tokens,
                     u.cache_read_tokens, u.cache_write_tokens, u.output_tokens, coalesce({}, 0)
              FROM session_model_usage u JOIN sessions s ON s.id = u.session_id",
             u("billing_provider"),
             u("task"),
+            extra,
             u("first_seen"),
             u("last_seen"),
             u("api_call_count"),
@@ -456,6 +465,48 @@ mod tests {
             )
             .unwrap();
         assert!(!dump.contains("secret"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_billed_through_another_base_url_are_their_own() {
+        let dir = tmp("base-url");
+        let home = dir.join("hermes");
+        std::fs::create_dir_all(&home).unwrap();
+        let db = home.join("state.db");
+        hermes_db(&db);
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO session_model_usage VALUES ('s1', 'anthropic/claude-opus-5-5',
+                    'openrouter', 'https://proxy.invalid', '', '', 3, 500, 0, 0, 10, 0,
+                    1795002000.0, 1795002100.0);",
+            )
+            .unwrap();
+        let mut conn = store(&dir);
+        let dbs = databases(&home);
+        assert_eq!(scan(&mut conn, &dbs, 0).unwrap(), 3);
+        let (n, input): (i64, i64) = conn
+            .query_row("SELECT count(*), sum(input) FROM hermes_usage", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((n, input), (3, 4500));
+        // A row without a base URL or mode keeps the key it was stored under before.
+        let old = hash(&[
+            b"hermes",
+            db.as_os_str().as_bytes(),
+            b"s1",
+            "anthropic/claude-opus-5-5\u{1f}openrouter\u{1f}".as_bytes(),
+        ]);
+        let calls: i64 = conn
+            .query_row(
+                "SELECT calls FROM hermes_usage WHERE key = ?1",
+                [old],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(calls, 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

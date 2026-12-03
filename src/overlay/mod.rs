@@ -878,7 +878,8 @@ impl Runtime {
             self.list_close_at,
             limit_end,
             self.limit_checks.values().min().copied(),
-            self.retry_at,
+            // A window to try again only matters while Clawd should show (else it would spin).
+            self.retry_at.filter(|_| self.want_shown()),
             self.seen_at.values().min().copied(),
             gone,
         ]
@@ -1522,6 +1523,8 @@ impl Runtime {
 
     fn ensure_window(&mut self) {
         if !self.want_shown() {
+            // Also when the surface went already (disabled, or the compositor closed it).
+            self.status.shown = false;
             if let Some(w) = &mut self.win
                 && w.shown()
             {
@@ -1843,6 +1846,7 @@ impl Runtime {
                 }
                 UiEvent::Closed => {
                     self.geo = None;
+                    self.status.shown = false;
                     self.dirty = true;
                 }
                 UiEvent::Scroll(notches) => {
@@ -2113,6 +2117,9 @@ mod tests {
         assert_ne!(rt.timeout(), 0);
         rt.frame();
         assert_eq!(rt.next_frame, None);
+        // A window that failed to open, tried again later: not while nothing should show.
+        rt.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert_ne!(rt.timeout(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

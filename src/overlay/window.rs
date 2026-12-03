@@ -583,7 +583,11 @@ impl Window {
         if !s.configured || s.frame_pending || s.size.0 == 0 {
             return None;
         }
-        let scale = s.scale120 as f32 / 120.0;
+        // Without a viewport the buffer can only be scaled by a whole number (see present).
+        let scale = match &s.viewport {
+            Some(_) => s.scale120 as f32 / 120.0,
+            None => (s.scale120 / 120).max(1) as f32,
+        };
         let bw = ((s.size.0 as f32 * scale).round() as u32).max(1);
         let bh = ((s.size.1 as f32 * scale).round() as u32).max(1);
         Some((bw, bh, scale))

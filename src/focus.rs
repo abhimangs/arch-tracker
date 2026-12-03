@@ -136,11 +136,28 @@ async fn tmux_select(chain: &[u32]) -> Option<u32> {
     })?;
     tmux(&["select-window", "-t", &window]).await?;
     tmux(&["select-pane", "-t", &pane]).await?;
-    let out = tmux(&["list-clients", "-F", "#{client_pid}\t#{session_id}"]).await?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-        let (pid, s) = l.split_once('\t')?;
-        (s == session).then(|| pid.parse().ok())?
-    })
+    // Attached from several terminals: the one used last.
+    let out = tmux(&[
+        "list-clients",
+        "-F",
+        "#{client_pid}\t#{session_id}\t#{client_activity}",
+    ])
+    .await?;
+    client_of(&String::from_utf8_lossy(&out.stdout), &session)
+}
+
+/// The pid of the client of `session` used last, from list-clients lines (pid, session, activity).
+fn client_of(text: &str, session: &str) -> Option<u32> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let pid: u32 = f.next()?.parse().ok()?;
+            (f.next()? == session).then_some(())?;
+            let activity: u64 = f.next().and_then(|a| a.parse().ok()).unwrap_or(0);
+            Some((activity, pid))
+        })
+        .max()
+        .map(|(_, pid)| pid)
 }
 
 #[cfg(test)]
@@ -154,6 +171,14 @@ mod tests {
             comm: comm.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_tmux_client_used_last_is_raised() {
+        let text = "100\t$1\t1700000000\n200\t$1\t1700000500\n300\t$2\t1800000000\n";
+        assert_eq!(client_of(text, "$1"), Some(200));
+        assert_eq!(client_of(text, "$2"), Some(300));
+        assert_eq!(client_of(text, "$3"), None);
     }
 
     #[test]
