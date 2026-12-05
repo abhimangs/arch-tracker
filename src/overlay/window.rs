@@ -305,6 +305,8 @@ impl Drop for Surf {
 }
 
 struct Output {
+    /// Its global's number (how its removal is told).
+    name: u32,
     wl: wl_output::WlOutput,
     /// Kept so its size events keep coming.
     _xdg: Option<ZxdgOutputV1>,
@@ -398,18 +400,7 @@ impl Window {
         };
         let list = globals.contents().clone_list();
         for g in list.iter().filter(|g| g.interface == "wl_output") {
-            let o: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
-            let xdg = wl
-                .xdg_out_mgr
-                .as_ref()
-                .map(|m| m.get_xdg_output(&o, &qh, o.clone()));
-            wl.outputs.push(Output {
-                wl: o,
-                _xdg: xdg,
-                logical: None,
-                mode: (0, 0),
-                scale: 1,
-            });
+            wl.add_output(globals.registry(), g.name, g.version);
         }
         // Learn the formats, outputs and the seat's pointer before the first surface.
         queue.roundtrip(&mut wl)?;
@@ -704,15 +695,43 @@ impl Window {
 
 // ---------- dispatch ----------
 
+impl Wl {
+    fn add_output(&mut self, registry: &wl_registry::WlRegistry, name: u32, version: u32) {
+        let o: wl_output::WlOutput = registry.bind(name, version.min(4), &self.qh, ());
+        let xdg = self
+            .xdg_out_mgr
+            .as_ref()
+            .map(|m| m.get_xdg_output(&o, &self.qh, o.clone()));
+        self.outputs.push(Output {
+            name,
+            wl: o,
+            _xdg: xdg,
+            logical: None,
+            mode: (0, 0),
+            scale: 1,
+        });
+    }
+}
+
+/// Screens plugged in or out later.
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Wl {
     fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
+        st: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match ev {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_output" => st.add_output(registry, name, version),
+            wl_registry::Event::GlobalRemove { name } => st.outputs.retain(|o| o.name != name),
+            _ => {}
+        }
     }
 }
 

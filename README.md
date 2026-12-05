@@ -7,7 +7,7 @@
 Screen time for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland. arch-tracker records which app has your focus, which sites
 you use (with subdomains kept apart), what runs in your terminal, and how long your AI coding agents
 work, then shows it all in a local dashboard with a tray icon. It runs as a small user service (under
-20 MB of memory, close to 0 % CPU) and nothing leaves your computer.
+25 MB of memory, under 0.2 % of one core) and nothing leaves your computer.
 
 ![Now: the focused window with a live timer, the windows beside it, agents, media and the tracker's health](docs/screenshots/now.png)
 
@@ -402,25 +402,35 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 
 ## Resource use
 
-Measured on a running daemon after three hours: about 18 MB resident, of which about 6 MB is its own
-memory (the rest is the executable and the system libraries it maps, shared with other programs), and
-about 0.1 % of one core (16 seconds of CPU in those three hours). The dashboard server idles inside the
-same process at no measurable cost, and the tray icon uses the existing D-Bus connection. The
-systemd unit caps memory at 64 MB.
+The whole app (tracker, dashboard server, tray and the Claude overlay) is meant to stay under 0.2 % of
+one core. Measured with a release build on a 3840 x 2160 screen at scale 1.7 with a 136 px Clawd, on a
+16-thread Ryzen 7, everything in one process:
 
-The whole app stays under half a percent of one core in every state, and idles at about 0.02 %:
-nothing runs on a timer while nothing changes. While the screen is locked or you are away (no keyboard
+| State | CPU (of one core) | Memory (resident) |
+|---|---|---|
+| Locked or away (Clawd holds still) | about 0.04 % | 17 to 18 MB |
+| Away while an agent works | about 0.06 % | 17 to 18 MB |
+| You there, Clawd asleep, working or done | 0.185 to 0.19 % | 17 to 18 MB |
+| You there, Clawd waiting for you | about 0.19 % | about 22 MB |
+| Dashboard open (30 days of data) | about 0.18 % | about 18 MB |
+
+Of the memory, 3 to 8 MB is its own; the rest is the executable and system libraries it maps. The
+systemd unit caps it at 64 MB. These are steady figures. Short bursts go higher: the first seconds
+after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
+The dashboard's page in your browser is not counted.
+
+Nothing runs on a timer while nothing changes. While the screen is locked or you are away (no keyboard
 or mouse for the idle threshold), the tracker looks at its windows and terminals not at all and at
-running programs once a minute instead of every 10 seconds; media players, the tray and the readers of
-Claude Code's, Codex's, opencode's and Hermes' records act only when something changes.
+running programs once a minute instead of every 10 seconds. The readers of Claude Code's, Codex's,
+opencode's and Hermes' records act only when something changes, at most twice a minute while an agent
+writes.
 
 The Claude overlay costs nothing while no session is open, holds still at no cost while the screen is
-locked or you are away, and hides while a fullscreen window is in front. On screen he is drawn at 10 to 15
-frames a second, evenly spaced, so he never stutters: about 0.2 % of one core while he builds at 15
-frames a second, 0.25 % asleep, 0.35 % celebrating and 0.4 % with his beacon (measured at 64 px on a
-1024 x 768 screen; a bigger Clawd costs more). A governor skips frames evenly when his thread uses
-more than 0.2 % (a bigger Clawd, a higher frame rate), but never below 10 a second. He needs 1 to 3 MB
-of memory.
+locked or you are away, and hides while a fullscreen window is in front. A governor measures what the
+overlay and the rest of the app use and draws his frames only as often as the budget affords, evenly
+spaced, never fewer than 3 a second: on the setup above about 6 to 8 a second while he works, sleeps
+or waits, and 4 to 5 while he celebrates. A smaller Clawd or a lower screen scale costs less and moves
+more smoothly. Only what moved is redrawn.
 
 ## How it works
 
