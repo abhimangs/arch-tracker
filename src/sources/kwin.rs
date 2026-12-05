@@ -12,7 +12,7 @@ pub const OBJECT_PATH: &str = "/dev/archtracker/KWin";
 const SCRIPT_NAME: &str = "arch-tracker";
 const SCRIPT: &str = include_str!("../../kwin/arch-tracker.js");
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 pub struct Snapshot {
     pub active: Option<String>,
     #[serde(default)]
@@ -26,7 +26,7 @@ pub struct Snapshot {
     pub windows: Vec<Win>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 pub struct Screen {
     pub x: i64,
     pub y: i64,
@@ -34,7 +34,7 @@ pub struct Screen {
     pub h: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Win {
     pub id: String,
@@ -66,6 +66,22 @@ pub struct Win {
 impl Snapshot {
     pub fn window(&self, id: &str) -> Option<&Win> {
         self.windows.iter().find(|w| w.id == id)
+    }
+
+    /// Whether everything but the windows' titles is equal, and `title` finds those equal too.
+    pub fn same_but_titles(&self, other: &Snapshot, title: impl Fn(&str, &str) -> bool) -> bool {
+        self.active == other.active
+            && self.desktop == other.desktop
+            && self.activity == other.activity
+            && self.screens == other.screens
+            && self.windows.len() == other.windows.len()
+            && self.windows.iter().zip(&other.windows).all(|(a, b)| {
+                let rest = Win {
+                    cap: a.cap.clone(),
+                    ..b.clone()
+                };
+                *a == rest && title(&a.cap, &b.cap)
+            })
     }
 
     /// The focused window, with transient dialogs resolved to their top-level parent.
@@ -323,9 +339,15 @@ const ACTIVATE_NAME: &str = "arch-tracker-activate";
 pub async fn activate(conn: &Connection, pids: &[u32], caption: Option<&str>) -> Result<()> {
     let path = util::runtime_dir().join("kwin-activate.js");
     std::fs::write(&path, activate_script(pids, caption))?;
-    let path_s = path.to_string_lossy().to_string();
+    let ran = run_activate(conn, &path.to_string_lossy()).await;
+    // It holds the window's title: not left on disk.
+    let _ = std::fs::remove_file(&path);
+    ran
+}
+
+async fn run_activate(conn: &Connection, path: &str) -> Result<()> {
     let _ = scripting(conn, "unloadScript", &(ACTIVATE_NAME,)).await;
-    scripting(conn, "loadScript", &(path_s.as_str(), ACTIVATE_NAME)).await?;
+    scripting(conn, "loadScript", &(path, ACTIVATE_NAME)).await?;
     scripting(conn, "start", &()).await?;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let _ = scripting(conn, "unloadScript", &(ACTIVATE_NAME,)).await;

@@ -551,7 +551,7 @@ fn watch_config(tx: mpsc::UnboundedSender<Event>) -> Result<notify::RecommendedW
         .context("config path has no directory")?
         .to_path_buf();
     let (ping, mut pings) = mpsc::unbounded_channel::<()>();
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let mut w = crate::util::change_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         if !ev.paths.iter().any(|p| p.file_name() == path.file_name()) {
             return;

@@ -46,6 +46,8 @@ struct Sample {
 }
 
 pub struct Scanner {
+    /// How often it is asked to scan (general.sample_interval_secs).
+    pub interval_secs: u64,
     prev: HashMap<u32, Sample>,
     at: Instant,
     clk_tck: f64,
@@ -54,6 +56,7 @@ pub struct Scanner {
 impl Default for Scanner {
     fn default() -> Self {
         Scanner {
+            interval_secs: 10,
             prev: HashMap::new(),
             at: Instant::now(),
             clk_tck: (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as f64,
@@ -78,8 +81,9 @@ impl Scanner {
     ) -> Vec<AgentState> {
         let elapsed = self.at.elapsed().as_secs_f64().max(0.5);
         self.at = Instant::now();
-        // After a pause or suspend the first sample would cover the whole gap.
-        let stale = elapsed > STALE_SECS;
+        // After a pause or suspend the first sample would cover the whole gap. (A long sample
+        // interval is no gap: two of them are.)
+        let stale = elapsed > STALE_SECS.max(2.0 * self.interval_secs as f64);
         let now_ticks = procfs::uptime_secs().map(|u| (u * self.clk_tck) as u64);
         let clk = self.clk_tck;
         let long_running = |s: &procfs::Stat| {
