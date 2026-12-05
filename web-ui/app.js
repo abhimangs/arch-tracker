@@ -516,28 +516,32 @@
   }
 
   // Elements with data-since show a running stopwatch from that time; data-ms adds milliseconds.
-  let ticking = false;
+  // It sleeps until a shown value changes: the next second, or 1/15 s while milliseconds show.
+  // (A frame-by-frame loop cost the browser a few percent of a core for a clock.)
+  const MS_STEP = 66;
+  let ticker = 0;
   function startTicker() {
-    if (ticking) return;
-    ticking = true;
-    requestAnimationFrame(tick);
+    clearTimeout(ticker);
+    ticker = setTimeout(tick, 0);
   }
   function tick() {
+    ticker = 0;
     const els = document.querySelectorAll("[data-since]");
-    if (!els.length || document.hidden) {
-      ticking = false;
-      return;
-    }
+    if (!els.length || document.hidden) return;
     const now = serverNow();
     const showMs = prefs().dashboard.show_ms !== false;
+    let next = 1000;
     for (const el of els) {
-      const v = stopwatch(now - Number(el.dataset.since), el.dataset.ms === "1" && showMs);
+      const ms = el.dataset.ms === "1" && showMs;
+      const run = now - Number(el.dataset.since);
+      const v = stopwatch(run, ms);
       if (el._v !== v) {
         el.innerHTML = v;
         el._v = v;
       }
+      next = Math.min(next, ms ? MS_STEP : 1000 - (((run % 1000) + 1000) % 1000));
     }
-    requestAnimationFrame(tick);
+    ticker = setTimeout(tick, next + 4);
   }
 
   // ---------- Now ----------
@@ -1781,7 +1785,7 @@
             field("Sessions", "With several sessions open: one Clawd for the session that wants you most, or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]])) +
             field("Size", "His height on screen.", '<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="' + esc(ov.size ?? 64) + '"><span class="unit" id="ovsizev">' + esc(ov.size ?? 64) + " px</span></div>") +
             field("Label", "The project and what Claude is doing, beside him.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]])) +
-            field("Smoothness", "Frames per second while he moves; asleep, or waiting for the usage limit, he uses a third.", num("ovfps", ov.fps ?? 15, "frames per second", 5, 60)) +
+            field("Smoothness", "The most frames per second while he moves (a third asleep or waiting for the usage limit). Fewer are drawn when needed to keep the whole app under 0.2 % of one core.", num("ovfps", ov.fps ?? 15, "frames per second", 5, 60)) +
             "</div>" +
             field("Where he is", "He hangs from the corner nearest to him and stays exactly where you leave him.", '<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button></div>') +
             '<p class="msg" id="ovmsg" role="status"></p>',
