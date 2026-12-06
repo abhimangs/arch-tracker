@@ -65,6 +65,10 @@ fn roots_in(home: &Path, config: &Path, claude_config: Option<&Path>) -> Vec<Pat
     v
 }
 
+/// The least time between two passes over an agent's records while it writes: each lists every
+/// log, and what it counts is only looked at by people.
+pub(crate) const PASS_GAP: Duration = Duration::from_secs(30);
+
 /// Reads new replies a few seconds after Claude Code writes them (inotify, which only watches)
 /// and every ten minutes in case a change went unseen, while `agents.claude_cost` is on; never
 /// while paused.
@@ -84,8 +88,8 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
                     // A reply is often written as a few lines in a row: wait for the burst to end.
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     while wrx.try_recv().is_ok() {}
-                    // While Claude Code works it writes every few seconds: at most one pass per 10 s.
-                    tokio::time::sleep_until(last + Duration::from_secs(10)).await;
+                    // While Claude Code works it writes every few seconds: at most one pass per PASS_GAP.
+                    tokio::time::sleep_until(last + PASS_GAP).await;
                     while wrx.try_recv().is_ok() {}
                 }
             }
@@ -164,7 +168,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
 /// writes nothing in the folders.
 fn watch(tx: tokio::sync::mpsc::UnboundedSender<()>) -> Option<notify::RecommendedWatcher> {
     use notify::Watcher;
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let mut w = crate::util::change_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
             && (ev.kind.is_modify() || ev.kind.is_create())
             && ev
@@ -364,10 +368,10 @@ pub fn scan(conn: &mut Connection, roots: &[PathBuf], budget: u64, keep_from: i6
 }
 
 pub(crate) fn paused_spans(conn: &Connection) -> Result<Vec<(i64, i64)>> {
-    let kind = crate::model::Kind::Paused as i64;
-    let mut st = conn.prepare("SELECT start_ms, end_ms FROM spans WHERE kind = ?1")?;
+    // The kind is written out, not bound, so SQLite can use the index of pauses.
+    let mut st = conn.prepare("SELECT start_ms, end_ms FROM spans WHERE kind = 16")?;
     Ok(st
-        .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 

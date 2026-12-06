@@ -501,7 +501,12 @@ impl Tracker {
             }
             Event::ConfigError(e) => self.config_error = Some(e),
             Event::Kwin(snap) => {
-                let key = snap.focused().map(|w| (w.id.clone(), w.cap.clone()));
+                if self.same_as_last(&snap, now) {
+                    self.kwin = Some(*snap);
+                    self.kwin_last = now;
+                    return;
+                }
+                let key = snap.focused().map(|w| (w.id.clone(), self.norm(&w.cap)));
                 if key != self.focus_key {
                     self.focus_key = key;
                     self.focus_changed_at = now;
@@ -689,7 +694,10 @@ impl Tracker {
 
     pub async fn on_deadline(&mut self) {
         let now = now_ms();
-        if self.term_retry_at.is_some_and(|at| at <= now) {
+        if self
+            .term_retry_at
+            .is_some_and(|at| at <= now || at > now + TERM_MIN_GAP_MS)
+        {
             self.term_retry_at = None;
             self.refresh_terminals(now, false, None).await;
             self.feed_overlay();
@@ -801,6 +809,7 @@ impl Tracker {
         }
         self.forget_silent_tabs(now);
         self.resolve_browsers(now);
+        self.agent_scanner.interval_secs = self.cfg.general.sample_interval_secs;
         self.agents = match &procs {
             Some(p) => self
                 .agent_scanner
@@ -1083,11 +1092,14 @@ impl Tracker {
                 None => true,
                 Some((cap, at, _)) => {
                     let age = now - at;
-                    if *cap != key && age < TERM_MIN_GAP_MS {
+                    if *cap != key && (0..TERM_MIN_GAP_MS).contains(&age) {
                         let due = at + TERM_MIN_GAP_MS;
                         retry = Some(retry.map_or(due, |t: i64| t.min(due)));
                     }
-                    (*cap != key && age >= TERM_MIN_GAP_MS) || (periodic && age >= interval - 500)
+                    // (A negative age: the clock was set back since.)
+                    age < 0
+                        || (*cap != key && age >= TERM_MIN_GAP_MS)
+                        || (periodic && age >= interval - 500)
                 }
             };
             if stale {
@@ -1147,6 +1159,17 @@ impl Tracker {
             .iter()
             .filter_map(|i| k.windows.get(*i))
             .collect()
+    }
+
+    /// Whether a window snapshot differs from the last one only in what titles lose when they
+    /// are stored (spinners, unread counts): agents turn theirs several times a second.
+    fn same_as_last(&self, snap: &kwin::Snapshot, now: i64) -> bool {
+        let Some(last) = &self.kwin else {
+            return false;
+        };
+        self.kwin_seen
+            && (0..=KWIN_STALE_MS).contains(&(now - self.kwin_last))
+            && last.same_but_titles(snap, |a, b| a == b || self.norm(a) == self.norm(b))
     }
 
     fn update_visible(&mut self) {

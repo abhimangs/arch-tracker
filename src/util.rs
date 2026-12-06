@@ -117,6 +117,19 @@ pub fn parse_duration(s: &str) -> Option<i64> {
 }
 
 /// Start of the next local day after now_ms, in ms (DST-safe).
+/// A file watcher that reports changes only. notify's default also reports every open and close:
+/// in the agents' transcript folders (hundreds of them, listed by many programs) that woke the
+/// daemon some twenty times a second for events it then threw away.
+pub fn change_watcher(
+    handler: impl FnMut(notify::Result<notify::Event>) + Send + 'static,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    notify::RecommendedWatcher::new(
+        handler,
+        notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
+    )
+}
+
 #[cfg(test)]
 pub fn next_local_midnight(now_ms: i64) -> i64 {
     local_day_bounds(now_ms).1

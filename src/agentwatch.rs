@@ -66,7 +66,12 @@ pub struct Watch {
     insts: HashMap<u32, Inst>,
     /// Per log file: its size and change time when read, and what it said.
     cache: HashMap<PathBuf, (String, Option<Turn>)>,
+    /// Per Codex process: its rollout and when it was looked for (finding it reads all of /proc).
+    rollouts: HashMap<u32, (i64, Option<PathBuf>)>,
 }
+
+/// How long a Codex process's rollout is taken to stay the same.
+const ROLLOUT_EVERY_MS: i64 = 30_000;
 
 impl Watch {
     pub fn new(now: i64) -> Watch {
@@ -89,6 +94,8 @@ impl Watch {
         self.last = now;
         let delay = cfg.notifications.agent_quiet_secs as i64 * 1000;
         self.insts
+            .retain(|pid, _| agents.iter().any(|a| a.pid == *pid));
+        self.rollouts
             .retain(|pid, _| agents.iter().any(|a| a.pid == *pid));
         let mut notes = vec![];
         for a in agents {
@@ -153,12 +160,24 @@ impl Watch {
         notes
     }
 
+    fn rollout(&mut self, pid: u32, cwd: &Path) -> Option<PathBuf> {
+        let now = crate::util::now_ms();
+        if let Some((at, found)) = self.rollouts.get(&pid)
+            && (0..ROLLOUT_EVERY_MS).contains(&(now - at))
+        {
+            return found.clone();
+        }
+        let found = codex_rollout(pid, cwd);
+        self.rollouts.insert(pid, (now, found.clone()));
+        found
+    }
+
     /// The agent's turn from its own records: the record's key and what it says.
     fn turn(&mut self, tool: &str, pid: u32) -> Option<(String, Turn)> {
         let cwd = procfs::cwd(pid)?;
         let (path, read): (PathBuf, fn(&Path) -> Option<Turn>) = match tool {
             "claude" => (claude_transcript(&cwd)?, |p| claude_turn(&tail(p)?)),
-            "codex" => (codex_rollout(pid, &cwd)?, |p| codex_turn(&tail(p)?)),
+            "codex" => (self.rollout(pid, &cwd)?, |p| codex_turn(&tail(p)?)),
             "opencode" => {
                 let db = crate::sources::opencode::database(&crate::sources::opencode::home())?;
                 let sig = crate::sources::hermes::signature(&db);

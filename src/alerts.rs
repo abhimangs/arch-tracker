@@ -156,6 +156,11 @@ async fn run(
                 }
                 let (cfg, live) = snapshot(&shared);
                 let n = &cfg.notifications;
+                if !n.enabled || !n.agents || live.paused {
+                    watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
+                    agent_next = tokio::time::Instant::now() + AGENTS_IDLE_EVERY;
+                    continue;
+                }
                 agent_next = tokio::time::Instant::now()
                     + agent_wait(
                         agents.iter().any(|a| a.busy),
@@ -163,10 +168,6 @@ async fn run(
                         &mut agents_hot_until,
                         n.agent_quiet_secs,
                     );
-                if !n.enabled || !n.agents || live.paused {
-                    watch = Some(crate::agentwatch::Watch::new(crate::util::now_ms()));
-                    continue;
-                }
                 let Some(mut w) = watch.take() else { continue };
                 let sound = n.sound;
                 let r = tokio::task::spawn_blocking(move || {
@@ -256,13 +257,7 @@ async fn run(
                         // An agent's notice: its terminal, else its page in the dashboard.
                         if let Some(thread) = route.strip_prefix("codex:") {
                             if let Some(link) = crate::overlay::desktop::codex_link(thread) {
-                                let _ = tokio::process::Command::new("xdg-open")
-                                    .arg(&link)
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status()
-                                    .await;
+                                open_link(&link);
                             }
                         } else if let Some(session) = route.strip_prefix("desktop:") {
                             let session = session.to_string();
@@ -271,13 +266,7 @@ async fn run(
                             })
                             .await;
                             if let Ok(link) = link {
-                                let _ = tokio::process::Command::new("xdg-open")
-                                    .arg(&link)
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status()
-                                    .await;
+                                open_link(&link);
                             }
                         } else if let Some(pid) = route.strip_prefix("focus:").and_then(|p| p.parse().ok()) {
                             if let Err(e) = crate::focus::agent(&conn, pid).await {
@@ -810,6 +799,22 @@ async fn signal_stream(conn: &Connection) -> Option<MessageStream> {
         .build()
         .ok()?;
     MessageStream::for_match_rule(rule, conn, None).await.ok()
+}
+
+/// Opens a link with the desktop's own handler, without waiting: some handlers return only
+/// when the app they started quits, and the notifier must go on.
+fn open_link(link: &str) {
+    let child = tokio::process::Command::new("xdg-open")
+        .arg(link)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
 }
 
 async fn next_signal(s: &mut Option<MessageStream>) -> Option<Signal> {

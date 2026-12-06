@@ -126,7 +126,11 @@ impl Store {
                     del.execute(params![id])?;
                 }
             }
-            tx.execute("DELETE FROM rollups", [])?;
+            // Only the days up to the cutoff's lost anything.
+            tx.execute(
+                "DELETE FROM rollups WHERE day <= ?1",
+                params![crate::util::local_date(before_ms)],
+            )?;
         }
         tx.commit()?;
         if n > 0 {
@@ -294,6 +298,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             start_ms INTEGER NOT NULL,
             end_ms INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS spans_start ON spans(start_ms);
+         -- The pauses alone (kind 16), read by every pass over the agents' records.
+         CREATE INDEX IF NOT EXISTS spans_paused ON spans(start_ms, end_ms) WHERE kind = 16;
          CREATE TABLE IF NOT EXISTS rollups(
             day TEXT NOT NULL, settings_hash TEXT NOT NULL, json TEXT NOT NULL,
             PRIMARY KEY(day, settings_hash));

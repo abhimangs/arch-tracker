@@ -14,6 +14,7 @@ use super::claude::{
     Found, MAX_LINE, OneLine, contains, hash, list_with, open_read_only, paused_spans, read_capped,
 };
 use crate::daemon::SharedRef;
+use crate::sources::claude::PASS_GAP;
 use crate::sources::terminal::tools::Projects;
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -59,7 +60,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
                 Some(()) = wrx.recv() => {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     while wrx.try_recv().is_ok() {}
-                    tokio::time::sleep_until(last + Duration::from_secs(10)).await;
+                    tokio::time::sleep_until(last + PASS_GAP).await;
                     while wrx.try_recv().is_ok() {}
                 }
             }
@@ -125,7 +126,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
 
 fn watch(tx: tokio::sync::mpsc::UnboundedSender<()>) -> Option<notify::RecommendedWatcher> {
     use notify::Watcher;
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let mut w = crate::util::change_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
             && (ev.kind.is_modify() || ev.kind.is_create())
             && ev
@@ -610,7 +611,10 @@ pub fn scan_threads(conn: &mut Connection, home: &Path, keep_from: i64) -> Resul
                  model = CASE WHEN excluded.model != '' THEN excluded.model ELSE model END,
                  project = excluded.project,
                  tokens = max(tokens, excluded.tokens),
-                 turn_ms = max(turn_ms, excluded.turn_ms)",
+                 turn_ms = max(turn_ms, excluded.turn_ms)
+             WHERE excluded.updated_ms > updated_ms OR excluded.tokens > tokens
+                 OR excluded.turn_ms > turn_ms OR excluded.project != project
+                 OR (excluded.model != '' AND excluded.model != model)",
         )?;
         for (key, created, updated, model, project, tokens) in &threads {
             let ms = turn_ms.get(key).copied().unwrap_or(0);

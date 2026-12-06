@@ -218,6 +218,20 @@ fn copy_pixmap(pm: &mut PixmapMut, sp: &Pixmap, x: i32, y: i32) {
     }
 }
 
+/// Copies into `r` of `dst` what `src`, with its corner at (x, y), has there (`r` inside both).
+fn copy_part(dst: &mut Pixmap, src: &Pixmap, (x, y): (i32, i32), r: Rect) {
+    let (ds, ss) = (dst.width() as usize * 4, src.width() as usize * 4);
+    let (from, to) = (src.data(), dst.data_mut());
+    let n = r.2 as usize * 4;
+    for row in r.1..r.1 + r.3 {
+        let d = row as usize * ds + r.0 as usize * 4;
+        let s = (row - y) as usize * ss + (r.0 - x) as usize * 4;
+        if let (Some(from), Some(to)) = (from.get(s..s + n), to.get_mut(d..d + n)) {
+            to.copy_from_slice(from);
+        }
+    }
+}
+
 /// Copies `r` of `src` into `dst` (the same size).
 fn copy_rect(dst: &mut Pixmap, src: &Pixmap, r: Rect) {
     let stride = dst.width() as usize * 4;
@@ -653,6 +667,8 @@ pub struct Art {
     /// within LOOP_CAP_MS (or stand still).
     cache: HashMap<LoopKey, Loop>,
     cache_bytes: usize,
+    /// Frames composed: tells the loops on screen from those left over.
+    drawn: u64,
     /// Loops that did not fit CACHE_MAX: drawn live.
     too_big: HashSet<LoopKey>,
     /// Pictures drawn live: the next few frames of each, drawn together (see `Ahead`).
@@ -933,6 +949,8 @@ fn blend_at(dst: &mut Pixmap, src: &Pixmap, (x, y): (i32, i32), r: Rect) {
 /// moves in a corner costs its corner (in memory, copying and what the compositor is told).
 struct Loop {
     frames: u32,
+    /// The frame composed (see Art::drawn) that last asked for it.
+    used: u64,
     /// What it holds, in bytes.
     bytes: usize,
     /// How many of its frames have kept their change.
@@ -951,6 +969,10 @@ struct Loop {
 /// they take in a row, so the next AHEAD_FRAMES frames are drawn in one go and handed out as they
 /// come.
 struct Ahead {
+    /// The frame composed (see Art::drawn) that last took one.
+    used: u64,
+    /// The frame last taken.
+    last: i64,
     /// The frame (steps of 1000 / fps ms) the first pixmap shows.
     first: i64,
     /// How many frames it draws at once.
@@ -961,11 +983,16 @@ struct Ahead {
 /// How many frames a live picture draws in one go.
 const AHEAD_FRAMES: usize = 6;
 
+/// For how many frames composed they are kept after the last one taken from them.
+const AHEAD_KEPT: u64 = 8;
+
 /// What a picture's place on the frame holds: that frame of that loop, whole.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Painted {
     key: LoopKey,
     frame: u32,
+    /// The upper layer's frame, for a picture drawn in two (0 otherwise).
+    upper: u32,
     /// Which set of pictures the key's picture number was of (see Art::sets).
     sets: u32,
 }
@@ -980,6 +1007,7 @@ impl Art {
             pictures: pictures.clone(),
             cache: HashMap::new(),
             cache_bytes: 0,
+            drawn: 0,
             too_big: HashSet::new(),
             ahead: HashMap::new(),
             ahead_bytes: 0,
@@ -1063,6 +1091,9 @@ impl Art {
 
     /// The picture a role plays, parsed the first time (the usual one if it can't be).
     fn doc(&mut self, role: Role) -> Option<usize> {
+        if let Some(i) = self.index.get(role.picture(&self.pictures)) {
+            return Some(*i);
+        }
         let want = role.picture(&self.pictures).to_string();
         let usual = role.picture(&Pictures::default()).to_string();
         for name in [want, usual] {
@@ -1138,6 +1169,15 @@ impl Art {
         fps: u32,
         now: i64,
     ) -> Option<Rect> {
+        self.drawn += 1;
+        // Frames drawn ahead for pictures no longer on screen are let go.
+        let drawn = self.drawn;
+        self.ahead.retain(|_, a| a.used + AHEAD_KEPT >= drawn);
+        self.ahead_bytes = self
+            .ahead
+            .iter()
+            .map(|(k, a)| k.0.1 as usize * k.0.2 as usize * 4 * a.frames)
+            .sum();
         let pet = self.pet_ok(scale, geo, cells, rows);
         let jobs = self.jobs(scale, geo, cells, rows, pet, now);
         let ids: Vec<u64> = jobs.iter().map(|j| self.frame_id(j, fps, now)).collect();
@@ -1196,8 +1236,6 @@ impl Art {
             return Some((0, 0, bw as i32, bh as i32));
         }
         let back = comp.back.as_mut()?;
-        // Nothing under or over the pictures: a loop's frame is put in by what it changes.
-        let by_steps = comp.under.is_none() && comp.over.is_none();
         let mut dirty: Option<Rect> = None;
         for (k, j) in jobs.iter().enumerate() {
             if comp.slots[k].1 == ids[k] {
@@ -1207,16 +1245,15 @@ impl Art {
             let Some(r) = clip(j.rect, bw, bh) else {
                 continue;
             };
-            if by_steps && let Some((c, p)) = self.step_loop(back, j, fps, now, comp.slots[k].2) {
+            // Nothing under him: only what changed since the frame his place holds is put in.
+            if comp.under.is_none()
+                && let Some((c, p)) =
+                    self.advance(back, comp.over.as_ref(), j, fps, now, comp.slots[k].2)
+            {
                 comp.slots[k].2 = Some(p);
                 if let Some(c) = c {
                     dirty = Some(dirty.map_or(c, |d| union(d, c)));
                 }
-                continue;
-            }
-            if by_steps && let Some(c) = self.draw_layers(back, j, fps, now) {
-                comp.slots[k].2 = None;
-                dirty = Some(dirty.map_or(c, |d| union(d, c)));
                 continue;
             }
             // A picture copied in whole (nothing under it) needs nothing cleared first.
@@ -1625,12 +1662,16 @@ impl Art {
         let (steady, warmup) = *self.timing.get(pic)?;
         let t = (now - since).max(0) as f64 + warmup as f64;
         let fps = Art::fps(role.pace(), fps).max(1);
+        // Subagents share one phase: they play the same loop, which holds one frame at a time
+        // (started apart, each would put it back to its own by drawing the picture afresh).
+        let phase = if role == Role::Agent { now as f64 } else { t };
         if let Some((settle, period)) = steady
             && t >= settle as f64
             && !self.too_big.contains(&(pic, w, h, fps))
         {
             let frames = loop_frames(period, fps);
-            let frame = (((t - settle as f64) as u64 % period.max(1)) * fps as u64 / 1000) as u32;
+            let frame = (((phase - settle as f64).max(0.0) as u64 % period.max(1)) * fps as u64
+                / 1000) as u32;
             return Some((pic, Moment::Loop(frame % frames, fps)));
         }
         if let Some(Some(sp)) = self.splits.get(pic)
@@ -1638,7 +1679,10 @@ impl Art {
             && !self.too_big.contains(&part_key(pic, 1, w, h, fps))
             && !self.too_big.contains(&part_key(pic, 2, w, h, fps))
         {
-            let (a, b) = (loop_frame(sp.lower, t, fps), loop_frame(sp.upper, t, fps));
+            let (a, b) = (
+                loop_frame(sp.lower, phase, fps),
+                loop_frame(sp.upper, phase, fps),
+            );
             return Some((pic, Moment::Parts(a, b, fps)));
         }
         // Live: quantised to the frame rate so equal moments look equal.
@@ -1665,9 +1709,12 @@ impl Art {
         let frames = loop_frames(period, fps);
         let frame = frame % frames;
         let whole = w as usize * h as usize * 4;
-        if !self.cache.contains_key(&key) {
+        let drawn = self.drawn;
+        if let Some(l) = self.cache.get_mut(&key) {
+            l.used = drawn;
+        } else {
             if whole > CACHE_MAX / 4 || !self.make_room(whole, Some(key)) {
-                self.too_big.insert(key);
+                self.give_up(key, whole > CACHE_MAX / 4);
                 return None;
             }
             self.cache_bytes += whole;
@@ -1675,6 +1722,7 @@ impl Art {
                 key,
                 Loop {
                     frames,
+                    used: drawn,
                     bytes: whole,
                     seen: 0,
                     content: None,
@@ -1766,7 +1814,7 @@ impl Art {
                 if let Some(l) = self.cache.remove(&key) {
                     self.cache_bytes = self.cache_bytes.saturating_sub(l.bytes);
                 }
-                self.too_big.insert(key);
+                self.give_up(key, too_much);
                 return None;
             }
             self.cache_bytes += kept;
@@ -1777,7 +1825,17 @@ impl Art {
         self.cache.get(&key).map(|l| &l.pix)
     }
 
-    /// Makes room for `more` bytes: the frames drawn ahead go first, then the loops but `keep`.
+    /// A loop that did not fit. For good when it is too big by itself, or the pictures on screen
+    /// leave it no room; not when a picture that just left the screen still holds the room.
+    fn give_up(&mut self, key: LoopKey, too_big: bool) {
+        let leaving = self.cache.values().any(|l| l.used + 1 == self.drawn);
+        if too_big || !leaving {
+            self.too_big.insert(key);
+        }
+    }
+
+    /// Makes room for `more` bytes: the frames drawn ahead go first, then the loops but `keep`
+    /// and those on screen (pictures taking each other's room would all be drawn afresh forever).
     /// Whether it fits now.
     fn make_room(&mut self, more: usize, keep: Option<LoopKey>) -> bool {
         if self.cache_bytes + self.ahead_bytes + more <= CACHE_MAX {
@@ -1788,8 +1846,10 @@ impl Art {
         if self.cache_bytes + more > CACHE_MAX {
             // (Its other layers stay too: a picture needs them together.)
             let group = |k: &LoopKey| (k.0 & ((1 << PART_SHIFT) - 1), k.1, k.2, k.3);
-            self.cache
-                .retain(|k, _| keep.is_some_and(|keep| group(k) == group(&keep)));
+            let drawn = self.drawn;
+            self.cache.retain(|k, l| {
+                l.used + 1 >= drawn || keep.is_some_and(|keep| group(k) == group(&keep))
+            });
             self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
         }
         self.cache_bytes + more <= CACHE_MAX
@@ -1823,6 +1883,7 @@ impl Art {
                     return Some(Painted {
                         key,
                         frame,
+                        upper: 0,
                         sets: self.sets,
                     });
                 }
@@ -1840,7 +1901,12 @@ impl Art {
                         tmp.data_mut().copy_from_slice(lower.pix.data());
                         blend_at(tmp, &upper.pix, (0, 0), content);
                         use_it(tmp);
-                        return None;
+                        return Some(Painted {
+                            key: ka,
+                            frame: a,
+                            upper: b,
+                            sets: self.sets,
+                        });
                     }
                 }
                 let warmup = self.timing.get(pic).map_or(0, |t| t.1);
@@ -1870,60 +1936,53 @@ impl Art {
         })
     }
 
-    /// Puts the frame of a split picture into `back` (its lower layer as it is, the upper over
-    /// it), when its job is a plain one. The part of `back` it covers.
-    fn draw_layers(&mut self, back: &mut Pixmap, j: &Job, fps: u32, now: i64) -> Option<Rect> {
-        if j.pet.is_some() || j.grow.is_some() || j.alpha < 1.0 {
-            return None;
-        }
-        let (w, h) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
-        let (pic, Moment::Parts(a, b, f)) = self.moment(j.role, j.since, w, h, fps, now)? else {
-            return None;
-        };
-        let (ka, kb) = (part_key(pic, 1, w, h, f), part_key(pic, 2, w, h, f));
-        if !self.parts_pix(ka, a, kb, b) {
-            return None;
-        }
-        let content = self.layer_content(kb);
-        let (lower, upper) = (self.cache.get(&ka)?, self.cache.get(&kb)?);
-        copy_pixmap(&mut back.as_mut(), &lower.pix, j.rect.0, j.rect.1);
-        blend_at(back, &upper.pix, (j.rect.0, j.rect.1), content);
-        clip(j.rect, back.width(), back.height())
-    }
-
     /// Frame `n` (steps of 1000 / fps ms) of a picture drawn live: the frames from it on are
     /// drawn together when it is not among those drawn already.
     fn ahead_pix(&mut self, key: LoopKey, since: i64, n: i64) -> Option<&Pixmap> {
         let (pic, w, h, fps) = key;
         let whole = w as usize * h as usize * 4;
         let id = (key, since);
-        let fresh = match self.ahead.get(&id) {
-            Some(a) => !(a.first..a.first + a.pix.len() as i64).contains(&n),
-            None => {
-                // Several frames at once when they fit beside the loops (the other pictures'
-                // go first), else one at a time.
-                let room = |a: &Art| CACHE_MAX.saturating_sub(a.cache_bytes + a.ahead_bytes);
-                if room(self) < whole * AHEAD_FRAMES {
-                    self.ahead.clear();
-                    self.ahead_bytes = 0;
-                }
-                let frames = if room(self) >= whole * AHEAD_FRAMES {
-                    AHEAD_FRAMES
-                } else {
-                    1
-                };
-                self.ahead_bytes += whole * frames;
-                self.ahead.insert(
-                    id,
-                    Ahead {
-                        first: n,
-                        frames,
-                        pix: vec![],
-                    },
-                );
-                true
+        // Several at once only while every frame is shown: with frames skipped (see the
+        // governor) most of a batch would be drawn and thrown away.
+        let in_turn = self.ahead.get(&id).is_none_or(|a| n == a.last + 1);
+        let fresh = !self
+            .ahead
+            .get(&id)
+            .is_some_and(|a| (a.first..a.first + a.pix.len() as i64).contains(&n));
+        if fresh {
+            // Its old frames make way for the new.
+            if let Some(a) = self.ahead.remove(&id) {
+                self.ahead_bytes = self.ahead_bytes.saturating_sub(whole * a.frames);
             }
-        };
+            // Several frames at once when they fit beside the loops (those of pictures that left
+            // go first), else one at a time.
+            let room = |a: &Art| CACHE_MAX.saturating_sub(a.cache_bytes + a.ahead_bytes);
+            if room(self) < whole * AHEAD_FRAMES {
+                let drawn = self.drawn;
+                self.ahead.retain(|_, a| a.used + 1 >= drawn);
+                self.ahead_bytes = self
+                    .ahead
+                    .iter()
+                    .map(|(k, a)| k.0.1 as usize * k.0.2 as usize * 4 * a.frames)
+                    .sum();
+            }
+            let frames = if in_turn && room(self) >= whole * AHEAD_FRAMES {
+                AHEAD_FRAMES
+            } else {
+                1
+            };
+            self.ahead_bytes += whole * frames;
+            self.ahead.insert(
+                id,
+                Ahead {
+                    used: self.drawn,
+                    last: n,
+                    first: n,
+                    frames,
+                    pix: vec![],
+                },
+            );
+        }
         if fresh {
             let doc = self.docs.get(pic)?;
             let a = self.ahead.get_mut(&id)?;
@@ -1937,48 +1996,98 @@ impl Art {
                 doc.draw(t, &mut p.as_mut(), AREA, 1.0, true, &mut self.scratch);
             }
         }
-        let a = self.ahead.get(&id)?;
+        let drawn = self.drawn;
+        let a = self.ahead.get_mut(&id)?;
+        a.used = drawn;
+        a.last = n;
         a.pix.get(usize::try_from(n - a.first).ok()?)
     }
 
-    /// Brings the next frame of a loop into `back` by what it changes, when the picture's place
-    /// holds the frame before (`prev`) and the change is known: what changed (None: nothing) and
-    /// what the place holds now. None: not that case, draw the picture.
-    fn step_loop(
+    /// Brings a picture's place in `back` from the loop frame it holds (`prev`) to the one due,
+    /// by only the rectangle that changed since (also after skipped frames), with what lies over
+    /// the pictures put back on it. What changed (None: nothing) and what the place holds now.
+    /// None: not that case, draw the picture.
+    fn advance(
         &mut self,
         back: &mut Pixmap,
+        over: Option<&Pixmap>,
         j: &Job,
         fps: u32,
         now: i64,
         prev: Option<Painted>,
     ) -> Option<(Option<Rect>, Painted)> {
-        if j.pet.is_some() || j.grow.is_some() || j.alpha < 1.0 {
+        if j.pet.is_some() || j.passing() {
             return None;
         }
         let prev = prev?;
         let (w, h) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
-        let (pic, Moment::Loop(frame, f)) = self.moment(j.role, j.since, w, h, fps, now)? else {
-            return None;
+        let (pic, moment) = self.moment(j.role, j.since, w, h, fps, now)?;
+        let (key, frame, upper) = match moment {
+            Moment::Loop(frame, f) => ((pic, w, h, f), frame, None),
+            Moment::Parts(a, b, f) => (
+                part_key(pic, 1, w, h, f),
+                a,
+                Some((part_key(pic, 2, w, h, f), b)),
+            ),
+            Moment::Live(_) => return None,
         };
-        let key = (pic, w, h, f);
-        let now = Painted {
+        let held = Painted {
             key,
             frame,
+            upper: upper.map_or(0, |u| u.1),
+            // (After new pictures the same number is another picture.)
             sets: self.sets,
         };
+        if prev.key != key || prev.sets != self.sets {
+            return None;
+        }
+        if prev == held {
+            return Some((None, held));
+        }
+        self.loop_pix(key, frame)?;
+        if let Some((top, b)) = upper {
+            self.loop_pix(top, b)?;
+        }
+        let mut changed = self.changed(key, prev.frame, frame)?;
+        if let Some((top, b)) = upper {
+            changed = union(changed, self.changed(top, prev.upper, b)?);
+        }
+        let (x, y) = (j.rect.0, j.rect.1);
+        let Some(sub) = clip(changed, w, h) else {
+            return Some((None, held));
+        };
+        let Some(r) = clip(
+            (x + sub.0, y + sub.1, sub.2, sub.3),
+            back.width(),
+            back.height(),
+        ) else {
+            return Some((None, held));
+        };
+        copy_part(back, &self.cache.get(&key)?.pix, (x, y), r);
+        if let Some((top, _)) = upper {
+            blend_at(back, &self.cache.get(&top)?.pix, (x, y), sub);
+        }
+        if let Some(o) = over {
+            blend_rect(back, o, r);
+        }
+        Some((Some(r), held))
+    }
+
+    /// The rectangle that differs between two frames of a loop (empty: none), from the changes
+    /// kept on the way. None: too far apart, or a change on the way isn't known.
+    fn changed(&self, key: LoopKey, from: u32, to: u32) -> Option<Rect> {
         let lc = self.cache.get(&key)?;
-        // (After new pictures the same number is another picture.)
-        if prev.key != key || prev.sets != self.sets || prev.frame >= lc.frames {
+        if from >= lc.frames || to >= lc.frames {
             return None;
         }
-        if prev.frame == frame {
-            return Some((None, now));
-        }
-        if (prev.frame + 1) % lc.frames != frame {
+        let steps = (to + lc.frames - from) % lc.frames;
+        if steps > ROLL_MAX {
             return None;
         }
-        let d = lc.deltas.get(frame as usize)?.as_ref()?;
-        Some((d.put(back, j.rect.0, j.rect.1), now))
+        (1..=steps).try_fold((0, 0, 0, 0), |all, s| {
+            let d = lc.deltas.get(((from + s) % lc.frames) as usize)?.as_ref()?;
+            Some(union(all, d.rect))
+        })
     }
 
     /// Frees cached frames (the overlay hid, or its size changed).
@@ -2366,6 +2475,55 @@ mod tests {
             7120,
         );
         assert_eq!(d, Some(full));
+    }
+
+    #[test]
+    fn steps_over_skipped_frames_under_a_badge_draw_what_painting_whole_does() {
+        // One loop, two layers (the beacon) and a slow loop, each under the count badge.
+        for state in [State::Working, State::Waiting, State::Idle] {
+            let mut art = Art::new(&Pictures::default());
+            let mut whole = Art::new(&Pictures::default());
+            let mut c = cell(state);
+            c.count = 3;
+            c.wanting = 1;
+            let cells = std::slice::from_ref(&c);
+            let g = Geometry::new(64, &[0], Labels::Hover, false, false);
+            let (w, h) = g.size();
+            let mut comp = Composer::default();
+            let mut t = 40_000;
+            // Gaps of one to four frames, over many turns of the loops (the beacon's is 24 s).
+            for k in 0..900 {
+                t += [67, 134, 100, 267][k % 4];
+                art.compose(
+                    &mut comp,
+                    (w, h),
+                    1.0,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Hover,
+                    15,
+                    t,
+                );
+                if k % 7 != 0 {
+                    continue;
+                }
+                let mut p = Pixmap::new(w, h).unwrap();
+                whole.paint(
+                    &mut p.as_mut(),
+                    1.0,
+                    &g,
+                    cells,
+                    &[],
+                    None,
+                    Labels::Hover,
+                    15,
+                    t,
+                );
+                assert!(diff(comp.bytes(), p.data()) <= 2, "{state:?} at {t}");
+            }
+        }
     }
 
     #[test]
@@ -2938,6 +3096,7 @@ mod tests {
         art.cache.insert(
             other,
             Loop {
+                used: 0,
                 frames: 1,
                 bytes: held,
                 seen: 0,
@@ -2948,6 +3107,8 @@ mod tests {
             },
         );
         art.cache_bytes += held;
+        // (Left the screen some frames ago: one still on screen keeps its room.)
+        art.drawn = 5;
         assert!(art.loop_pix(key, 1).is_some());
         assert!(!art.cache.contains_key(&other) && !art.too_big.contains(&key));
         assert_eq!(
