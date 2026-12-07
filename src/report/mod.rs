@@ -1749,7 +1749,7 @@ fn each_day(
     if d.until(end)?.get_days() >= MAX_RANGE_DAYS {
         return Err(BadRequest(format!("a range can be at most {MAX_RANGE_DAYS} days")).into());
     }
-    let hash = settings_hash(cfg);
+    let hash = settings_hash(cfg, map);
     // A no-input gap that started before midnight is judged with the part after it, so a day
     // is final once the longest threshold (and a flush) has passed.
     let pad = cfg.idle.threshold_secs.max(cfg.idle.call_threshold_secs) as i64 * 1000;
@@ -1832,8 +1832,10 @@ fn store_rollups(conn: &Connection, hash: &str, rows: &[(String, String)]) -> Re
 const ROLLUP_SCHEMA: u32 = 7;
 
 /// Hash of everything that changes how a day is classified (for the rollup cache). The app
-/// version is part of it: a new release may count differently, so it starts a fresh cache.
-pub fn settings_hash(cfg: &Config) -> String {
+/// version is part of it: a new release may count differently, so it starts a fresh cache. So
+/// are the browsers and web apps known: one seen for the first time can claim time in days
+/// already cached (a web app recorded today was a guess, or nobody's, before).
+pub fn settings_hash(cfg: &Config, map: &browsers::BrowserMap) -> String {
     // Day bounds and hour marks follow the system zone, so a zone change makes cached days stale.
     let tz = jiff::tz::TimeZone::system();
     let zone = match tz.iana_name() {
@@ -1848,6 +1850,7 @@ pub fn settings_hash(cfg: &Config) -> String {
         "categories": cfg.categories,
         "tools": cfg.agents.tools,
         "projects": cfg.projects,
+        "browsers": map.digest(),
     });
     let s = v.to_string();
     // FNV-1a: stable across Rust versions (unlike DefaultHasher).
@@ -2594,7 +2597,8 @@ mod tests {
         assert_eq!(r.days.len(), 3);
         assert_eq!(r.totals.screen, 2 * 3600);
         assert_eq!(r.days[1].totals.screen, 0);
-        let hash = settings_hash(&cfg);
+        let map = browsers::BrowserMap::load(c).unwrap();
+        let hash = settings_hash(&cfg, &map);
         assert_eq!(count(&hash), 2, "the empty day is not cached");
         let biggest: i64 = c
             .query_row("SELECT MAX(LENGTH(json)) FROM rollups", [], |r| r.get(0))
@@ -2612,8 +2616,42 @@ mod tests {
         let mut other = cfg.clone();
         other.idle.threshold_secs = 600;
         range(c, &other, "2020-01-01", "2020-01-03", Cache::ReadOnly).unwrap();
-        assert_eq!(count(&settings_hash(&other)), 0);
+        assert_eq!(count(&settings_hash(&other, &map)), 0);
         assert_eq!(count(&hash), 2);
+    }
+
+    #[test]
+    fn a_web_app_recorded_later_reaches_days_already_cached() {
+        let st = temp_store();
+        let c = &st.conn;
+        c.execute(
+            "INSERT INTO subjects(app, app_name, title, host, private, program, project)
+             VALUES ('music-player-app', 'Music', 'Song', '', 0, '', '')",
+            [],
+        )
+        .unwrap();
+        let day = crate::util::date_bounds("2020-01-01").unwrap().0;
+        c.execute(
+            "INSERT INTO spans(kind, subject_id, start_ms, end_ms) VALUES (1, 1, ?1, ?2)",
+            params![day + H, day + 2 * H],
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let browser = |c: &Connection| {
+            browsers::browser_report(
+                c,
+                &cfg,
+                "browser-a",
+                "2020-01-01",
+                "2020-01-01",
+                Cache::ReadWrite,
+            )
+            .unwrap()
+            .total
+        };
+        assert_eq!(browser(c), 0, "nobody's time yet: the day is cached so");
+        st.note_web_app("music-player-app", "browser-a").unwrap();
+        assert_eq!(browser(c), 3600, "the cached day is made again");
     }
 
     #[test]

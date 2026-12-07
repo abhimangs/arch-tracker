@@ -117,7 +117,8 @@ pub fn write(
             continue;
         };
         let start: i64 = r.get(1)?;
-        let end = r.get::<_, i64>(2)?.min(b);
+        // Clipped to the range, and never before its start (a clock that ran backwards).
+        let end = r.get::<_, i64>(2)?.min(b).max(start);
         let text = |i: usize| -> rusqlite::Result<String> {
             Ok(r.get::<_, Option<String>>(i)?.unwrap_or_default())
         };
@@ -244,6 +245,27 @@ mod tests {
                 .unwrap()
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn a_row_that_ends_before_it_starts_is_empty() {
+        let st = sample();
+        st.conn
+            .execute(
+                "INSERT INTO spans(kind, subject_id, start_ms, end_ms) VALUES (1, 1, 300000, 250000)",
+                [],
+            )
+            .unwrap();
+        let mut csv = Vec::new();
+        write(&st.conn, (250_000, 400_000), Format::Csv, &mut csv).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        assert!(
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("focus,300000,300000,0,"),
+            "{csv}"
         );
     }
 

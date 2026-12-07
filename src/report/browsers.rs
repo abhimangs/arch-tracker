@@ -128,6 +128,13 @@ impl BrowserMap {
         Some((named.cloned().unwrap_or_else(|| UNKNOWN.into()), false))
     }
 
+    /// What decides which browser a piece of time belongs to, for the rollup cache's key.
+    pub(super) fn digest(&self) -> String {
+        let names: std::collections::BTreeMap<_, _> = self.names.iter().collect();
+        let apps: std::collections::BTreeMap<_, _> = self.web_apps.iter().collect();
+        serde_json::json!([names, apps]).to_string()
+    }
+
     /// Whether a browser's time belongs in the view for id: that browser, or for ALL every
     /// browser the extension has connected from.
     pub fn wanted(&self, id: &str, key: &str) -> bool {

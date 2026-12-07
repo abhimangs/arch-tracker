@@ -491,10 +491,15 @@ fn codex_rollout(pid: u32, cwd: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let now = crate::util::now_ms();
+    // Today and the day before by the calendar: 24 hours back can skip a day the clocks went
+    // forward on (a 23-hour day).
+    let today = crate::util::local_date(crate::util::now_ms());
+    let yesterday = crate::report::parse_date(&today)
+        .ok()
+        .and_then(|(d, _, _)| d.yesterday().ok())
+        .map(|d| d.to_string());
     let mut found: Vec<(PathBuf, std::time::SystemTime)> = vec![];
-    for back in [0, 1] {
-        let date = crate::util::local_date(now - back * 86_400_000);
+    for date in std::iter::once(today).chain(yesterday) {
         let dir = sessions.join(date.replace('-', "/"));
         if let Ok(rd) = std::fs::read_dir(dir) {
             found.extend(rd.flatten().filter_map(|e| {
