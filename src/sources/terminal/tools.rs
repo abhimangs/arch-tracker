@@ -112,15 +112,18 @@ pub fn program_name_ex(
     title_program(argv0).to_string()
 }
 
-#[derive(Default)]
+/// Project of a folder, cached. Clones share one cache: terminal windows are looked into on
+/// tasks beside the tracker's loop (see Tracker::refresh_terminals).
+#[derive(Default, Clone)]
 pub struct Projects {
-    cache: HashMap<PathBuf, String>,
+    cache: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, String>>>,
 }
 
 impl Projects {
     /// Git root of dir (home abbreviated), else dir itself.
     pub fn of(&mut self, dir: &Path) -> String {
-        if let Some(p) = self.cache.get(dir) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = cache.get(dir) {
             return p.clone();
         }
         let mut cur = Some(dir);
@@ -133,10 +136,10 @@ impl Projects {
             cur = d.parent();
         }
         let p = util::abbreviate_home(root.as_deref().unwrap_or(dir));
-        if self.cache.len() > 2000 {
-            self.cache.clear();
+        if cache.len() > 2000 {
+            cache.clear();
         }
-        self.cache.insert(dir.to_path_buf(), p.clone());
+        cache.insert(dir.to_path_buf(), p.clone());
         p
     }
 }

@@ -16,6 +16,7 @@ use crate::util::{self, now_ms};
 use serde_json::json;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// What the Claude overlay is told: (the pid in front of you, Claude processes: pid, busy, folder).
@@ -193,6 +194,11 @@ const KWIN_RETRY_MAX_MS: i64 = 600_000;
 /// Upper bounds for one Plasma Browser Integration query and one running-apps scan.
 const PBI_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
 const RUNNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the loop waits for a look that asks another program (kitty, tmux, Plasma Browser
+/// Integration, systemd and the tray watcher): a quick answer is used at once, as when it was
+/// awaited inline; a program that is slow to answer finishes beside the loop and its answer
+/// comes back as an event, so control requests, ticks and the overlay are not held up.
+const BESIDE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 /// Running apps are rescanned this often (not every tick).
 const RUNNING_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -296,7 +302,7 @@ pub struct Tracker {
     shared: SharedRef,
     /// Session bus (None in tests).
     conn: Option<zbus::Connection>,
-    desktop: DesktopIndex,
+    desktop: Arc<DesktopIndex>,
     desktop_loaded: Instant,
     started_ms: i64,
     /// Why config.toml failed to load (defaults or the last good settings are in effect).
@@ -358,6 +364,8 @@ pub struct Tracker {
     locked_hint: session::LockedHint,
     /// Per KWin window: (normalized caption when inspected, when, what runs inside).
     term_cache: HashMap<String, (String, i64, TermInfo)>,
+    /// Terminal windows being looked into beside the loop: not asked again until they answer.
+    term_busy: HashSet<String>,
     projects: Projects,
     agent_scanner: agents::Scanner,
     agents: Vec<agents::AgentState>,
@@ -376,6 +384,8 @@ pub struct Tracker {
     web_apps_tried: HashSet<String>,
     pbi: Option<PbiState>,
     pbi_caption: String,
+    /// A Plasma Browser Integration query is running beside the loop.
+    pbi_busy: bool,
     snss: snss::Cache,
     snss_selected: std::collections::HashSet<i64>,
     last_flush: Instant,
@@ -412,7 +422,7 @@ impl Tracker {
             cfg,
             shared,
             conn,
-            desktop: DesktopIndex::load(),
+            desktop: Arc::new(DesktopIndex::load()),
             desktop_loaded: Instant::now(),
             started_ms: now,
             config_error: None,
@@ -454,6 +464,7 @@ impl Tracker {
             sys_conn: None,
             locked_hint: Default::default(),
             term_cache: HashMap::new(),
+            term_busy: HashSet::new(),
             projects: Projects::default(),
             agent_scanner: agents::Scanner::default(),
             agents: vec![],
@@ -466,6 +477,7 @@ impl Tracker {
             web_apps_tried: HashSet::new(),
             pbi: None,
             pbi_caption: String::new(),
+            pbi_busy: false,
             snss: snss::Cache::default(),
             snss_selected: Default::default(),
             last_flush: Instant::now(),
@@ -619,6 +631,13 @@ impl Tracker {
                     }
                 }
             }
+            Event::Terminals { at, results } => {
+                self.apply_terminals(at, results);
+                // A caption that changed while its window was being looked into: look again.
+                self.refresh_terminals(now, false, None).await;
+            }
+            Event::Pbi { at, pid, res } => self.apply_pbi(at, pid, res),
+            Event::Running(apps) => self.apply_running(apps),
             Event::BrowserGone(conn) => {
                 if let Some(c) = self.ext.remove(&conn) {
                     tracing::info!("browser extension disconnected");
@@ -793,18 +812,18 @@ impl Tracker {
         }
         self.usage.measure();
         if self.desktop_loaded.elapsed().as_secs() > 600 {
-            self.desktop = DesktopIndex::load();
+            self.desktop = Arc::new(DesktopIndex::load());
             self.desktop_loaded = Instant::now();
             self.web_apps_tried.clear();
             // The old index (every desktop entry) was just freed: give the pages back.
             util::trim_heap();
         }
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
-        let procs = (self.paused.is_none() && !self.suspended).then(ProcTable::read);
-        self.look_for_locker(procs.as_ref());
+        let procs = (self.paused.is_none() && !self.suspended).then(|| Arc::new(ProcTable::read()));
+        self.look_for_locker(procs.as_deref());
         // Locked or away, what the windows show doesn't change anything: they aren't looked into.
         if !(self.locked() || self.input_idle) {
-            self.refresh_terminals(now, true, procs.as_ref()).await;
+            self.refresh_terminals(now, true, procs.clone()).await;
             self.refresh_pbi(now, true).await;
         }
         self.forget_silent_tabs(now);
@@ -821,21 +840,21 @@ impl Tracker {
         if !tracking {
             self.running.clear();
             self.running_at = None;
-        } else if let Some(conn) = &self.conn
+        } else if let Some(conn) = self.conn.clone()
             && scan_due
             && self.kwin.is_some()
         {
             self.running_at = Some(Instant::now());
-            let kwin = self
-                .kwin
-                .as_ref()
-                .filter(|_| now - self.kwin_last <= KWIN_STALE_MS);
-            let scan = crate::sources::running::scan(conn, &self.desktop, kwin);
-            if let Ok(apps) = tokio::time::timeout(RUNNING_TIMEOUT, scan).await {
-                self.running = apps
-                    .into_iter()
-                    .filter_map(|(k, n)| self.apply_privacy(Subject::app(&k, &n)))
-                    .collect();
+            let kwin = (now - self.kwin_last <= KWIN_STALE_MS)
+                .then(|| self.kwin.clone())
+                .flatten();
+            let desktop = self.desktop.clone();
+            let scan = async move {
+                let scan = crate::sources::running::scan(&conn, &desktop, kwin.as_ref());
+                tokio::time::timeout(RUNNING_TIMEOUT, scan).await.ok()
+            };
+            if let Some(apps) = self.beside(scan, |r| Event::Running(r.flatten())).await {
+                self.apply_running(apps.flatten());
             }
         }
         // The KWin script re-sends every 60 s; silence means KWin restarted or dropped it.
@@ -1064,11 +1083,36 @@ impl Tracker {
         }
     }
 
+    /// Runs work that waits on another program beside the loop: its result if it comes within
+    /// BESIDE_WAIT (None inside: the work panicked); otherwise None, and late(result) arrives as
+    /// an event when it is done. Without an event channel (tests) it is simply awaited.
+    async fn beside<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+        late: impl FnOnce(Option<T>) -> Event + Send + 'static,
+    ) -> Option<Option<T>> {
+        let mut job = tokio::spawn(work);
+        let Some(tx) = self.events.clone() else {
+            return Some(job.await.ok());
+        };
+        match tokio::time::timeout(BESIDE_WAIT, &mut job).await {
+            Ok(r) => Some(r.ok()),
+            Err(_) => {
+                tokio::spawn(async move {
+                    let _ = tx.send(late(job.await.ok()));
+                });
+                None
+            }
+        }
+    }
+
     /// Looks inside focused/visible terminal windows. Cached per window; refreshed when the
     /// normalized caption changes (agents animate spinner glyphs in their titles several times
     /// a second), at most once per TERM_MIN_GAP_MS, and on the periodic tick for windows on
-    /// screen. procs: this tick's /proc snapshot, if one was taken.
-    async fn refresh_terminals(&mut self, now: i64, periodic: bool, procs: Option<&ProcTable>) {
+    /// screen. procs: this tick's /proc snapshot, if one was taken. The windows are looked into
+    /// all at once beside the loop (a kitty or tmux that doesn't answer costs its timeout once,
+    /// and the loop waits for it at most BESIDE_WAIT); a late answer comes as Event::Terminals.
+    async fn refresh_terminals(&mut self, now: i64, periodic: bool, procs: Option<Arc<ProcTable>>) {
         // Nothing is recorded while paused or asleep: skip the /proc reads and PBI queries.
         // The next tick after resume refreshes as usual.
         if self.paused.is_some() || self.suspended {
@@ -1120,19 +1164,80 @@ impl Tracker {
         let alive: std::collections::HashSet<String> =
             snap.windows.iter().map(|w| w.id.clone()).collect();
         self.term_cache.retain(|id, _| alive.contains(id));
-        for (id, cls, pid, focused, cap, key) in targets {
-            let info = terminal::inspect(
-                &cls,
-                pid,
-                focused,
-                &cap,
-                &self.cfg.agents.tools,
-                &mut self.projects,
-                procs,
-            )
-            .await
-            .unwrap_or_default();
-            self.term_cache.insert(id, (key, now, info));
+        // A window still being looked into is not asked again before it answers.
+        targets.retain(|t| !self.term_busy.contains(&t.0));
+        if targets.is_empty() {
+            return;
+        }
+        let ids: Vec<(String, String)> =
+            targets.iter().map(|t| (t.0.clone(), t.5.clone())).collect();
+        self.term_busy.extend(ids.iter().map(|(id, _)| id.clone()));
+        let tools: Arc<[crate::config::Tool]> = self.cfg.agents.tools.clone().into();
+        let projects = self.projects.clone();
+        let work = async move {
+            let jobs: Vec<_> = targets
+                .into_iter()
+                .map(|(id, cls, pid, focused, cap, key)| {
+                    let (tools, mut projects, procs) =
+                        (tools.clone(), projects.clone(), procs.clone());
+                    let job = tokio::spawn(async move {
+                        let procs = procs.as_deref();
+                        terminal::inspect(&cls, pid, focused, &cap, &tools, &mut projects, procs)
+                            .await
+                            .unwrap_or_default()
+                    });
+                    (id, key, job)
+                })
+                .collect();
+            let mut out = Vec::with_capacity(jobs.len());
+            for (id, key, job) in jobs {
+                out.push((id, key, job.await.unwrap_or_default()));
+            }
+            out
+        };
+        // Nothing learned (the work panicked): the windows count as looked into, as before when
+        // a look found nothing, so they are not stuck as busy.
+        let blank = |ids: Vec<(String, String)>| -> Vec<(String, String, TermInfo)> {
+            ids.into_iter()
+                .map(|(id, key)| (id, key, TermInfo::default()))
+                .collect()
+        };
+        let late_ids = ids.clone();
+        let late = move |r: Option<_>| Event::Terminals {
+            at: now,
+            results: r.unwrap_or_else(|| blank(late_ids)),
+        };
+        if let Some(r) = self.beside(work, late).await {
+            self.apply_terminals(now, r.unwrap_or_else(|| blank(ids)));
+        }
+    }
+
+    /// Stores what terminal windows showed when they were looked into at `at` (windows closed
+    /// since are left out).
+    fn apply_terminals(&mut self, at: i64, results: Vec<(String, String, TermInfo)>) {
+        for (id, key, info) in results {
+            self.term_busy.remove(&id);
+            let open = self
+                .kwin
+                .as_ref()
+                .is_some_and(|k| k.windows.iter().any(|w| w.id == id));
+            if open {
+                self.term_cache.insert(id, (key, at, info));
+            }
+        }
+    }
+
+    /// Running apps from a scan (None: it timed out; the last list stays).
+    fn apply_running(&mut self, apps: Option<Vec<(String, String)>>) {
+        // Tracking was turned off (or paused) while a late scan ran: its answer is not used.
+        if self.running_at.is_none() {
+            return;
+        }
+        if let Some(apps) = apps {
+            self.running = apps
+                .into_iter()
+                .filter_map(|(k, n)| self.apply_privacy(Subject::app(&k, &n)))
+                .collect();
         }
     }
 
@@ -1261,6 +1366,7 @@ impl Tracker {
     }
 
     /// Re-queries Plasma Browser Integration when a browser window on screen has no extension.
+    /// The query runs beside the loop (see BESIDE_WAIT); a late answer comes as Event::Pbi.
     async fn refresh_pbi(&mut self, now: i64, periodic: bool) {
         // Nothing is recorded while paused or asleep: skip the /proc reads and PBI queries.
         // The next tick after resume refreshes as usual.
@@ -1282,18 +1388,41 @@ impl Tracker {
             }
         }
         let Some((pid, cap)) = need else { return };
+        // The last query has not answered yet: it is not repeated meanwhile.
+        if self.pbi_busy {
+            return;
+        }
         let age = self.pbi.as_ref().map(|p| now - p.at).unwrap_or(i64::MAX);
         let changed = cap != self.pbi_caption;
         if !(changed || periodic || age > 10_000) || age < 1_000 {
             return;
         }
         self.pbi_caption = cap;
-        let Some(conn) = &self.conn else { return };
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        self.pbi_busy = true;
         // Bounded: a busy plasmashell must not hold up recording.
-        let res = tokio::time::timeout(PBI_TIMEOUT, browser::pbi::query(conn))
-            .await
-            .ok()
-            .flatten();
+        let query = async move {
+            tokio::time::timeout(PBI_TIMEOUT, browser::pbi::query(&conn))
+                .await
+                .ok()
+                .flatten()
+        };
+        let late = move |r: Option<Option<_>>| Event::Pbi {
+            at: now,
+            pid,
+            res: r.flatten(),
+        };
+        if let Some(res) = self.beside(query, late).await {
+            self.apply_pbi(now, pid, res.flatten());
+        }
+    }
+
+    /// Plasma Browser Integration's answer to a query made at `at` for the browser window of
+    /// pid (None: no answer).
+    fn apply_pbi(&mut self, at: i64, pid: i64, res: Option<(u32, Vec<PbiTab>)>) {
+        self.pbi_busy = false;
         match res {
             Some((bpid, tabs)) => {
                 let mut seen = std::collections::HashSet::new();
@@ -1310,7 +1439,7 @@ impl Tracker {
                 }
                 self.pbi = Some(PbiState {
                     pid: bpid,
-                    at: now,
+                    at,
                     tabs,
                 });
             }
@@ -2255,6 +2384,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn terminal_inspection_ignores_spinners_and_is_rate_limited() {
         let mut t = test_tracker();
+        // As in the daemon: a quick look is used at once, not sent back as an event.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set_events(tx);
         let now = t.kwin_last;
         let at = |t: &Tracker| t.term_cache["w1"].1;
         t.kwin = Some(one_window("foot", "⠂ Working"));
@@ -2271,6 +2403,59 @@ mod tests {
         assert_eq!(at(&t), now + 3_500, "at most once per 2 s");
         t.refresh_terminals(now + 5_600, false, None).await;
         assert_eq!(at(&t), now + 5_600, "the pending change is picked up later");
+    }
+
+    /// A kitty that never answers (a socket nobody reads) holds the loop up for at most
+    /// BESIDE_WAIT; its windows are asked at once, and what was found comes back as an event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_terminal_that_does_not_answer_does_not_hold_up_the_loop() {
+        use std::time::Duration;
+        // Never a real pid (pid_max is at most 2^22): no real kitty or process is involved.
+        let pid = 3_000_000_000 + std::process::id() as i64;
+        let sock = std::path::PathBuf::from(format!("/tmp/kitty-at-test-{pid}"));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut t = test_tracker();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set_events(tx);
+        let now = t.kwin_last;
+        let mut snap = one_window("kitty", "one");
+        snap.windows[0].pid = pid;
+        snap.windows[0].w = 960;
+        let mut second = snap.windows[0].clone();
+        second.id = "w2".into();
+        second.cap = "two".into();
+        second.x = 960;
+        snap.windows.push(second);
+        t.kwin = Some(snap);
+        t.update_visible();
+
+        let start = std::time::Instant::now();
+        t.refresh_terminals(now, false, None).await;
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "the loop went on"
+        );
+        assert!(t.term_cache.is_empty());
+        assert_eq!(t.term_busy.len(), 2, "both windows are being looked into");
+        t.refresh_terminals(now + 3_000, true, None).await;
+        assert_eq!(t.term_busy.len(), 2, "not asked again meanwhile");
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(1_500),
+            "asked at once: one timeout, not one per window"
+        );
+        t.handle(ev).await;
+        assert!(t.term_busy.is_empty());
+        assert_eq!(t.term_cache["w1"].1, now);
+        assert_eq!(t.term_cache["w2"].0, "two");
+        assert!(rx.try_recv().is_err(), "one answer for both windows");
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[tokio::test(flavor = "current_thread")]
