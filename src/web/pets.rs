@@ -65,6 +65,13 @@ async fn gallery() -> anyhow::Result<Vec<Value>> {
         }
         let tmp = file.with_extension("part");
         fetch(GALLERY, &tmp, 32 << 20).await?;
+        // Only a list is kept: a page served in its place (maintenance, a captcha) would
+        // otherwise stand in for the gallery for a whole day.
+        let got = tokio::fs::read_to_string(&tmp).await?;
+        if let Err(e) = serde_json::from_str::<Value>(&got) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         std::fs::rename(&tmp, &file)?;
     }
     let text = tokio::fs::read_to_string(&file).await?;

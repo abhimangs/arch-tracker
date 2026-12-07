@@ -2081,6 +2081,39 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_project_can_be_renamed_again() {
+        // The dashboard's menu sends a project's key: its shown name, lowercased.
+        let mut c = Config::default();
+        c.projects.aliases = vec!["/elsewhere/old=Shiny".into()];
+        let name = |c: &Config, p: &str| ProjectRules::new(&c.projects).of_path(p).map(|x| x.1);
+        assert_eq!(name(&c, "/elsewhere/old").as_deref(), Some("Shiny"));
+        let again = crate::config::Rule::Rename {
+            project: "shiny".into(),
+            to: "Shinier".into(),
+        };
+        c.apply_rule(&again).unwrap();
+        assert_eq!(name(&c, "/elsewhere/old").as_deref(), Some("Shinier"));
+        // A third time, and a folder only named by its own name.
+        let third = crate::config::Rule::Rename {
+            project: "shinier".into(),
+            to: "Plain".into(),
+        };
+        c.apply_rule(&third).unwrap();
+        assert_eq!(name(&c, "/elsewhere/old").as_deref(), Some("Plain"));
+        let lone = crate::config::Rule::Rename {
+            project: "lone".into(),
+            to: "Alone".into(),
+        };
+        c.apply_rule(&lone).unwrap();
+        c.apply_rule(&crate::config::Rule::Rename {
+            project: "alone".into(),
+            to: "Solo".into(),
+        })
+        .unwrap();
+        assert_eq!(name(&c, "/elsewhere/Lone").as_deref(), Some("Solo"));
+    }
+
+    #[test]
     fn ignored_and_renamed_folders_match_any_spelling_of_their_path() {
         let home = crate::util::home();
         let p = |x: &std::path::Path| x.to_string_lossy().into_owned();
