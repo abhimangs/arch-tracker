@@ -410,7 +410,9 @@ pub fn open_read_only(path: &Path) -> io::Result<File> {
     let open = |extra: i32| {
         OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | extra)
+            // O_NONBLOCK: a FIFO put where a file was expected never holds the reader up (it
+            // changes nothing for a regular file).
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | extra)
             .open(path)
     };
     match open(libc::O_NOATIME) {

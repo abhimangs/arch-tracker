@@ -874,12 +874,20 @@ fn stored_use(
                 t = next;
             }
         }
-        let mut calls_left = calls;
+        // Requests and tokens alike go to each hour by its share of the session, rounded on the
+        // running total so the hours add up to the session's own numbers (a session over
+        // several days no longer shows all its requests on each day viewed alone).
+        let mut before = 0.0f64;
         for (at, share) in parts {
+            let (lo, hi) = (before, (before + share).min(1.0));
+            before = hi;
             if at < ds || at >= de {
                 continue;
             }
-            let part = |n: u64| (n as f64 * share).round() as u64;
+            let part = |n: u64| {
+                let upto = |f: f64| (n as f64 * f).round() as u64;
+                upto(hi).saturating_sub(upto(lo))
+            };
             let t = Tokens4 {
                 input: part(input),
                 output: part(output),
@@ -888,8 +896,7 @@ fn stored_use(
                 many: true,
                 ..Default::default()
             };
-            rows.push((model.clone(), project.clone(), at, t, calls_left));
-            calls_left = 0;
+            rows.push((model.clone(), project.clone(), at, t, part(calls)));
         }
     }
     rows.sort_by_key(|r| r.2);
@@ -1211,6 +1218,32 @@ mod tests {
         // Opus 5.5: $4 in, $20 out; the long-context rate never applies to a session's sum.
         assert!(near(r.cost, 4.0 + 2.0), "{}", r.cost);
         assert!(near(r.hourly[10], 1.5) && near(r.hourly[11], 3.0) && near(r.hourly[12], 1.5));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hermes_session_over_midnight_splits_its_requests_between_the_days() {
+        let dir = std::env::temp_dir().join(format!("at-hermesdays-{}", std::process::id()));
+        let st = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        let ds = crate::util::date_bounds("2026-11-21").unwrap().0;
+        let h = 3_600_000;
+        // 10 requests from 22:00 to 03:00: two hours on the first day, three on the second.
+        st.conn
+            .execute(
+                "INSERT INTO hermes_usage VALUES (1, ?1, ?2, 'anthropic/claude-opus-5-5', '', 10,
+                     1000000, 0, 0, 100000, 0)",
+                [ds - 2 * h, ds + 3 * h],
+            )
+            .unwrap();
+        let day = |d: &str| {
+            hermes(&st.conn, &Default::default(), d, d)
+                .unwrap()
+                .requests
+        };
+        assert_eq!((day("2026-11-20"), day("2026-11-21")), (4, 6));
+        let both = hermes(&st.conn, &Default::default(), "2026-11-20", "2026-11-21").unwrap();
+        assert_eq!(both.requests, 10);
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

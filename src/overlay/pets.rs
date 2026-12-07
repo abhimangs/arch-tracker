@@ -95,7 +95,14 @@ struct Manifest {
 }
 
 fn manifest(folder: &Path) -> Option<Manifest> {
-    let text = std::fs::read_to_string(folder.join("pet.json")).ok()?;
+    use std::io::Read;
+    // A pet's manifest is a few lines: anything past 64 KB is not one.
+    let mut text = String::new();
+    std::fs::File::open(folder.join("pet.json"))
+        .ok()?
+        .take(64 << 10)
+        .read_to_string(&mut text)
+        .ok()?;
     serde_json::from_str(&text).ok()
 }
 

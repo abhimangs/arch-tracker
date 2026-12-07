@@ -205,7 +205,7 @@ pub fn normalize_title(raw: &str, extra: &[regex_lite::Regex], max_len: usize) -
     if let Some(host) = url_title(&out) {
         out = host;
     }
-    if out.contains("://") {
+    if out.contains(['/', '?', '#']) {
         out = inner_urls_to_hosts(&out);
     }
     for re in extra {
@@ -266,28 +266,40 @@ fn url_title(t: &str) -> Option<String> {
 }
 
 /// URLs further on in a title keep only their host too: "Reset: https://site.example/r?t=1)"
-/// becomes "Reset: site.example)".
+/// becomes "Reset: site.example)", and so does one written without a scheme
+/// ("see site.example/r?t=1"; a host as browsers show them, lowercase, so "Node.js/Deno" stays).
 fn inner_urls_to_hosts(t: &str) -> String {
     let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let trailing = [')', ']', '}', '>', '.', ',', ';', ':', '!', '?', '"', '\''];
+    // The token with its URL cut down to the host; None for any other word.
+    let reduce = |tok: &str| -> Option<String> {
+        let (start, host_of): (usize, fn(&str) -> Option<String>) = match tok.find("://") {
+            Some(i) => (
+                tok[..i]
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| !scheme_char(*c))
+                    .map_or(0, |(j, c)| j + c.len_utf8()),
+                |u| Some(url_title(u).unwrap_or_default()),
+            ),
+            None => (
+                tok.len() - tok.trim_start_matches(['(', '[', '<', '"', '\'']).len(),
+                |u| {
+                    let end = u.find(['/', '?', '#'])?;
+                    let host = &u[..end];
+                    // A path, query or fragment after it: a host alone ("site.example/") says no more.
+                    (u.len() > end + 1 && looks_like_host(host)).then(|| host.to_string())
+                },
+            ),
+        };
+        let url = &tok[start..];
+        let bare = url.trim_end_matches(trailing);
+        let host = host_of(bare)?;
+        Some(format!("{}{}{}", &tok[..start], host, &url[bare.len()..]))
+    };
     t.split(' ')
         .filter_map(|tok| {
-            let Some(i) = tok.find("://") else {
-                return Some(tok.to_string());
-            };
-            let start = tok[..i]
-                .char_indices()
-                .rev()
-                .find(|(_, c)| !scheme_char(*c))
-                .map_or(0, |(j, c)| j + c.len_utf8());
-            let url = &tok[start..];
-            let bare =
-                url.trim_end_matches([')', ']', '}', '>', '.', ',', ';', ':', '!', '?', '"', '\'']);
-            let out = format!(
-                "{}{}{}",
-                &tok[..start],
-                url_title(bare).unwrap_or_default(),
-                &url[bare.len()..]
-            );
+            let out = reduce(tok).unwrap_or_else(|| tok.to_string());
             (!out.is_empty()).then_some(out)
         })
         .collect::<Vec<_>>()
@@ -414,6 +426,10 @@ mod tests {
         );
         assert_eq!(n("open file:///home/x/secret.txt now"), "open now");
         assert_eq!(n("a ÿhttps://x.example/p b"), "a ÿx.example b");
+        assert_eq!(n("Docs at docs.example/a/b?q=1."), "Docs at docs.example.");
+        assert_eq!(n("Node.js/Deno guide"), "Node.js/Deno guide");
+        assert_eq!(n("edit src/util.rs"), "edit src/util.rs");
+        assert_eq!(n("see site.example/ now"), "see site.example/ now");
         assert_eq!(n("www.example.com/search?q=secret"), "www.example.com");
         assert_eq!(n("www.example.com/search?q=two words"), "www.example.com");
         assert_eq!(n("(2) mail.example.com/inbox/42"), "mail.example.com");
