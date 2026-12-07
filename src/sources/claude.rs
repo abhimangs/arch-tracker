@@ -14,7 +14,7 @@
 use crate::daemon::SharedRef;
 use crate::sources::terminal::tools::Projects;
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -240,7 +240,7 @@ pub fn scan(conn: &mut Connection, roots: &[PathBuf], budget: u64, keep_from: i6
             [],
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     if complete.is_none() {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM claude_files", [])?;
@@ -277,12 +277,10 @@ pub fn scan(conn: &mut Connection, roots: &[PathBuf], budget: u64, keep_from: i6
         if size0 == f.size as i64 && mtime0 == f.mtime_ns {
             continue;
         }
-        // A file that shrank was rewritten: read it again (each reply still counts once).
-        let start = if (off0 as u64) <= f.size {
-            off0 as u64
-        } else {
-            0
-        };
+        // A file that shrank was rewritten: read it again (each reply still counts once, and
+        // its lines were counted the first time).
+        let rewritten = (off0 as u64) > f.size;
+        let start = if !rewritten { off0 as u64 } else { 0 };
         let left = budget.saturating_sub(pass.bytes);
         if stopped || left == 0 {
             // Out of budget: count what is left for the next pass.
@@ -335,7 +333,7 @@ pub fn scan(conn: &mut Connection, roots: &[PathBuf], budget: u64, keep_from: i6
                     u.us_only
                 ])?;
             }
-            for (model, tokens) in &got.lines {
+            for (model, tokens) in got.lines.iter().filter(|_| !rewritten) {
                 tx.execute(
                     "INSERT INTO claude_lines(model, tokens) VALUES (?1, ?2)
                      ON CONFLICT(model) DO UPDATE SET tokens = tokens + excluded.tokens",

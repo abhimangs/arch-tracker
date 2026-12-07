@@ -116,7 +116,6 @@ pub fn parse_duration(s: &str) -> Option<i64> {
     Some(total)
 }
 
-/// Start of the next local day after now_ms, in ms (DST-safe).
 /// A file watcher that reports changes only. notify's default also reports every open and close:
 /// in the agents' transcript folders (hundreds of them, listed by many programs) that woke the
 /// daemon some twenty times a second for events it then threw away.
@@ -130,6 +129,7 @@ pub fn change_watcher(
     )
 }
 
+/// Start of the next local day after now_ms, in ms (DST-safe).
 #[cfg(test)]
 pub fn next_local_midnight(now_ms: i64) -> i64 {
     local_day_bounds(now_ms).1
@@ -205,6 +205,9 @@ pub fn normalize_title(raw: &str, extra: &[regex_lite::Regex], max_len: usize) -
     if let Some(host) = url_title(&out) {
         out = host;
     }
+    if out.contains("://") {
+        out = inner_urls_to_hosts(&out);
+    }
     for re in extra {
         out = re.replace_all(&out, "").trim().to_string();
     }
@@ -260,6 +263,35 @@ fn url_title(t: &str) -> Option<String> {
     let end = first.find(['/', '?', '#'])?;
     let host = &first[..end];
     looks_like_host(host).then(|| host.to_string())
+}
+
+/// URLs further on in a title keep only their host too: "Reset: https://site.example/r?t=1)"
+/// becomes "Reset: site.example)".
+fn inner_urls_to_hosts(t: &str) -> String {
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    t.split(' ')
+        .filter_map(|tok| {
+            let Some(i) = tok.find("://") else {
+                return Some(tok.to_string());
+            };
+            let start = tok[..i]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !scheme_char(*c))
+                .map_or(0, |(j, c)| j + c.len_utf8());
+            let url = &tok[start..];
+            let bare =
+                url.trim_end_matches([')', ']', '}', '>', '.', ',', ';', ':', '!', '?', '"', '\'']);
+            let out = format!(
+                "{}{}{}",
+                &tok[..start],
+                url_title(bare).unwrap_or_default(),
+                &url[bare.len()..]
+            );
+            (!out.is_empty()).then_some(out)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// "www.example.com", "localhost:3000", "127.0.0.1:8080" (lowercase, as browsers show them).
@@ -372,6 +404,16 @@ mod tests {
     #[test]
     fn url_titles_keep_only_the_host() {
         let n = |s| normalize_title(s, &[], 200);
+        assert_eq!(
+            n("Reset password: https://site.example/reset?token=abc"),
+            "Reset password: site.example"
+        );
+        assert_eq!(
+            n("Docs (https://Docs.example/a/b?q=1), more"),
+            "Docs (docs.example), more"
+        );
+        assert_eq!(n("open file:///home/x/secret.txt now"), "open now");
+        assert_eq!(n("a ÿhttps://x.example/p b"), "a ÿx.example b");
         assert_eq!(n("www.example.com/search?q=secret"), "www.example.com");
         assert_eq!(n("www.example.com/search?q=two words"), "www.example.com");
         assert_eq!(n("(2) mail.example.com/inbox/42"), "mail.example.com");

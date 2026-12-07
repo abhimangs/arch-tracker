@@ -217,17 +217,20 @@ pub struct Status {
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::Sender<Cmd>,
-    wake: Arc<OwnedFd>,
+    /// None when no eventfd could be made: the thread then looks for commands 4 times a second.
+    wake: Option<Arc<OwnedFd>>,
 }
 
 impl Handle {
     pub fn send(&self, cmd: Cmd) {
-        if self.tx.send(cmd).is_ok() {
+        if self.tx.send(cmd).is_ok()
+            && let Some(wake) = &self.wake
+        {
             let one: u64 = 1;
             // SAFETY: writes 8 bytes to an eventfd it owns.
             unsafe {
                 libc::write(
-                    self.wake.as_raw_fd(),
+                    wake.as_raw_fd(),
                     &one as *const u64 as *const libc::c_void,
                     8,
                 )
@@ -319,7 +322,16 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::channel();
     // SAFETY: eventfd returns a new descriptor or -1.
     let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+    let wake = if fd < 0 {
+        tracing::error!(
+            "overlay: no eventfd ({}); commands are looked for 4 times a second",
+            std::io::Error::last_os_error()
+        );
+        None
+    } else {
+        // SAFETY: fd is a new descriptor of our own.
+        Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+    };
     let h = Handle {
         tx,
         wake: wake.clone(),
@@ -342,7 +354,7 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
             let mut faults: Vec<Instant> = Vec::new();
             loop {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rt.run(&rx, wake.as_raw_fd())
+                    rt.run(&rx, wake.as_ref().map_or(-1, |w| w.as_raw_fd()))
                 }));
                 if run.is_ok() {
                     break;
@@ -792,7 +804,11 @@ impl Runtime {
             for p in &pids {
                 fds.push(pollfd(self.pidfds[p].as_raw_fd()));
             }
-            let timeout = self.timeout();
+            let timeout = match self.timeout() {
+                t if wake >= 0 => t,
+                t if t < 0 => 250,
+                t => t.min(250),
+            };
             // SAFETY: fds is a valid array of pollfd for its length.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
@@ -800,10 +816,12 @@ impl Runtime {
             }
             let ready =
                 |i: usize| fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
-            if ready(0) {
+            if ready(0) || wake < 0 {
                 let mut buf = [0u8; 8];
-                // SAFETY: reads the eventfd counter into an 8-byte buffer.
-                unsafe { libc::read(wake, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                if wake >= 0 {
+                    // SAFETY: reads the eventfd counter into an 8-byte buffer.
+                    unsafe { libc::read(wake, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                }
                 loop {
                     match rx.try_recv() {
                         Ok(cmd) => self.command(cmd),

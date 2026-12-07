@@ -383,7 +383,11 @@ async fn serve(db: std::path::PathBuf, port: Option<u16>) -> Result<()> {
         bail!("no database at {}", db.display());
     }
     let cfg = config::Config::load().unwrap_or_default();
-    let port = port.unwrap_or(cfg.dashboard.port.saturating_add(1));
+    // Next to the live dashboard's port, never on it.
+    let port = port.unwrap_or(match cfg.dashboard.port {
+        u16::MAX => u16::MAX - 1,
+        p => p + 1,
+    });
     let status =
         serde_json::json!({"viewer": true, "version": env!("CARGO_PKG_VERSION"), "db": db});
     let shared = std::sync::Arc::new(std::sync::Mutex::new(daemon::Shared {
