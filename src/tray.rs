@@ -54,15 +54,17 @@ impl State {
             .unwrap_or((false, None))
     }
 
-    async fn today_secs(&self) -> Option<i64> {
+    /// Today's screen time. recount: count again once the last count is TODAY_TTL_MS old;
+    /// otherwise any count made today will do.
+    async fn today_secs(&self, recount: bool) -> Option<i64> {
         let now = crate::util::now_ms();
+        let date = crate::util::local_date(now);
         if let Ok(t) = self.today.lock()
             && now - t.0 < TODAY_TTL_MS
             && t.1.is_some()
         {
             return t.1;
         }
-        let date = crate::util::local_date(now);
         // The notifier builds today's report every minute anyway: use its total when fresh.
         let (cfg, counted) = self
             .shared
@@ -77,6 +79,13 @@ impl State {
                 *t = (now, Some(secs));
             }
             return Some(secs);
+        }
+        if !recount
+            && let Ok(t) = self.today.lock()
+            && t.1.is_some()
+            && crate::util::local_date(t.0) == date
+        {
+            return t.1;
         }
         let db = self.db.clone();
         let secs = tokio::task::spawn_blocking(move || -> Result<i64> {
@@ -95,9 +104,9 @@ impl State {
         secs
     }
 
-    async fn headline(&self) -> String {
+    async fn headline(&self, recount: bool) -> String {
         let (paused, until) = self.paused();
-        let today = match self.today_secs().await {
+        let today = match self.today_secs(recount).await {
             Some(s) => format!("{} on screen today", fmt_dur(s)),
             None => "arch-tracker".into(),
         };
@@ -383,7 +392,7 @@ impl Item {
             String::new(),
             vec![],
             "arch-tracker".into(),
-            self.st.headline().await,
+            self.st.headline(true).await,
         )
     }
 
@@ -407,7 +416,7 @@ impl Item {
         } else {
             self.st.pause(None).await;
         }
-        refresh(&self.st, true).await;
+        refresh(&self.st, true, true).await;
     }
 
     async fn context_menu(&self, _x: i32, _y: i32) {}
@@ -619,11 +628,11 @@ impl Menu {
     }
 
     async fn about_to_show(&self, _id: i32) -> bool {
-        refresh(&self.st, false).await
+        refresh(&self.st, false, true).await
     }
 
     async fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
-        let changed = refresh(&self.st, false).await;
+        let changed = refresh(&self.st, false, true).await;
         (if changed { vec![0] } else { vec![] }, vec![])
     }
 
@@ -664,14 +673,15 @@ async fn click(st: &Arc<State>, id: i32) {
         }
         _ => return,
     }
-    refresh(st, true).await;
+    refresh(st, true, true).await;
 }
 
 /// Re-reads pause state and today's total; tells the tray host what changed.
-/// Returns whether the menu changed. `tooltip` also re-announces the tooltip.
-async fn refresh(st: &Arc<State>, tooltip: bool) -> bool {
+/// Returns whether the menu changed. `tooltip` also re-announces the tooltip; `recount` counts
+/// today's total again when the last count is old (else today's last count is shown).
+async fn refresh(st: &Arc<State>, tooltip: bool, recount: bool) -> bool {
     let paused = st.paused().0;
-    let head = st.headline().await;
+    let head = st.headline(recount).await;
     let overlay = st
         .shared
         .lock()
@@ -750,7 +760,7 @@ impl Tray {
         }
         let st = self.st.clone();
         tokio::spawn(async move {
-            refresh(&st, false).await;
+            refresh(&st, false, true).await;
         });
     }
 
@@ -791,7 +801,7 @@ impl Tray {
             )
             .await?;
         self.st.conn.request_name(self.name.as_str()).await?;
-        refresh(&self.st, false).await;
+        refresh(&self.st, false, true).await;
         self.register().await
     }
 
@@ -845,8 +855,10 @@ async fn watch(tray: Arc<Tray>) {
             _ = tick.tick(), if on => {
                 tracing::trace!("tray: tick");
                 n += 1;
-                // Pause changes show within a minute; the tooltip's total every five.
-                refresh(&tray.st, n.is_multiple_of(5)).await;
+                // Pause changes show within a minute; the total is counted again (a whole day
+                // report) and shown every five, not each minute while nothing changes.
+                let five = n.is_multiple_of(5);
+                refresh(&tray.st, five, five).await;
             }
         }
     }

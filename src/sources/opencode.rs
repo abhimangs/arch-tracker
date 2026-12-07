@@ -11,7 +11,7 @@
 
 use super::claude::{hash, paused_spans};
 use super::codex::open_foreign_db;
-use super::hermes::{Usage, columns, signature, store_usage};
+use super::hermes::{AfterPause, Usage, columns, signature, store_usage};
 use crate::daemon::SharedRef;
 use crate::sources::terminal::tools::Projects;
 use anyhow::Result;
@@ -42,6 +42,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Their database as last read: unchanged, a pass costs a stat call or two.
         let mut seen: Option<String> = None;
+        let mut after_pause = AfterPause::default();
         loop {
             tick.tick().await;
             let Ok((cfg, paused)) = shared.lock().map(|s| {
@@ -52,7 +53,8 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             }) else {
                 continue;
             };
-            if !cfg.agents.opencode_cost || paused {
+            if !cfg.agents.opencode_cost || !after_pause.ready(paused, crate::util::now_ms(), &cfg)
+            {
                 continue;
             }
             let Some(theirs) = database(&home()) else {

@@ -130,10 +130,12 @@ pub fn strip_browser_suffix(caption: &str) -> String {
         " — Floorp",
         " — Waterfox",
     ];
+    // The last browser name is the suffix: one earlier is part of the page's own title
+    // ("La Traviata - Opera - Google Chrome").
     let mut best: Option<usize> = None;
     for n in NAMES {
         if let Some(i) = caption.rfind(n) {
-            best = Some(best.map_or(i, |b| b.min(i)));
+            best = Some(best.map_or(i, |b| b.max(i)));
         }
     }
     match best {
@@ -719,6 +721,9 @@ impl Tracker {
         {
             self.term_retry_at = None;
             self.refresh_terminals(now, false, None).await;
+            // A quick answer is in term_cache now: the focused tab's program and project are
+            // recorded from here on, not from the next tick. (A late one comes as an event.)
+            self.reconcile(now);
             self.feed_overlay();
         }
         let grace_over =
@@ -2197,6 +2202,29 @@ mod tests {
         assert_eq!(t.app_since, now, "still the same app");
     }
 
+    /// A terminal looked into again when its retry is due is recorded at once, not at the next
+    /// tick.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_terminal_looked_into_on_its_retry_is_recorded_at_once() {
+        let mut t = test_tracker();
+        let now = now_ms();
+        t.kwin = Some(one_window("foot", "new caption"));
+        t.kwin_last = now;
+        let old = TermInfo {
+            program: "vim".into(),
+            ..Default::default()
+        };
+        t.term_cache
+            .insert("w1".into(), ("old caption".into(), now - 5_000, old));
+        t.reconcile(now);
+        assert_eq!(t.focus.as_ref().map(|f| f.program.as_str()), Some("vim"));
+        // The caption changed: the look is due again (nothing runs in this window: pid 0).
+        t.term_retry_at = Some(now - 1);
+        t.on_deadline().await;
+        assert_eq!(t.term_retry_at, None);
+        assert_eq!(t.focus.as_ref().map(|f| f.program.as_str()), Some(""));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn idle_errors_reset_idle_state() {
         let mut t = test_tracker();
@@ -2766,6 +2794,15 @@ mod tests {
         assert_eq!(strip_browser_suffix("plain"), "plain");
         assert_eq!(strip_browser_suffix("Docs — Zen Browser"), "Docs");
         assert_eq!(strip_browser_suffix("Docs - Helium"), "Docs");
+        // A browser's name inside the page's own title stays.
+        assert_eq!(
+            strip_browser_suffix("La Traviata - Opera - Google Chrome"),
+            "La Traviata - Opera"
+        );
+        assert_eq!(
+            strip_browser_suffix("Firefox vs Brave - Vivaldi - Brave Origin - Work"),
+            "Firefox vs Brave - Vivaldi"
+        );
     }
 
     #[test]

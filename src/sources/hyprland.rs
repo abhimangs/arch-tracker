@@ -44,8 +44,11 @@ pub struct Client {
     pub class: String,
     pub title: String,
     pub pid: i64,
-    /// A number (0 none, 1 maximized, 2 fullscreen) in newer versions, a bool in older ones.
+    /// Mode bits (1 maximized, 2 fullscreen) in newer versions, a bool in older ones.
     pub fullscreen: serde_json::Value,
+    /// Older versions only, beside the bool: 0 fullscreen, 1 maximized.
+    #[serde(rename = "fullscreenMode")]
+    pub fullscreen_mode: Option<i64>,
     #[serde(rename = "focusHistoryID")]
     pub focus_history_id: i64,
 }
@@ -176,8 +179,17 @@ pub async fn snapshot(dir: &Path) -> Result<Snapshot> {
     Ok(build(&clients, &monitors, &active.address))
 }
 
+/// Fullscreen or maximized: either way it covers its workspace (where it stacks).
 fn fullscreen(v: &serde_json::Value) -> bool {
     v.as_bool().unwrap_or(false) || v.as_i64().is_some_and(|n| n > 0)
+}
+
+/// Really fullscreen (a film, a game), not just maximized: what hides the overlay.
+fn really_fullscreen(c: &Client) -> bool {
+    match &c.fullscreen {
+        serde_json::Value::Bool(b) => *b && c.fullscreen_mode != Some(1),
+        v => v.as_i64().is_some_and(|n| n & 2 != 0),
+    }
 }
 
 /// The snapshot for Hyprland's windows and monitors: stacked tiled, then floating, then
@@ -221,7 +233,7 @@ pub fn build(clients: &[Client], monitors: &[Monitor], active: &str) -> Snapshot
                     .find(|m| m.id == c.monitor)
                     .map(|m| m.name.clone())
                     .unwrap_or_default(),
-                fs: fullscreen(&c.fullscreen),
+                fs: really_fullscreen(c),
                 normal: true,
                 ..Default::default()
             }
@@ -331,6 +343,33 @@ pub(crate) mod tests {
        "reserved":[0,0,0,0],"scale":1.25,"transform":0,"focused":true,"dpmsStatus":true,
        "vrr":false,"disabled":false}
     ]"#;
+
+    #[test]
+    fn a_maximized_window_is_not_fullscreen() {
+        let client = |fullscreen: serde_json::Value, mode: Option<i64>| Client {
+            address: "0xb1".into(),
+            workspace: WsRef {
+                id: 1,
+                name: "1".into(),
+            },
+            fullscreen,
+            fullscreen_mode: mode,
+            mapped: true,
+            ..Default::default()
+        };
+        let monitors: Vec<Monitor> = serde_json::from_str(MONITORS).unwrap();
+        let fs = |c: Client| build(&[c], &monitors, "0xb1").windows[0].fs;
+        // Newer Hyprland: mode bits, 1 maximized and 2 fullscreen.
+        assert!(!fs(client(0.into(), None)));
+        assert!(!fs(client(1.into(), None)), "maximized");
+        assert!(fs(client(2.into(), None)));
+        assert!(fs(client(3.into(), None)));
+        // Older Hyprland: a bool, and fullscreenMode 1 for maximized.
+        assert!(fs(client(true.into(), Some(0))));
+        assert!(fs(client(true.into(), None)));
+        assert!(!fs(client(true.into(), Some(1))), "maximized");
+        assert!(!fs(client(false.into(), Some(0))));
+    }
 
     #[test]
     fn focus_asks_in_lua_first_and_only_addresses_go_into_it() {
