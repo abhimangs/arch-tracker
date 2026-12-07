@@ -1941,7 +1941,7 @@ impl Tracker {
                 for it in items {
                     scrub(it.get_mut("subject"), "project");
                     scrub(Some(it), "project");
-                    scrub(Some(it), "cwd");
+                    scrub(Some(it), "folder");
                 }
             }
         }

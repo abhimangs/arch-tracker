@@ -736,12 +736,16 @@ impl Watcher {
                             t.journals.remove(&dir.join(&name));
                         }
                     } else if let Some(id) = meta_id(&name) {
-                        if gone && mask & libc::IN_MOVED_FROM == 0 {
+                        // Deleted or moved away: it is over, unless a file is there again by now
+                        // (put back, or replaced: Claude Code's own rewrites rename a temporary
+                        // file onto the name, which reports MOVED_TO, not MOVED_FROM).
+                        let path = dir.join(&name);
+                        if gone && !path.is_file() {
                             if let Some(t) = self.sessions.get_mut(&pid) {
                                 changed |= t.crew.removed(id, now);
                             }
-                        } else if !gone {
-                            changed |= self.read_agent(pid, &dir.join(&name), id, true, now);
+                        } else {
+                            changed |= self.read_agent(pid, &path, id, true, now);
                         }
                     } else if let Some(id) = transcript_id(&name)
                         && !gone
@@ -1186,6 +1190,19 @@ mod tests {
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(7, sid, cwd), root.clone(), false, 10));
         assert_eq!(w2.crew(7).unwrap().working(), 1);
+        // a3's file is renamed away and another put in its place at once: it still works.
+        let a3 = agents.join("agent-a3.meta.json");
+        std::fs::rename(&a3, agents.join("agent-a3.meta.json.bak")).unwrap();
+        put("a3", r#"{"agentType":"general-purpose","spawnDepth":2}"#);
+        settle();
+        w.events(8);
+        assert_eq!(w.working(), 1);
+        // Then its file is moved out of the folder for good: it is over.
+        std::fs::rename(&a3, base.join("agent-a3.meta.json")).unwrap();
+        settle();
+        assert!(w.events(9));
+        assert_eq!(w.crew(7).unwrap().agents["a3"].end, Some((End::Stopped, 9)));
+        assert_eq!(w.working(), 0);
         // The session ends: its folders are no longer watched.
         assert!(w.forget(7));
         assert!(w.watched().is_empty(), "{:?}", w.watched());

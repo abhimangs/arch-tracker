@@ -211,7 +211,12 @@ fn from_app(originator: &str) -> bool {
 /// A reset time in ms, whether the server gave seconds or ms.
 fn ms(v: &serde_json::Value) -> Option<i64> {
     let n = v.as_i64()?;
-    Some(if n < 100_000_000_000 { n * 1000 } else { n })
+    // Saturating: the server's word for a time is not trusted to be sane.
+    Some(if n < 100_000_000_000 {
+        n.saturating_mul(1000)
+    } else {
+        n
+    })
 }
 
 impl Server {

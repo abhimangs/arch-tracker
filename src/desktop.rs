@@ -243,8 +243,14 @@ fn script_targets(path: &Path) -> Vec<PathBuf> {
     let n = std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
-    let Ok(text) = std::str::from_utf8(&head[..n]) else {
-        return vec![];
+    // A character cut off by the 8 KB read ends the text there; anything else not UTF-8 is not
+    // a script.
+    let text = match std::str::from_utf8(&head[..n]) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return vec![],
     };
     if !text.starts_with("#!") {
         return vec![];

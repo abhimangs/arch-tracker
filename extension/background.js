@@ -59,6 +59,16 @@ function urlLikeTitle(title, url, host) {
   if (/^(https?|file):\/\//i.test(title.trim())) return true;
   const h = bare(host);
   if (h && t.startsWith(h) && /^[/?#]/.test(t.slice(h.length))) return true;
+  // The browser writes a loading tab's host as you read it ("bücher.de/..."), the URL holds it
+  // encoded ("xn--bcher-kva.de"): compared once encoded the same way.
+  const lead = /^([^\s/?#]+)[/?#]/.exec(t);
+  if (h && lead) {
+    try {
+      if (bare(new URL("http://" + lead[1]).host) === h) return true;
+    } catch {
+      // Not a host.
+    }
+  }
   for (const u of new Set([url, decoded(url)])) {
     const b = bare(u);
     if (b && (t.startsWith(b) || (b.startsWith(t) && t.length > h.length))) return true;
