@@ -29,6 +29,8 @@ async fn fetch(url: &str, to: &FsPath, max: u64) -> anyhow::Result<()> {
     let ok = tokio::process::Command::new("curl")
         .args([
             "-fsSL",
+            // Brackets and braces in a URL are characters, not curl's patterns.
+            "--globoff",
             "--proto",
             "=https",
             "--max-time",

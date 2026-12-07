@@ -1950,11 +1950,15 @@
     ["done", "Done", 4, 5, 840],
     ["failed", "Stopped on an error", 5, 8, 1220],
   ];
+  // A URL as a quoted CSS url('...') inside a style attribute: what would end the string (a
+  // quote, a backslash, a line break) is percent-encoded before the HTML escaping, which the
+  // attribute undoes before CSS reads it.
+  const cssUrl = (src) => String(src).replace(/['"\\\n\r\f]/g, (c) => "%" + c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase());
   const petAnim = (src, mood, h) => {
     const [, , row, frames, ms] = PET_MOODS.find((m) => m[0] === mood) || PET_MOODS[0];
     const w = Math.round((h * 192) / 208);
     return (
-      '<span class="pframe" style="width:' + w + "px;height:" + h + "px;--pw:" + w + "px;--pn:" + frames + ";--pms:" + ms + "ms;background-image:url('" + esc(src).replace(/'/g, "%27") + "');background-size:" + 8 * w + "px auto;background-position-y:" + -row * h + 'px" data-frames="' + frames + '"></span>'
+      '<span class="pframe" style="width:' + w + "px;height:" + h + "px;--pw:" + w + "px;--pn:" + frames + ";--pms:" + ms + "ms;background-image:url('" + esc(cssUrl(src)) + "');background-size:" + 8 * w + "px auto;background-position-y:" + -row * h + 'px" data-frames="' + frames + '"></span>'
     );
   };
 

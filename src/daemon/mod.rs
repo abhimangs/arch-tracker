@@ -49,6 +49,21 @@ pub enum Event {
         msg: browser::ExtMsg,
     },
     BrowserGone(u64),
+    /// Terminal windows looked into beside the loop (Tracker::refresh_terminals) that answered
+    /// late: when the look started, and (window id, normalized caption, what runs inside).
+    Terminals {
+        at: i64,
+        results: Vec<(String, String, crate::sources::terminal::TermInfo)>,
+    },
+    /// A late Plasma Browser Integration answer: when the query started, the pid of the browser
+    /// window it was for, and the answer (None: none came).
+    Pbi {
+        at: i64,
+        pid: i64,
+        res: Option<(u32, Vec<browser::pbi::PbiTab>)>,
+    },
+    /// A late running-apps scan (None: it timed out).
+    Running(Option<Vec<(String, String)>>),
 }
 
 /// State shared with the web server.

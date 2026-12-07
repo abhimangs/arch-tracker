@@ -231,19 +231,28 @@ fn codex_turns(conn: &Connection, days: &[DayAgent]) -> Result<Option<Turns>> {
                 continue;
             }
             day_ms += b - a;
-            // Hour by hour from the day's start (a day with a clock change is off by an hour).
-            let mut t = a;
-            while t < b {
-                let h = ((t - ds) / 3_600_000).clamp(0, 23) as usize;
-                let next = (ds + (h as i64 + 1) * 3_600_000).min(b).max(t + 1);
-                out.hours[h] += (next - t) / 1000;
-                t = next;
-            }
+            add_hours(&mut out.hours, ds, a, b);
         }
         out.days.push(day_ms / 1000);
         out.total += day_ms / 1000;
     }
     Ok(Some(out))
+}
+
+/// Adds [a, b) to hours (24 of them), hour by hour from the day's start ds (a day with a clock
+/// change is off by an hour). The 25th hour of a day the clocks go back counts in the last one.
+fn add_hours(hours: &mut [i64], ds: i64, a: i64, b: i64) {
+    let last = hours.len().saturating_sub(1) as i64;
+    let mut t = a;
+    while t < b {
+        let k = (t - ds).div_euclid(3_600_000);
+        // The end of this hour, not of the one it is counted in: past the last, they differ.
+        let next = (ds + (k + 1) * 3_600_000).min(b);
+        if let Some(h) = hours.get_mut(k.clamp(0, last) as usize) {
+            *h += (next - t) / 1000;
+        }
+        t = next;
+    }
 }
 
 pub fn agent_report(
@@ -496,6 +505,19 @@ mod tests {
         assert!(d1 < d1_end);
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_extra_hour_of_a_clock_change_counts_in_the_last_hour() {
+        // A 25-hour day: half an hour in its 24th hour, an hour in its 25th. That last hour once
+        // went on a millisecond at a time and counted nothing.
+        let mut hours = vec![0; 24];
+        add_hours(&mut hours, 0, 23 * 3_600_000 + 1_800_000, 25 * 3_600_000);
+        assert_eq!(hours[23], 1800 + 3600);
+        assert_eq!(hours.iter().sum::<i64>(), 5400);
+        let mut hours = vec![0; 24];
+        add_hours(&mut hours, 0, 90 * 60_000, 150 * 60_000);
+        assert_eq!((hours[1], hours[2]), (1800, 1800));
     }
     use rusqlite::params;
 

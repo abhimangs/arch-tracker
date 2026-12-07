@@ -202,6 +202,8 @@ test("URL-like titles are dropped", async () => {
     ["https://example.org/docs/page", "example.org/docs/page – loading"],
     ["file:///srv/shared/notes/plan.txt", "/srv/shared/notes/plan.txt"],
     ["about:blank", "https://example.net/secret/path"],
+    // An internationalised host: the title shows it as read, the URL encoded.
+    ["https://xn--bcher-kva.example/suche?q=private", "bücher.example/suche?q=private"],
   ];
   for (const [url, title] of cases) {
     assert.equal((await report(tab(url, title))).title, "", `${title} from ${url}`);
@@ -214,6 +216,7 @@ test("real titles that mention the site are kept", async () => {
     ["https://example.com/", "example.com"],
     ["https://news.example.com/item?id=1", "Example News"],
     ["https://docs.example.com/guide", "Guide - docs.example.com"],
+    ["https://example.com/guide", "Node.js/Deno guide"],
   ];
   for (const [url, title] of cases) {
     assert.equal((await report(tab(url, title))).title, title, `${title} from ${url}`);

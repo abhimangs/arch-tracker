@@ -217,17 +217,20 @@ pub struct Status {
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::Sender<Cmd>,
-    wake: Arc<OwnedFd>,
+    /// None when no eventfd could be made: the thread then looks for commands 4 times a second.
+    wake: Option<Arc<OwnedFd>>,
 }
 
 impl Handle {
     pub fn send(&self, cmd: Cmd) {
-        if self.tx.send(cmd).is_ok() {
+        if self.tx.send(cmd).is_ok()
+            && let Some(wake) = &self.wake
+        {
             let one: u64 = 1;
             // SAFETY: writes 8 bytes to an eventfd it owns.
             unsafe {
                 libc::write(
-                    self.wake.as_raw_fd(),
+                    wake.as_raw_fd(),
                     &one as *const u64 as *const libc::c_void,
                     8,
                 )
@@ -319,7 +322,16 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
     let (tx, rx) = mpsc::channel();
     // SAFETY: eventfd returns a new descriptor or -1.
     let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+    let wake = if fd < 0 {
+        tracing::error!(
+            "overlay: no eventfd ({}); commands are looked for 4 times a second",
+            std::io::Error::last_os_error()
+        );
+        None
+    } else {
+        // SAFETY: fd is a new descriptor of our own.
+        Some(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+    };
     let h = Handle {
         tx,
         wake: wake.clone(),
@@ -342,7 +354,7 @@ pub fn spawn(settings: Settings, out: UnboundedSender<Out>) -> Handle {
             let mut faults: Vec<Instant> = Vec::new();
             loop {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rt.run(&rx, wake.as_raw_fd())
+                    rt.run(&rx, wake.as_ref().map_or(-1, |w| w.as_raw_fd()))
                 }));
                 if run.is_ok() {
                     break;
@@ -605,6 +617,28 @@ pub fn env_of(pid: u32, name: &str) -> Option<String> {
         .map(|kv| String::from_utf8_lossy(&kv[want.len()..]).into_owned())
 }
 
+/// The watched folders as the status names them: the usual ones home-abbreviated, those only a
+/// session's own CLAUDE_CONFIG_DIR named counted, not spelled out (the status carries nothing
+/// read from another process's environment).
+fn watching_list<'a>(dirs: impl Iterator<Item = &'a PathBuf>) -> Vec<String> {
+    let usual = session_dirs();
+    let (mut named, mut others) = (vec![], 0);
+    for d in dirs {
+        if usual.contains(d) {
+            named.push(crate::util::abbreviate_home(d));
+        } else {
+            others += 1;
+        }
+    }
+    named.sort();
+    match others {
+        0 => {}
+        1 => named.push("1 folder a session's CLAUDE_CONFIG_DIR names".into()),
+        n => named.push(format!("{n} folders sessions' CLAUDE_CONFIG_DIR name")),
+    }
+    named
+}
+
 /// The pid a session file is named for ("1234.json").
 fn file_pid(name: &str) -> Option<u32> {
     let pid = name.strip_suffix(".json")?;
@@ -792,7 +826,11 @@ impl Runtime {
             for p in &pids {
                 fds.push(pollfd(self.pidfds[p].as_raw_fd()));
             }
-            let timeout = self.timeout();
+            let timeout = match self.timeout() {
+                t if wake >= 0 => t,
+                t if t < 0 => 250,
+                t => t.min(250),
+            };
             // SAFETY: fds is a valid array of pollfd for its length.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
@@ -800,10 +838,12 @@ impl Runtime {
             }
             let ready =
                 |i: usize| fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
-            if ready(0) {
+            if ready(0) || wake < 0 {
                 let mut buf = [0u8; 8];
-                // SAFETY: reads the eventfd counter into an 8-byte buffer.
-                unsafe { libc::read(wake, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                if wake >= 0 {
+                    // SAFETY: reads the eventfd counter into an 8-byte buffer.
+                    unsafe { libc::read(wake, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                }
                 loop {
                     match rx.try_recv() {
                         Ok(cmd) => self.command(cmd),
@@ -1150,12 +1190,7 @@ impl Runtime {
             return;
         }
         self.dirs.insert(wd, dir.clone());
-        self.status.watching = self
-            .dirs
-            .values()
-            .map(|d| crate::util::abbreviate_home(d))
-            .collect();
-        self.status.watching.sort();
+        self.status.watching = watching_list(self.dirs.values());
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 if let Some(name) = e.file_name().to_str()
@@ -1170,8 +1205,13 @@ impl Runtime {
     fn dir_events(&mut self) {
         let Some(ino) = &self.inotify else { return };
         let mut changed: Vec<(PathBuf, bool)> = vec![];
+        let mut lost = false;
         for (wd, mask, name) in read_inotify(ino.as_raw_fd()) {
-            if mask & libc::IN_IGNORED != 0 {
+            if mask & libc::IN_Q_OVERFLOW != 0 {
+                // Events were lost: every session file is read again (one that went is ended
+                // by its process's pidfd, or read as gone below).
+                lost = true;
+            } else if mask & libc::IN_IGNORED != 0 {
                 // The folder itself went away: watch it again if it comes back.
                 self.dirs.remove(&wd);
             } else if let Some(dir) = self.dirs.get(&wd)
@@ -1181,6 +1221,21 @@ impl Runtime {
                 let p = dir.join(&name);
                 changed.retain(|(q, _)| *q != p);
                 changed.push((p, gone));
+            }
+        }
+        if lost {
+            let dirs: Vec<PathBuf> = self.dirs.values().cloned().collect();
+            for dir in dirs {
+                for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if e.file_name()
+                        .to_str()
+                        .is_some_and(|n| file_pid(n).is_some())
+                        && !changed.iter().any(|(q, _)| *q == p)
+                    {
+                        changed.push((p, false));
+                    }
+                }
             }
         }
         for (path, gone) in changed {
@@ -2101,6 +2156,28 @@ mod tests {
         assert_eq!(rt.codex_procs, codex);
         assert!(rt.frozen);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_names_no_folder_a_sessions_environment_gave() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-watching-{}", std::process::id()));
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let own = [
+            PathBuf::from("/srv/a/sessions"),
+            PathBuf::from("/srv/b/sessions"),
+        ];
+        let usual = dir.join("sessions");
+        assert_eq!(
+            watching_list([&usual, &own[0], &own[1]].into_iter()),
+            vec![
+                crate::util::abbreviate_home(&usual),
+                "2 folders sessions' CLAUDE_CONFIG_DIR name".to_string()
+            ]
+        );
+        assert_eq!(
+            watching_list([&own[0]].into_iter()),
+            vec!["1 folder a session's CLAUDE_CONFIG_DIR names".to_string()]
+        );
     }
 
     #[test]

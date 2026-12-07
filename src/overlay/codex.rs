@@ -211,7 +211,12 @@ fn from_app(originator: &str) -> bool {
 /// A reset time in ms, whether the server gave seconds or ms.
 fn ms(v: &serde_json::Value) -> Option<i64> {
     let n = v.as_i64()?;
-    Some(if n < 100_000_000_000 { n * 1000 } else { n })
+    // Saturating: the server's word for a time is not trusted to be sane.
+    Some(if n < 100_000_000_000 {
+        n.saturating_mul(1000)
+    } else {
+        n
+    })
 }
 
 impl Server {
@@ -278,6 +283,14 @@ impl Server {
         self.listing.clear();
         let id = self.request("thread/loaded/list", serde_json::json!({}));
         self.list_ids = vec![id];
+    }
+
+    /// A conversation the server just said is open: a list on its way, asked for before, may
+    /// not name it, and must not drop it.
+    fn heard_of(&mut self, id: &str) {
+        if !self.listing.iter().any(|l| l == id) {
+            self.listing.push(id.to_string());
+        }
     }
 
     fn send(&mut self, v: serde_json::Value) {
@@ -499,11 +512,20 @@ impl Server {
         }
         let p = &v["params"];
         match v["method"].as_str().unwrap_or("") {
-            "thread/started" => self.thread(&p["thread"]),
+            "thread/started" => {
+                // Started while a list is on its way: its pages may not name it, and it is open.
+                if let Some(id) = p["thread"]["id"].as_str() {
+                    self.heard_of(id);
+                }
+                self.thread(&p["thread"])
+            }
             "thread/status/changed" => {
                 let Some(id) = p["threadId"].as_str() else {
                     return false;
                 };
+                if status_of(&p["status"]).is_some() {
+                    self.heard_of(id);
+                }
                 match (status_of(&p["status"]), self.threads.get_mut(id)) {
                     (Some(st), Some(t)) => {
                         let was = t.status;

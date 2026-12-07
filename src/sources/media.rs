@@ -164,12 +164,13 @@ async fn read_players(conn: &Connection) -> Vec<Player> {
 fn dedupe(players: Vec<Player>) -> Vec<Player> {
     let bridged: Vec<u32> = players
         .iter()
-        .filter(|p| p.is_browser_bridge())
+        .filter(|p| p.is_browser_bridge() && p.pid != 0)
         .map(|p| p.pid)
         .collect();
+    // (A pid of 0 is one that couldn't be found: it ties no player to a bridge.)
     players
         .into_iter()
-        .filter(|p| p.is_browser_bridge() || !bridged.contains(&p.pid))
+        .filter(|p| p.is_browser_bridge() || p.pid == 0 || !bridged.contains(&p.pid))
         .collect()
 }
 
@@ -251,6 +252,12 @@ mod tests {
                 "org.mpris.MediaPlayer2.strawberry"
             ]
         );
+        // Unknown pids tie nothing together.
+        let out = dedupe(vec![
+            p("org.mpris.MediaPlayer2.plasma-browser-integration", 0),
+            p("org.mpris.MediaPlayer2.mpv", 0),
+        ]);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

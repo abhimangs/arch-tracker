@@ -160,10 +160,12 @@ pub async fn open_dashboard(conn: &Connection, web: &Web, route: &str, token: Op
     if let Err(e) = portal {
         tracing::info!("portal OpenURI failed ({e}); using systemd-run xdg-open");
         let mut cmd = tokio::process::Command::new("systemd-run");
-        cmd.args(["--user", "--collect", "--quiet", "--", "xdg-open", &url]);
+        cmd.args(["--user", "--collect", "--quiet"]);
+        // The unit gets the user manager's environment, not ours: the token goes in by hand.
         if let Some(t) = token {
-            cmd.env("XDG_ACTIVATION_TOKEN", t);
+            cmd.arg(format!("--setenv=XDG_ACTIVATION_TOKEN={t}"));
         }
+        cmd.args(["--", "xdg-open", &url]);
         match cmd.status().await {
             Ok(s) if s.success() => {}
             other => tracing::warn!("could not open the dashboard: {other:?}"),
@@ -708,6 +710,8 @@ pub struct Tray {
     st: Arc<State>,
     name: String,
     enabled: AtomicBool,
+    /// Told when the icon is turned on or off, so the minute timer runs only while it shows.
+    switched: tokio::sync::Notify,
 }
 
 impl Tray {
@@ -733,6 +737,7 @@ impl Tray {
             st,
             name: format!("org.kde.StatusNotifierItem-{}-1", std::process::id()),
             enabled: AtomicBool::new(false),
+            switched: tokio::sync::Notify::new(),
         });
         tokio::spawn(watch(tray.clone()));
         tray
@@ -754,6 +759,7 @@ impl Tray {
         if self.enabled.swap(on, Ordering::SeqCst) == on {
             return;
         }
+        self.switched.notify_one();
         if on {
             if let Err(e) = self.show().await {
                 tracing::warn!("tray icon unavailable: {e:#}");
@@ -823,7 +829,10 @@ async fn watch(tray: Arc<Tray>) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut n: u64 = 0;
     loop {
+        let on = tray.enabled.load(Ordering::SeqCst);
         tokio::select! {
+            // Turned on or off: the next tick a minute from now, or none while it is off.
+            _ = tray.switched.notified() => tick.reset(),
             Some(sig) = owners.next() => {
                 let back = sig.args().map(|a| a.new_owner().is_some()).unwrap_or(false);
                 if back
@@ -833,13 +842,11 @@ async fn watch(tray: Arc<Tray>) {
                     tracing::warn!("tray: re-registering failed: {e:#}");
                 }
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if on => {
                 tracing::trace!("tray: tick");
                 n += 1;
-                if tray.enabled.load(Ordering::SeqCst) {
-                    // Pause changes show within a minute; the tooltip's total every five.
-                    refresh(&tray.st, n.is_multiple_of(5)).await;
-                }
+                // Pause changes show within a minute; the tooltip's total every five.
+                refresh(&tray.st, n.is_multiple_of(5)).await;
             }
         }
     }

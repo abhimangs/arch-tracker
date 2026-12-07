@@ -948,8 +948,11 @@ async fn api_settings_put(
             "dashboard.port",
         );
     }
+    // The CSS goes in only once the settings are saved: a failed save changes nothing.
+    let css_path = config::custom_css_path();
+    let css_tmp = css_path.with_extension("css.tmp");
     if let Some(css) = &body.custom_css
-        && let Err(e) = std::fs::write(config::custom_css_path(), css)
+        && let Err(e) = std::fs::write(&css_tmp, css)
     {
         return err_field(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -958,9 +961,20 @@ async fn api_settings_put(
         );
     }
     if let Err(e) = cfg.save() {
+        let _ = std::fs::remove_file(&css_tmp);
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Could not save settings: {e:#}"),
+        );
+    }
+    if body.custom_css.is_some()
+        && let Err(e) = std::fs::rename(&css_tmp, &css_path)
+    {
+        let _ = std::fs::remove_file(&css_tmp);
+        return err_field(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save custom.css: {e}"),
+            "custom_css",
         );
     }
     let mut redirect = None;

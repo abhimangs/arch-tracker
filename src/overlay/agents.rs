@@ -13,7 +13,7 @@
 
 use super::sessions::Record;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
@@ -736,12 +736,16 @@ impl Watcher {
                             t.journals.remove(&dir.join(&name));
                         }
                     } else if let Some(id) = meta_id(&name) {
-                        if gone && mask & libc::IN_MOVED_FROM == 0 {
+                        // Deleted or moved away: it is over, unless a file is there again by now
+                        // (put back, or replaced: Claude Code's own rewrites rename a temporary
+                        // file onto the name, which reports MOVED_TO, not MOVED_FROM).
+                        let path = dir.join(&name);
+                        if gone && !path.is_file() {
                             if let Some(t) = self.sessions.get_mut(&pid) {
                                 changed |= t.crew.removed(id, now);
                             }
-                        } else if !gone {
-                            changed |= self.read_agent(pid, &dir.join(&name), id, true, now);
+                        } else {
+                            changed |= self.read_agent(pid, &path, id, true, now);
                         }
                     } else if let Some(id) = transcript_id(&name)
                         && !gone
@@ -779,14 +783,38 @@ impl Watcher {
             })
             .collect();
         let mut changed = false;
+        // Agents are read only from watched folders: one whose file is in none of its session's
+        // (all read whole) went while the events were lost.
+        let mut seen: HashMap<u32, Option<HashSet<String>>> = HashMap::new();
         for (dir, pid) in dirs {
-            if let Ok(rd) = std::fs::read_dir(&dir) {
-                changed |= self.read_journal_of(pid, &dir.join(JOURNAL), now);
-                for e in rd.flatten() {
-                    if let Some(id) = e.file_name().to_str().and_then(meta_id) {
-                        changed |= self.read_agent(pid, &e.path(), id, false, now);
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                seen.insert(pid, None);
+                continue;
+            };
+            changed |= self.read_journal_of(pid, &dir.join(JOURNAL), now);
+            for e in rd.flatten() {
+                if let Some(id) = e.file_name().to_str().and_then(meta_id) {
+                    if let Some(ids) = seen.entry(pid).or_insert_with(|| Some(HashSet::new())) {
+                        ids.insert(id.to_string());
                     }
+                    changed |= self.read_agent(pid, &e.path(), id, false, now);
                 }
+            }
+            seen.entry(pid).or_insert_with(|| Some(HashSet::new()));
+        }
+        for (pid, ids) in seen {
+            let (Some(ids), Some(t)) = (ids, self.sessions.get_mut(&pid)) else {
+                continue;
+            };
+            let went: Vec<String> = t
+                .crew
+                .agents
+                .values()
+                .filter(|a| a.end.is_none() && !ids.contains(&a.id))
+                .map(|a| a.id.clone())
+                .collect();
+            for id in went {
+                changed |= t.crew.removed(&id, now);
             }
         }
         changed
@@ -1186,6 +1214,19 @@ mod tests {
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(7, sid, cwd), root.clone(), false, 10));
         assert_eq!(w2.crew(7).unwrap().working(), 1);
+        // a3's file is renamed away and another put in its place at once: it still works.
+        let a3 = agents.join("agent-a3.meta.json");
+        std::fs::rename(&a3, agents.join("agent-a3.meta.json.bak")).unwrap();
+        put("a3", r#"{"agentType":"general-purpose","spawnDepth":2}"#);
+        settle();
+        w.events(8);
+        assert_eq!(w.working(), 1);
+        // Then its file is moved out of the folder for good: it is over.
+        std::fs::rename(&a3, base.join("agent-a3.meta.json")).unwrap();
+        settle();
+        assert!(w.events(9));
+        assert_eq!(w.crew(7).unwrap().agents["a3"].end, Some((End::Stopped, 9)));
+        assert_eq!(w.working(), 0);
         // The session ends: its folders are no longer watched.
         assert!(w.forget(7));
         assert!(w.watched().is_empty(), "{:?}", w.watched());
@@ -1230,6 +1271,36 @@ mod tests {
         let mut w2 = Watcher::new();
         assert!(w2.track(&rec(9, new, cwd), root.clone(), false, 30));
         assert_eq!(w2.crew(9).unwrap().working(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_agent_whose_file_went_while_events_were_lost_ends() {
+        let base = std::env::temp_dir().join(format!("at-agents-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("projects");
+        let cwd = "/work/lost";
+        let project = root.join(project_key(cwd));
+        let sid = "55555555-eeee";
+        let agents = project.join(sid).join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(project.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+        for id in ["a1", "a2"] {
+            std::fs::write(
+                agents.join(format!("agent-{id}.meta.json")),
+                r#"{"agentType":"x"}"#,
+            )
+            .unwrap();
+        }
+        let mut w = Watcher::new();
+        assert!(w.track(&rec(6, sid, cwd), root.clone(), false, 10));
+        assert_eq!(w.crew(6).unwrap().working(), 2);
+        // a2's file goes, and the queue overflowed: the folder is read again.
+        std::fs::remove_file(agents.join("agent-a2.meta.json")).unwrap();
+        assert!(w.rescan(50));
+        let crew = w.crew(6).unwrap();
+        assert_eq!(crew.working(), 1);
+        assert!(crew.agents["a2"].end.is_some());
         let _ = std::fs::remove_dir_all(&base);
     }
 

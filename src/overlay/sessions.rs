@@ -90,7 +90,8 @@ pub struct Record {
 #[derive(Debug, Clone, Serialize)]
 pub struct Session {
     pub pid: u32,
-    /// The folder Claude runs in (for the label).
+    /// The folder Claude runs in (for the label). Sent out only as "folder", home-abbreviated.
+    #[serde(rename = "folder", serialize_with = "home_folder")]
     pub cwd: String,
     pub state: State,
     pub need: Option<Need>,
@@ -119,6 +120,14 @@ pub struct Session {
     resumable: Option<(i64, Option<i64>)>,
     /// When the usage limit it waits for resets (ms).
     pub limit_until: Option<i64>,
+}
+
+/// A session's folder as the status shows it: "~/code/x", never the full home path.
+fn home_folder<S: serde::Serializer>(cwd: &str, s: S) -> Result<S::Ok, S::Error> {
+    if cwd.is_empty() {
+        return s.serialize_str("");
+    }
+    s.serialize_str(&crate::util::abbreviate_home(std::path::Path::new(cwd)))
 }
 
 impl Session {
@@ -474,6 +483,27 @@ mod tests {
     fn state(t: &Table, pid: u32) -> (State, Option<Need>) {
         let s = &t.sessions[&pid];
         (s.state, s.need)
+    }
+
+    #[test]
+    fn the_status_names_a_sessions_folder_from_home_only() {
+        let mut t = Table::default();
+        let cwd = crate::util::home().join("code/demo");
+        t.apply(
+            &Record {
+                cwd: cwd.to_string_lossy().into_owned(),
+                ..rec(7, "idle", None)
+            },
+            0,
+        );
+        let v = serde_json::to_value(&t.sessions[&7]).unwrap();
+        assert_eq!(v["folder"], "~/code/demo");
+        assert!(v.get("cwd").is_none());
+        assert_eq!(
+            t.sessions[&7].cwd,
+            cwd.to_string_lossy(),
+            "kept whole inside"
+        );
     }
 
     #[test]

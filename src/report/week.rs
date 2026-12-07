@@ -130,7 +130,11 @@ pub fn week(
     let n = {
         let (_, a, _) = parse_date(&start)?;
         let (_, b, _) = parse_date(&last)?;
-        ((b - a) as f64 / 86_400_000.0).round() as i64
+        // A week still to come: compared with the whole week before it.
+        match ((b - a) as f64 / 86_400_000.0).round() as i64 {
+            n if n < 0 => 6,
+            n => n,
+        }
     };
     let prev_from = add_days(&start, -7)?;
     let prev_to = add_days(&prev_from, n)?;
@@ -233,6 +237,9 @@ mod tests {
         let done = week(&st.conn, &cfg, "2026-11-20", "2026-11-26", Cache::ReadOnly).unwrap();
         assert!(!done.partial);
         assert_eq!((done.this.days.len(), done.prev.days.len()), (7, 7));
+        // A week still to come: nothing yet, and the whole week before it.
+        let ahead = week(&st.conn, &cfg, "2026-12-10", "2026-11-26", Cache::ReadOnly).unwrap();
+        assert_eq!((ahead.this.days.len(), ahead.prev.days.len()), (0, 7));
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

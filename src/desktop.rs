@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -22,6 +22,8 @@ pub struct Entry {
 pub struct DesktopIndex {
     by_id: HashMap<String, Arc<Entry>>,
     by_wmclass: HashMap<String, Arc<Entry>>,
+    /// by_exe's answers (each reads every entry's program and launcher script), by executable.
+    exe_cache: Mutex<HashMap<PathBuf, Option<Arc<Entry>>>>,
 }
 
 /// Folders below applications/ that are searched (vendor subfolders nest one or two deep).
@@ -117,12 +119,29 @@ impl DesktopIndex {
     /// (/usr/bin/brave-origin-beta links to a script next to /opt/brave.com/brave-origin-beta/brave).
     /// Web browsers win when several match; installed web apps (which start the browser
     /// binary themselves) never do.
-    pub fn by_exe(&self, exe: &Path) -> Option<&Entry> {
+    pub fn by_exe(&self, exe: &Path) -> Option<Arc<Entry>> {
+        if let Ok(cache) = self.exe_cache.lock()
+            && let Some(e) = cache.get(exe)
+        {
+            return e.clone();
+        }
+        let found = self.find_exe(exe);
+        if let Ok(mut cache) = self.exe_cache.lock() {
+            // Programs come and go (each pid's exe is asked once at most): keep it small.
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(exe.to_path_buf(), found.clone());
+        }
+        found
+    }
+
+    fn find_exe(&self, exe: &Path) -> Option<Arc<Entry>> {
         let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
         let dir = exe.parent()?;
         // In a shared folder (/usr/bin) only the same file says anything.
         let shared = dir.ends_with("bin") || dir.ends_with("sbin");
-        let mut best: Option<(u8, &Entry)> = None;
+        let mut best: Option<(u8, &Arc<Entry>)> = None;
         for e in self.by_id.values() {
             if is_web_app(&e.id, &e.wm_class) {
                 continue;
@@ -145,7 +164,7 @@ impl DesktopIndex {
                 best = Some((score, e));
             }
         }
-        best.map(|(_, e)| e)
+        best.map(|(_, e)| e.clone())
     }
 
     /// (app key, display name) for a window.
@@ -224,8 +243,14 @@ fn script_targets(path: &Path) -> Vec<PathBuf> {
     let n = std::fs::File::open(path)
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
-    let Ok(text) = std::str::from_utf8(&head[..n]) else {
-        return vec![];
+    // A character cut off by the 8 KB read ends the text there; anything else not UTF-8 is not
+    // a script.
+    let text = match std::str::from_utf8(&head[..n]) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return vec![],
     };
     if !text.starts_with("#!") {
         return vec![];
@@ -494,12 +519,12 @@ mod tests {
             idx.by_id.insert(e.id.to_lowercase(), Arc::new(e));
         }
         assert_eq!(
-            idx.by_exe(&opt.join("engine")).map(|e| e.id.as_str()),
-            Some("browser-x")
+            idx.by_exe(&opt.join("engine")).map(|e| e.id.clone()),
+            Some("browser-x".to_string())
         );
         assert_eq!(
-            idx.by_exe(&bin.join("tool")).map(|e| e.id.as_str()),
-            Some("tool")
+            idx.by_exe(&bin.join("tool")).map(|e| e.id.clone()),
+            Some("tool".to_string())
         );
         std::fs::write(bin.join("other"), "").unwrap();
         assert!(
@@ -519,8 +544,8 @@ mod tests {
         let y = entry("browser-y", &p(&script), true);
         idx.by_id.insert("browser-y".into(), Arc::new(y));
         assert_eq!(
-            idx.by_exe(&opt_y.join("engine")).map(|e| e.id.as_str()),
-            Some("browser-y")
+            idx.by_exe(&opt_y.join("engine")).map(|e| e.id.clone()),
+            Some("browser-y".to_string())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
