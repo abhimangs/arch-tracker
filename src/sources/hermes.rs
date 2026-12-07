@@ -58,6 +58,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Their databases as last read: unchanged, a pass costs a few stat calls.
         let mut seen: Option<Vec<String>> = None;
+        let mut after_pause = AfterPause::default();
         loop {
             tick.tick().await;
             let Ok((cfg, paused)) = shared.lock().map(|s| {
@@ -68,7 +69,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             }) else {
                 continue;
             };
-            if !cfg.agents.hermes_cost || paused {
+            if !cfg.agents.hermes_cost || !after_pause.ready(paused, crate::util::now_ms(), &cfg) {
                 continue;
             }
             let dbs = databases(&home());
@@ -108,6 +109,33 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             }
         }
     });
+}
+
+/// Whether a reader may go on: never while paused, and not right after a pause either. The
+/// pause reaches the database only with the tracker's next write, and until then use from its
+/// last moments would not be told apart from use after it.
+#[derive(Default)]
+pub(crate) struct AfterPause {
+    paused: bool,
+    resumed_at: Option<i64>,
+}
+
+impl AfterPause {
+    pub(crate) fn ready(&mut self, paused: bool, now: i64, cfg: &crate::config::Config) -> bool {
+        if paused {
+            self.paused = true;
+            self.resumed_at = None;
+            return false;
+        }
+        if std::mem::take(&mut self.paused) {
+            self.resumed_at = Some(now);
+        }
+        let g = &cfg.general;
+        let settle = (g.flush_interval_secs + g.sample_interval_secs + 5) as i64 * 1000;
+        !self
+            .resumed_at
+            .is_some_and(|t| (0..settle).contains(&(now - t)))
+    }
 }
 
 /// One session's use of one model, as stored.
@@ -366,6 +394,21 @@ fn read(path: &Path, projects: &mut Projects) -> Result<Vec<Usage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readers_wait_until_a_pause_is_written() {
+        let cfg = crate::config::Config::default();
+        let settle =
+            (cfg.general.flush_interval_secs + cfg.general.sample_interval_secs + 5) as i64 * 1000;
+        let mut a = AfterPause::default();
+        assert!(a.ready(false, 1_000, &cfg), "never paused");
+        assert!(!a.ready(true, 2_000, &cfg), "paused");
+        // Resumed: the pause is not in the database before the tracker's next write.
+        assert!(!a.ready(false, 3_000, &cfg));
+        assert!(!a.ready(false, 3_000 + settle - 1, &cfg));
+        assert!(a.ready(false, 3_000 + settle, &cfg));
+        assert!(a.ready(false, 3_000 + 10 * settle, &cfg));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("at-hermes-{name}-{}", std::process::id()));

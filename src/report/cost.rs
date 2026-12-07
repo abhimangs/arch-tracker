@@ -147,7 +147,13 @@ fn base_name(model: &str) -> String {
     let m = m.rsplit('/').next().unwrap_or(&m);
     let m = m.find("claude-").map(|i| &m[i..]).unwrap_or(m);
     let m = m.split(['@', ':']).next().unwrap_or(m);
-    m.to_string()
+    // Routers write Claude's versions with dots ("anthropic/claude-sonnet-4.5"), Anthropic with
+    // dashes: priced and named alike.
+    if m.starts_with("claude-") {
+        m.replace('.', "-")
+    } else {
+        m.to_string()
+    }
 }
 
 fn matches(model: &str, name: &str) -> bool {
@@ -456,11 +462,15 @@ pub fn earlier(conn: &Connection, cfg: &Config, paths: &[PathBuf]) -> Result<Opt
             .and_then(|d| d.get(..10))
             .unwrap_or("")
             .to_string(),
-        until: parse_date(&first_day)
-            .ok()
-            .and_then(|(d, _, _)| d.yesterday().ok())
-            .map(|d| d.to_string())
-            .unwrap_or_default(),
+        // No transcript at all (none read yet, or all removed): everything so far is earlier.
+        until: match first {
+            Some(_) => parse_date(&first_day)
+                .ok()
+                .and_then(|(d, _, _)| d.yesterday().ok())
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+            None => crate::util::local_date(crate::util::now_ms()),
+        },
         ..Default::default()
     };
     for (model, m) in &stats.model_usage {
@@ -1533,6 +1543,12 @@ mod tests {
         assert!(near(e.cost, 1.0), "{}", e.cost);
         assert_eq!(e.tokens, 4_000_000);
         assert_eq!(e.models[0].name, "Sonnet 4.6");
+        // No transcript read yet: all of it is earlier, up to today (not to the year 9999).
+        conn.execute("DELETE FROM claude_usage", []).unwrap();
+        let e = earlier(&conn, &Config::default(), &[dir.join("stats-cache.json")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.until, crate::util::local_date(crate::util::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1545,6 +1561,15 @@ mod tests {
             model_label("us.anthropic.claude-haiku-4-5-20251001-v1:0"),
             "Haiku 4.5"
         );
+        // A router's name for it (Hermes, opencode through OpenRouter).
+        assert_eq!(model_label("anthropic/claude-sonnet-4.5"), "Sonnet 4.5");
+        let own = BTreeMap::new();
+        assert_eq!(
+            price_for("anthropic/claude-sonnet-4.5", &own),
+            price_for("claude-sonnet-4-5", &own)
+        );
+        assert!(price_for("anthropic/claude-opus-4.1", &own).is_some());
+        assert_eq!(base_name("openai/gpt-5.6-sol"), "gpt-5.6-sol");
     }
 
     #[test]

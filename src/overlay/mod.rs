@@ -1212,8 +1212,10 @@ impl Runtime {
                 // by its process's pidfd, or read as gone below).
                 lost = true;
             } else if mask & libc::IN_IGNORED != 0 {
-                // The folder itself went away: watch it again if it comes back.
+                // The folder itself went away: watch it again if it comes back (and the status
+                // no longer names it).
                 self.dirs.remove(&wd);
+                self.status.watching = watching_list(self.dirs.values());
             } else if let Some(dir) = self.dirs.get(&wd)
                 && file_pid(&name).is_some()
             {
@@ -2478,7 +2480,9 @@ mod tests {
 
     #[test]
     fn a_codex_turn_that_finishes_in_front_celebrates_then_sleeps() {
-        let dir = std::env::temp_dir().join(format!("at-overlay-codex-{}", std::process::id()));
+        // Its own folder: another test's (removed when it ends) would pull it from under the process.
+        let dir =
+            std::env::temp_dir().join(format!("at-overlay-codex-front-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();

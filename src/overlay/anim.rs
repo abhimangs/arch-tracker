@@ -566,7 +566,10 @@ impl Anim {
             }
             let whole = self.iters.floor();
             let frac = self.iters - whole;
-            let (p, iter) = if frac == 0.0 {
+            // An iteration count of 0 never runs: it holds the start (and 0 - 1 would overflow).
+            let (p, iter) = if self.iters <= 0.0 {
+                (0.0, 0)
+            } else if frac == 0.0 {
                 (1.0, whole as u64 - 1)
             } else {
                 (frac, whole as u64)
@@ -2473,6 +2476,11 @@ mod tests {
             ..Anim::default()
         };
         assert_eq!(g.progress(5.0), None);
+        // "animation: x 1s 0 forwards": it never runs, and holds its start.
+        let z = shorthand("x 1s 0 forwards");
+        assert_eq!(z.iters, 0.0);
+        assert_eq!(z.progress(0.0), Some(0.0));
+        assert_eq!(z.progress(5.0), Some(0.0));
     }
 
     #[test]

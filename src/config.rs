@@ -1064,6 +1064,26 @@ impl Config {
         ag.busy_child_cpu_percent =
             finite_or(ag.busy_child_cpu_percent, d.busy_child_cpu_percent).clamp(0.1, 1600.0);
         ag.busy_write_bytes = ag.busy_write_bytes.min(10_000_000);
+        // A plan that doesn't exist compares with nothing, and a price that can't be one prices
+        // nothing: both are left out, or the dashboard could not save Settings at all.
+        ag.plans
+            .retain(|agent, plan| PLANS.iter().any(|(a, id, _, _)| a == agent && id == plan));
+        let price_ok = |v: f64| v.is_finite() && (0.0..=10_000.0).contains(&v);
+        ag.prices.retain(|model, p| {
+            !model.trim().is_empty()
+                && price_ok(p.input)
+                && price_ok(p.output)
+                && p.cache_read.is_none_or(price_ok)
+        });
+        let ov = &mut self.overlay;
+        ov.size = ov.size.clamp(24, 256);
+        ov.fps = ov.fps.clamp(5, 60);
+        if !matches!(ov.layout.as_str(), "single" | "stack") {
+            ov.layout = Overlay::default().layout;
+        }
+        if !matches!(ov.labels.as_str(), "hover" | "always" | "never") {
+            ov.labels = Overlay::default().labels;
+        }
         // A picture that doesn't exist (a typo, one gone in an update) plays the usual one.
         let mut fallback = Pictures::default();
         for ((_, v), (_, d)) in self
@@ -1452,10 +1472,23 @@ impl Config {
                 if to.contains('=') {
                     return Err(invalid("projects.aliases", "The new name can't contain =."));
                 }
-                // Replaces the project's old alias line, if it had one.
-                self.projects
-                    .aliases
-                    .retain(|line| !matches!(line.split_once('='), Some((from, _)) if from.trim() == project));
+                // A project's key is its shown name, lowercased: for a project already renamed,
+                // the name an earlier line gave it. Those lines give the new name now (the first
+                // matching line wins, so a line added after them would never apply).
+                let key = project.to_lowercase();
+                for line in &mut self.projects.aliases {
+                    if let Some((from, old)) = line.split_once('=')
+                        && old.trim().to_lowercase() == key
+                    {
+                        *line = format!("{}={to}", from.trim());
+                    }
+                }
+                // Replaces the project's old alias line, if it had one (names match without
+                // case, as they do when a report applies them).
+                self.projects.aliases.retain(|line| {
+                    !matches!(line.split_once('='), Some((from, _))
+                        if from.trim() == project || from.trim().eq_ignore_ascii_case(&project))
+                });
                 self.projects.aliases.push(format!("{project}={to}"));
             }
             Rule::NotProject { project } => {
@@ -1665,6 +1698,24 @@ mod tests {
         assert_eq!(cfg.validate(), Ok(()));
         assert_eq!(cfg.insights.session_gap_secs, 5);
         assert_eq!(cfg.visibility.min_fraction, 0.05);
+        // Keys only the Claude and agent pages edit: a bad one must not block Settings.
+        let cfg: Config = toml::from_str(
+            "[overlay]\nsize = 0\nfps = 120\nlayout = \"grid\"\nlabels = \"Hover\"\n\
+             [agents.plans]\nclaude = \"max-20\"\ncodex = \"plus\"\n\
+             [agents.prices.\"x-model\"]\ninput = nan\noutput = 1.0\n\
+             [agents.prices.\"y-model\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg = cfg.sanitized();
+        assert_eq!(cfg.validate(), Ok(()));
+        assert_eq!((cfg.overlay.size, cfg.overlay.fps), (24, 60));
+        assert_eq!(
+            (cfg.overlay.layout.as_str(), cfg.overlay.labels.as_str()),
+            ("single", "hover")
+        );
+        assert_eq!(cfg.agents.plans.len(), 1);
+        assert_eq!(cfg.agents.prices.keys().collect::<Vec<_>>(), ["y-model"]);
     }
 
     #[test]
