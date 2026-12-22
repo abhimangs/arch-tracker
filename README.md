@@ -420,7 +420,8 @@ everything in one process, over one to three minutes each:
 | The list open, every dashboard page loading a year | | | 16 MB |
 | One Clawd per session | 0.006 % | 0.09 % | 17 MB |
 
-Memory is the highest it reached for a moment (8 sessions open; with 15 it was up to 19 MB).
+Memory is the highest it reached for a moment. With 16 sessions open the list took up to 19 MB and
+0.0083 %, and one Clawd per session 0.0072 %.
 Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
 systemd unit caps it at 64 MB. Short bursts of CPU go higher: the first seconds
 after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
