@@ -46,6 +46,7 @@ post_remove() {
 arch-tracker removed. Per-user leftovers, if you want them gone:
   systemctl --user disable arch-tracker   (systemd only)
   ~/.local/share/arch-tracker and ~/.config/arch-tracker (your data and settings)
+  ~/.cache/arch-tracker (unpacked Codex pets, the pet gallery's list)
   NativeMessagingHosts/dev.archtracker.native.json in each browser's profile folder
 EOF
 }

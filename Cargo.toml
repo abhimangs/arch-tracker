@@ -47,7 +47,7 @@ png = { version = "0.18.1", default-features = false }
 [profile.release]
 lto = "fat"
 codegen-units = 1
-opt-level = 2
+opt-level = "s"
 strip = true
 
 # The libraries for size: their code is most of the daemon's memory, and none of its time. Not

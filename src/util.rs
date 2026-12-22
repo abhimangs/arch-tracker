@@ -29,19 +29,87 @@ pub fn trim_heap() {
 /// again at once).
 pub fn trim_memory() {
     trim_heap();
-    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
-    for (from, len) in clean_code(&maps) {
+    // Which mappings may be dropped is found once (smaps takes the kernel a while); each time, only
+    // those that are still there just as they were.
+    static CLEAN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let clean = CLEAN.get_or_init(|| {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+        (programs_only(clean_code(&smaps)).iter())
+            .map(|l| l.trim_end_matches(" (deleted)").to_string())
+            .collect()
+    });
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let still = maps.lines().filter(|l| {
+        // (An upgrade replaced the file: it is still the one that runs.)
+        let l = l.trim_end_matches(" (deleted)");
+        clean.iter().any(|c| c == l)
+    });
+    for (from, len) in still.filter_map(range_of) {
         // SAFETY: a file's pages in a private, read-only mapping that has none of our own
         // (nothing written, no relocations): dropped, they are read from the file again.
         unsafe { libc::madvise(from as *mut libc::c_void, len, libc::MADV_DONTNEED) };
     }
 }
 
-/// The mappings of a process's smaps that only show a file as it is: read-only, private, and
-/// without a page of the process's own.
-fn clean_code(smaps: &str) -> Vec<(usize, usize)> {
+/// Gives memory back once more than MUCH is in use. If that didn't get it below, only after it
+/// grew again: what the program needs comes back at once, and dropping it over and over is work.
+pub fn keep_small() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    const MUCH: u64 = 15 << 20;
+    // Whatever it needs, more than this goes again and again, but only so often.
+    const TOO_MUCH: u64 = 35 << 19;
+    const TOO_MUCH_EVERY: Duration = Duration::from_secs(3);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static LEFT: AtomicU64 = AtomicU64::new(0);
+    static DROPPED: AtomicBool = AtomicBool::new(false);
+    let Some(b) = process_rss() else { return };
+    if DROPPED.swap(false, Relaxed) {
+        // What came back since is what it needs.
+        LEFT.store(b, Relaxed);
+        return;
+    }
+    let left = LEFT.fetch_min(b, Relaxed).min(b);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let again = b > TOO_MUCH && last.is_none_or(|t| t.elapsed() > TOO_MUCH_EVERY);
+    if again || b > MUCH.max(left + (2 << 20)) {
+        trim_memory();
+        *last = Some(std::time::Instant::now());
+        DROPPED.store(true, Relaxed);
+    }
+}
+
+/// Gives memory back if more than this is in use.
+pub fn make_room(over: u64) {
+    if process_rss().is_some_and(|b| b > over) {
+        trim_memory();
+    }
+}
+
+/// Of these mappings, those of files that also hold code: programs and libraries, which stay. Any
+/// other file (a font) may be let go by another thread between the look and the drop, and memory
+/// in use take its place.
+fn programs_only(mut lines: Vec<String>) -> Vec<String> {
+    let path = |l: &str| l.find('/').map(|i| l[i..].to_string());
+    let code: Vec<String> = (lines.iter())
+        .filter(|l| l.contains(" r-xp "))
+        .filter_map(|l| path(l))
+        .collect();
+    lines.retain(|l| path(l).is_some_and(|p| code.contains(&p)));
+    lines
+}
+
+/// Where a line of a process's maps says a mapping starts, and its length.
+fn range_of(line: &str) -> Option<(usize, usize)> {
+    let (s, e) = line.split_whitespace().next()?.split_once('-')?;
+    let s = usize::from_str_radix(s, 16).ok()?;
+    Some((s, usize::from_str_radix(e, 16).ok()?.checked_sub(s)?))
+}
+
+/// The mappings of a process's smaps that only show a program's or library's file as it is:
+/// read-only, private, and without a page of the process's own. Their lines, as maps has them.
+fn clean_code(smaps: &str) -> Vec<String> {
     let mut out = vec![];
-    let mut at: Option<(usize, usize)> = None;
+    let mut at: Option<&str> = None;
     for l in smaps.lines() {
         let mut f = l.split_whitespace();
         let (Some(a), Some(b)) = (f.next(), f.next()) else {
@@ -49,18 +117,24 @@ fn clean_code(smaps: &str) -> Vec<(usize, usize)> {
         };
         if !a.ends_with(':') {
             let file = f.nth(3).is_some_and(|p| p.starts_with('/'));
-            at = a
-                .split_once('-')
-                .filter(|_| file && matches!(b, "r--p" | "r-xp"))
-                .and_then(|(s, e)| {
-                    let s = usize::from_str_radix(s, 16).ok()?;
-                    Some((s, usize::from_str_radix(e, 16).ok()?.checked_sub(s)?))
-                });
-        } else if a == "Anonymous:" && b == "0" {
-            out.extend(at.take());
+            at = (file && matches!(b, "r--p" | "r-xp")).then_some(l);
+        } else if a == "Anonymous:" && b != "0" {
+            at = None;
+        } else if a == "Swap:" && b == "0" {
+            // Pages of its own that are swapped out only count here.
+            out.extend(at.take().map(str::to_string));
         }
     }
     out
+}
+
+/// The memory the process has in use (resident), in bytes.
+pub fn process_rss() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+    Some(pages * page)
 }
 
 /// The CPU time this thread has used.
@@ -442,7 +516,7 @@ mod tests {
     fn only_pages_that_are_a_files_own_are_dropped() {
         let map = |range: &str, perms: &str, path: &str, anon: u32| {
             format!(
-                "{range} {perms} 00000000 08:01 42 {path}\nSize: 8 kB\nAnonymous: {anon} kB\nVmFlags: rd\n"
+                "{range} {perms} 00000000 08:01 42 {path}\nSize: 8 kB\nAnonymous: {anon} kB\nSwap: 0 kB\nVmFlags: rd\n"
             )
         };
         let text = [
@@ -450,11 +524,23 @@ mod tests {
             map("3000-5000", "r--p", "/usr/bin/x", 8),
             map("5000-7000", "rw-p", "/usr/bin/x", 0),
             map("7000-9000", "r--p", "/usr/lib/a b.so", 0),
-            "9000-a000 rw-p 00000000 00:00 0 [heap]\nAnonymous: 0 kB\n".to_string(),
-            "a000-b000 r-xp 00000000 00:00 0\nAnonymous: 0 kB\n".to_string(),
+            "9000-a000 rw-p 00000000 00:00 0 [heap]\nAnonymous: 0 kB\nSwap: 0 kB\n".to_string(),
+            "a000-b000 r-xp 00000000 00:00 0\nAnonymous: 0 kB\nSwap: 0 kB\n".to_string(),
+            // Its own pages are swapped out: dropping them would lose them.
+            map("b000-d000", "r--p", "/usr/lib/c.so", 0).replace("Swap: 0", "Swap: 8"),
         ]
         .concat();
-        assert_eq!(clean_code(&text), [(0x1000, 0x2000), (0x7000, 0x2000)]);
+        let found: Vec<_> = clean_code(&text)
+            .iter()
+            .filter_map(|l| range_of(l))
+            .collect();
+        assert_eq!(found, [(0x1000, 0x2000), (0x7000, 0x2000)]);
+        // A font is not code: another thread may let it go at any time.
+        let kept: Vec<_> = programs_only(clean_code(&text))
+            .iter()
+            .filter_map(|l| range_of(l))
+            .collect();
+        assert_eq!(kept, [(0x1000, 0x2000)]);
         // The real thing: everything still works after.
         trim_memory();
         assert_eq!(local_date(0).len(), 10);

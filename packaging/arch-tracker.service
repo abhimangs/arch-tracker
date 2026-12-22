@@ -13,6 +13,8 @@ RestartPreventExitStatus=75
 RestartSec=5
 Nice=10
 MemoryMax=64M
+# A helper that needs too much (a huge Codex pet) goes, not the tracker.
+OOMPolicy=continue
 NoNewPrivileges=yes
 
 [Install]
