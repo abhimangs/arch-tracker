@@ -281,6 +281,8 @@ fn list_box(geo: &Geometry) -> Option<(f32, f32)> {
 fn held(geo: &Geometry, hover: Option<(usize, Part)>) -> Option<(usize, Part)> {
     match hover {
         Some((_, Part::Close | Part::Agent(_))) => hover,
+        // (Another Clawd of a stack: the × is his.)
+        Some((i, Part::Clawd)) if i > 0 => hover,
         _ if geo.list > 0 => Some((0, Part::Clawd)),
         _ => hover,
     }
@@ -2728,6 +2730,18 @@ mod tests {
         let mut v = stack(20);
         crate::overlay::fit_stack(&mut v, &ranked, 136, 50, 1.7);
         assert_eq!(v.iter().map(|c| c.pid).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn with_the_list_open_the_close_button_is_on_the_clawd_under_the_pointer() {
+        let g = Geometry::new(64, &[0, 0, 0], Labels::Never, true, false).with_list(3, (3, 0), 0);
+        assert_eq!(held(&g, Some((2, Part::Clawd))), Some((2, Part::Clawd)));
+        assert_eq!(held(&g, Some((2, Part::Close))), Some((2, Part::Close)));
+        for part in [Part::Clawd, Part::List, Part::Row(1)] {
+            assert_eq!(held(&g, Some((0, part))), Some((0, Part::Clawd)));
+        }
+        let closed = Geometry::new(64, &[0], Labels::Never, false, false);
+        assert_eq!(held(&closed, None), None);
     }
 
     #[test]

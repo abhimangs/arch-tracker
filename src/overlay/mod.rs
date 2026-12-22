@@ -90,6 +90,10 @@ const FLOOR_FPS: f64 = 3.0;
 /// moves this seldom at the least.
 const LEAST_FPS: f64 = 0.5;
 const _: () = assert!(1000.0 / FLOOR_FPS < BATCH_MAX.as_millis() as f64);
+/// Starting costs about half of what a minute may: for this long after it, he keeps to this much,
+/// so that the first minute stays within the budget too.
+const START_SAVES: Duration = Duration::from_secs(75);
+const START_LEAST: f64 = BUDGET_LEAST / 2.0;
 /// How often the governor looks at what the thread used.
 const BUDGET_WINDOW: Duration = Duration::from_secs(2);
 const SLOW_WINDOW: Duration = Duration::from_secs(12);
@@ -556,6 +560,8 @@ struct Governor {
     frames: u32,
     /// The most frames a second the budget affords.
     rate: f64,
+    /// Until when what starting cost is saved again.
+    saves_until: Option<Instant>,
 }
 
 impl Governor {
@@ -569,6 +575,16 @@ impl Governor {
             over: 0.0,
             frames: 0,
             rate: f64::MAX,
+            saves_until: None,
+        }
+    }
+
+    /// For an overlay that has just started.
+    fn starting() -> Governor {
+        Governor {
+            rate: 1.0,
+            saves_until: Some(Instant::now() + START_SAVES),
+            ..Governor::new()
         }
     }
 
@@ -610,6 +626,9 @@ impl Governor {
 
     /// The share of a core this thread may use now.
     fn budget(&self) -> f64 {
+        if self.saves_until.is_some_and(|t| Instant::now() < t) {
+            return START_LEAST;
+        }
         let owed = self.over / OWED_OVER.as_secs_f64();
         (self.app - self.others - owed).clamp(BUDGET_LEAST, BUDGET)
     }
@@ -1111,7 +1130,7 @@ impl Runtime {
             rss_looked: Instant::now(),
             resting: false,
             scale: 1.0,
-            gov: Governor::new(),
+            gov: Governor::starting(),
             pointer_seen: None,
             out,
             dirty: true,
@@ -3144,6 +3163,20 @@ mod tests {
             g.owe(Duration::ZERO, BUDGET_WINDOW);
         }
         assert_eq!(g.budget(), free);
+    }
+
+    #[test]
+    fn what_starting_cost_is_saved_in_the_first_minute() {
+        let mut g = Governor::starting();
+        g.app = 0.0015;
+        assert_eq!(g.wait(15), Duration::from_secs(1));
+        window(&mut g, 20, 20 * 300);
+        assert!(share(&g, 15, 300) <= START_LEAST * 1.001);
+        // Then as ever.
+        g.saves_until = Some(Instant::now());
+        window(&mut g, 20, 20 * 60);
+        assert_eq!(g.budget(), BUDGET);
+        assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / 15.0));
     }
 
     #[test]
