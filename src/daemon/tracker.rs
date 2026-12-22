@@ -2089,13 +2089,12 @@ mod tests {
 
     /// A tracker without D-Bus, on a scratch database.
     fn test_tracker() -> Tracker {
+        static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "at-tracker-{}-{}",
+            "at-tracker-{}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            now_ms(),
+            NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let store = Store::open(&dir.join("t.db")).unwrap();
         Tracker::build(store, Config::default(), Default::default(), None)
