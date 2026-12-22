@@ -45,6 +45,21 @@ zbus = { version = "6.5.0", default-features = false, features = ["tokio", "prox
 png = { version = "0.18.1", default-features = false }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+opt-level = 2
 strip = true
+
+# The libraries for size: their code is most of the daemon's memory, and none of its time. Not
+# the ones that draw Clawd and read pictures.
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
