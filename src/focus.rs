@@ -28,7 +28,9 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
         return Ok(());
     }
     let done = agent_now(conn, pid).await;
-    *last = Some((what, std::time::Instant::now()));
+    if done.is_ok() {
+        *last = Some((what, std::time::Instant::now()));
+    }
     done
 }
 
@@ -42,7 +44,8 @@ async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
     // In tmux: show its pane, then go on from the terminal attached to that session (or from the
     // pane of another tmux it is attached in).
     for _ in 0..TMUX_DEEP {
-        let is = |p: &u32| table.get(*p).is_some_and(|s| s.comm.starts_with("tmux"));
+        // (Its server: a client is only what a terminal shows.)
+        let is = |p: &u32| (table.get(*p)).is_some_and(|s| s.comm.starts_with("tmux: server"));
         if !chain.iter().any(is) {
             break;
         }
@@ -173,7 +176,9 @@ pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
         return Ok(());
     }
     let done = background_now(conn, codex, id, cwd).await;
-    *last = Some((id.to_string(), std::time::Instant::now()));
+    if done.is_ok() {
+        *last = Some((id.to_string(), std::time::Instant::now()));
+    }
     done
 }
 
