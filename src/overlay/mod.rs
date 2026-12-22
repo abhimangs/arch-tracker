@@ -367,6 +367,10 @@ const SETTLED: Duration = Duration::from_secs(25);
 const LIST_TRIM: Duration = Duration::from_secs(4);
 /// ... when more than this is in use.
 const ROOM_FROM: u64 = 17 << 20;
+/// The most that may be in use with the list drawn: room for it is made before.
+const LIST_ROOM: u64 = 19 << 20;
+/// What the list left is given back when more than this is in use.
+const ROOM_AFTER: u64 = 31 << 19;
 
 /// While frames are drawn: how often the memory in use is looked at, and from how much on some
 /// is given back.
@@ -516,6 +520,8 @@ struct Runtime {
     codex_scanned: Option<Instant>,
     /// When memory no longer needed is given back.
     trim_at: Option<Instant>,
+    /// It is the list that went.
+    after_list: bool,
     /// When the memory in use was last looked at.
     rss_looked: Instant,
     /// Nothing on screen moves.
@@ -1100,6 +1106,7 @@ impl Runtime {
             codex_look: Some(Instant::now()),
             codex_left: None,
             codex_scanned: None,
+            after_list: false,
             trim_at: Some(Instant::now() + SETTLED),
             rss_looked: Instant::now(),
             resting: false,
@@ -1226,7 +1233,11 @@ impl Runtime {
                     a.trim();
                 }
                 if self.rows.is_empty() {
-                    self.trim();
+                    // (After the list, only if there is much: see layout.)
+                    let much = crate::util::process_rss().is_none_or(|b| b > ROOM_AFTER);
+                    if !std::mem::take(&mut self.after_list) || much {
+                        self.trim();
+                    }
                 } else {
                     crate::util::make_room(ROOM_FROM);
                 }
@@ -2583,16 +2594,24 @@ impl Runtime {
             (self.cells[0].count, self.cells[0].wanting) = self.list_size;
         }
         if listed == self.rows.is_empty() {
-            // The list takes a few megabytes to draw, and more once it is off the screen: room is
-            // made before, and what it left is given back after.
-            if !listed {
-                self.trim();
-            }
+            // What the list left is given back after it, at once only if it is much.
             self.trim_at = Some(Instant::now() + Duration::from_millis(400));
+            self.after_list = listed;
         }
         let geo = self
             .geometry(corner)
             .with_list(self.rows.len(), self.list_size, self.list_top);
+        if !listed && !self.rows.is_empty() {
+            // It takes a few megabytes to draw (the frame, and what is sent to the compositor):
+            // room is made before if it needs it. (Not always: what is dropped and needed again
+            // is most of what opening it costs.)
+            let (w, h) = geo.size();
+            let frame = (w as f32 * h as f32 * self.scale * self.scale * 4.0) as u64;
+            let room = LIST_ROOM.saturating_sub(3 * frame).min(ROOM_FROM);
+            if crate::util::process_rss().is_none_or(|b| b > room) {
+                self.trim();
+            }
+        }
         let (nx, ny, _, _) = geo.cell_rect(0);
         // Clawd stays put on screen when the label area (or a wider row of agents) comes or
         // goes around him: the pointer's place on the surface moves instead.
