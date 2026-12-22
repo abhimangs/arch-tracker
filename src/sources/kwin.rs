@@ -365,8 +365,10 @@ fn activate_script(pids: &[u32], caption: Option<&str>) -> String {
     workspace.windowList().forEach(function (w) {{
         var i = pids.indexOf(w.pid);
         if (i < 0 || !w.normalWindow) return;
-        // A window that just asked for focus (its terminal switched to the tab) comes first.
-        var r = (w.demandsAttention ? 0 : 1000) + i * 2 + (caption !== null && w.caption !== caption ? 1 : 0);
+        // A window that just asked for focus (its terminal switched to the tab) comes first. The
+        // one in front has no need to ask: of windows that are otherwise alike, it is the one.
+        var r = (w.demandsAttention ? 0 : 1000) + i * 2 + (caption !== null && w.caption !== caption ? 1 : 0)
+            + (w === workspace.activeWindow ? 0 : 0.5);
         if (r < rank) {{ best = w; rank = r; }}
     }});
     if (best) {{

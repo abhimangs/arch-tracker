@@ -16,7 +16,15 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
     let in_tmux = chain
         .iter()
         .any(|p| table.get(*p).is_some_and(|s| s.comm.starts_with("tmux")));
-    if in_tmux && let Some(client) = tmux_select(&chain).await {
+    if in_tmux && let Some((client, pane)) = tmux_select(&chain).await {
+        let Some(client) = client else {
+            // Detached: no terminal shows it. One that attaches to this very pane.
+            let Some(tmux) = on_path("tmux") else {
+                bail!("tmux was not found");
+            };
+            let args = [tmux, "attach-session".into(), "-t".into(), pane];
+            return open(conn, &table, &args, &crate::util::home().to_string_lossy()).await;
+        };
         chain = ancestors(&table, client);
     }
     // One terminal started from another: the session is in the nearest.
@@ -117,12 +125,22 @@ pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
         bail!("{tool} was not found");
     };
     let verb = if codex { "resume" } else { "attach" };
-    let args = vec![program, verb.to_string(), id.to_string()];
+    let args = [program, verb.to_string(), id.to_string()];
     let dir = if std::path::Path::new(cwd).is_dir() {
         cwd.to_string()
     } else {
         crate::util::home().to_string_lossy().into_owned()
     };
+    open(conn, &table, &args, &dir).await
+}
+
+/// Runs a program in a new tab (or window) of a terminal that is open here, else in a new one.
+async fn open(
+    conn: &Connection,
+    table: &procfs::ProcTable,
+    args: &[String],
+    dir: &str,
+) -> Result<()> {
     // A kitty that takes commands: a tab in it, the one used last if there are several.
     let mut kitties = vec![];
     for k in table.iter().filter(|s| s.comm == "kitty" && here(s.pid)) {
@@ -134,7 +152,7 @@ pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
     }
     kitties.sort_by_key(|(behind, k, _)| (*behind, k.pid));
     for (_, k, sock) in kitties {
-        if let Ok(w) = kitty::launch_tab(&sock, &args, &dir).await {
+        if let Ok(w) = kitty::launch_tab(&sock, args, dir).await {
             let _ = kitty::focus_window(&sock, w).await;
             // Its window's title, once it has one.
             let caption = kitty::ls(&sock).await.ok().and_then(|o| {
@@ -183,7 +201,7 @@ pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
             .arg("--")
             .arg(t)
             .args(pre)
-            .args(&args)
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -348,8 +366,9 @@ fn to_terminal(table: &procfs::ProcTable, mut chain: Vec<u32>) -> Vec<u32> {
     chain
 }
 
-/// Selects the tmux pane one of `chain` runs in; the pid of a client showing its session.
-async fn tmux_select(chain: &[u32]) -> Option<u32> {
+/// Selects the tmux pane one of `chain` runs in: the pid of a client showing its session (none
+/// while it is detached), and the pane's id.
+async fn tmux_select(chain: &[u32]) -> Option<(Option<u32>, String)> {
     let out = tmux(&[
         "list-panes",
         "-a",
@@ -378,7 +397,8 @@ async fn tmux_select(chain: &[u32]) -> Option<u32> {
         "#{client_pid}\t#{session_id}\t#{client_activity}",
     ])
     .await?;
-    client_of(&String::from_utf8_lossy(&out.stdout), &session)
+    let client = client_of(&String::from_utf8_lossy(&out.stdout), &session);
+    Some((client, pane))
 }
 
 /// The pid of the client of `session` used last, from list-clients lines (pid, session, activity).
