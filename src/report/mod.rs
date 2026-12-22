@@ -1755,20 +1755,28 @@ fn each_day(
     let pad = cfg.idle.threshold_secs.max(cfg.idle.call_threshold_secs) as i64 * 1000;
     let now = crate::util::now_ms();
     let mut fresh: Vec<(String, String)> = Vec::new();
+    let mut keeps = cache == Cache::ReadWrite;
+    let mut store = |fresh: &mut Vec<(String, String)>, least: usize| {
+        if keeps && fresh.iter().map(|(_, j)| j.len()).sum::<usize>() < least {
+            return;
+        }
+        if keeps && let Err(e) = store_rollups(conn, &hash, fresh) {
+            tracing::debug!("could not store day rollups: {e:#}");
+            keeps = false;
+        }
+        fresh.clear();
+    };
     while d <= end {
         let date = d.to_string();
         let (_, ds, de) = parse_date(&date)?;
         let finished = now > de.saturating_add(pad + 10 * 60_000);
         let r = day_rollup(conn, cfg, map, &date, (ds, de), &hash, finished, &mut fresh)?;
         f(&date, r);
+        // (A year of them at once would be megabytes.)
+        store(&mut fresh, 256 << 10);
         d = d.tomorrow()?;
     }
-    if cache == Cache::ReadWrite
-        && !fresh.is_empty()
-        && let Err(e) = store_rollups(conn, &hash, &fresh)
-    {
-        tracing::debug!("could not store day rollups: {e:#}");
-    }
+    store(&mut fresh, 1);
     Ok(())
 }
 

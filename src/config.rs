@@ -1509,6 +1509,13 @@ impl Config {
     }
 }
 
+/// Held from reading the config to saving it changed: of two changes at once, neither undoes the
+/// other.
+pub fn changing() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Config {
     /// Writes the config atomically, keeping comments and unknown keys already in the file.
     pub fn save(&self) -> Result<()> {

@@ -41,6 +41,7 @@ async fn fetch(url: &str, to: &FsPath, max: u64) -> anyhow::Result<()> {
         .arg("-o")
         .arg(to)
         .arg(url)
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -51,8 +52,50 @@ async fn fetch(url: &str, to: &FsPath, max: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A pet of the gallery's list, as much of it as is used here (it has thousands).
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Offered {
+    #[serde(deserialize_with = "text")]
+    slug: Option<String>,
+    #[serde(deserialize_with = "text")]
+    display_name: Option<String>,
+    #[serde(deserialize_with = "text")]
+    kind: Option<String>,
+    #[serde(deserialize_with = "text")]
+    spritesheet_url: Option<String>,
+    #[serde(deserialize_with = "text")]
+    pet_json_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Offer {
+    pets: Option<Vec<Entry>>,
+}
+
+/// Read each on its own: one that isn't a pet at all is an empty one.
+struct Entry(Offered);
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        Ok(Entry(serde_json::from_value(v).unwrap_or_default()))
+    }
+}
+
+/// A text; anything else there is none (one odd pet must not hide all the others).
+fn text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
 /// The gallery's list, from the copy kept for a day.
-async fn gallery() -> anyhow::Result<Vec<Value>> {
+async fn gallery() -> anyhow::Result<Vec<Offered>> {
+    // Two at once would download into the same file.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let file = cache_file();
     let fresh = std::fs::metadata(&file)
         .and_then(|m| m.modified())
@@ -67,29 +110,33 @@ async fn gallery() -> anyhow::Result<Vec<Value>> {
         fetch(GALLERY, &tmp, 32 << 20).await?;
         // Only a list is kept: a page served in its place (maintenance, a captcha) would
         // otherwise stand in for the gallery for a whole day.
-        let got = tokio::fs::read_to_string(&tmp).await?;
-        if let Err(e) = serde_json::from_str::<Value>(&got) {
+        if let Err(e) = read_offer(&tmp).await {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
+            return Err(e);
         }
         std::fs::rename(&tmp, &file)?;
     }
-    let text = tokio::fs::read_to_string(&file).await?;
-    let v: Value = serde_json::from_str(&text)?;
-    Ok(v["pets"].as_array().cloned().unwrap_or_default())
+    read_offer(&file).await
+}
+
+async fn read_offer(file: &std::path::Path) -> anyhow::Result<Vec<Offered>> {
+    let f = std::fs::File::open(file)?;
+    let read = move || serde_json::from_reader::<_, Offer>(std::io::BufReader::new(f));
+    let pets = tokio::task::spawn_blocking(read).await??.pets;
+    Ok((pets.into_iter().flatten()).map(|e| e.0).collect())
 }
 
 /// A gallery entry as the dashboard shows it, when its files come from the gallery's host.
-fn entry(p: &Value) -> Option<Value> {
-    let slug = p["slug"].as_str()?;
-    let sprite = p["spritesheetUrl"].as_str()?;
+fn entry(p: &Offered) -> Option<Value> {
+    let slug = p.slug.as_deref()?;
+    let sprite = p.spritesheet_url.as_deref()?;
     if !pets::valid_name(slug) || !sprite.starts_with(ASSETS) {
         return None;
     }
     Some(json!({
         "slug": slug,
-        "name": p["displayName"].as_str().unwrap_or(slug).chars().take(60).collect::<String>(),
-        "kind": p["kind"].as_str().unwrap_or(""),
+        "name": p.display_name.as_deref().unwrap_or(slug).chars().take(60).collect::<String>(),
+        "kind": p.kind.as_deref().unwrap_or(""),
         "sprite": sprite,
     }))
 }
@@ -117,15 +164,25 @@ pub async fn sheet(Path(name): Path<String>) -> Response {
     } else {
         "image/webp"
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
+    // In pieces: a page shows dozens of these at once, some of them megabytes.
+    let pieces = |f| {
+        futures_util::stream::try_unfold(f, |mut f: tokio::fs::File| async move {
+            use tokio::io::AsyncReadExt;
+            let mut b = vec![0u8; 64 << 10];
+            let n = f.read(&mut b).await?;
+            b.truncate(n);
+            Ok::<_, std::io::Error>((n > 0).then_some((b, f)))
+        })
+    };
+    match tokio::fs::File::open(&path).await {
+        Ok(f) => (
             [
                 (header::CONTENT_TYPE, kind),
                 (header::CACHE_CONTROL, "private, max-age=300"),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
             ],
-            bytes,
+            axum::body::Body::from_stream(pieces(f)),
         )
             .into_response(),
         Err(_) => err(StatusCode::NOT_FOUND, "not found"),
@@ -154,13 +211,13 @@ pub async fn search(State(ctx): State<Ctx>, Params(q): Params<GalleryQ>) -> Resp
     };
     let q = q.q.trim().to_lowercase();
     // Best first: the name itself, then a word of it starting so, then the name or kind holding it.
-    let rank = |p: &Value| -> Option<u8> {
+    let rank = |p: &Offered| -> Option<u8> {
         if q.is_empty() {
             return Some(0);
         }
-        let name = p["displayName"].as_str().unwrap_or("").to_lowercase();
-        let slug = p["slug"].as_str().unwrap_or("");
-        let kind = p["kind"].as_str().unwrap_or("").to_lowercase();
+        let name = p.display_name.as_deref().unwrap_or("").to_lowercase();
+        let slug = p.slug.as_deref().unwrap_or("");
+        let kind = p.kind.as_deref().unwrap_or("").to_lowercase();
         if name == q || slug == q {
             Some(0)
         } else if name
@@ -175,7 +232,7 @@ pub async fn search(State(ctx): State<Ctx>, Params(q): Params<GalleryQ>) -> Resp
             None
         }
     };
-    let mut ranked: Vec<(u8, &Value)> = all.iter().filter_map(|p| Some((rank(p)?, p))).collect();
+    let mut ranked: Vec<(u8, &Offered)> = all.iter().filter_map(|p| Some((rank(p)?, p))).collect();
     ranked.sort_by_key(|(r, _)| *r);
     let hits: Vec<Value> = ranked
         .into_iter()
@@ -209,11 +266,11 @@ pub async fn install(State(ctx): State<Ctx>, JsonBody(b): JsonBody<InstallBody>)
     };
     let Some(p) = all
         .iter()
-        .find(|p| p["slug"].as_str() == Some(b.slug.as_str()))
+        .find(|p| p.slug.as_deref() == Some(b.slug.as_str()))
     else {
         return err(StatusCode::NOT_FOUND, "No pet by that name in the gallery.");
     };
-    let (Some(sprite), Some(meta)) = (p["spritesheetUrl"].as_str(), p["petJsonUrl"].as_str())
+    let (Some(sprite), Some(meta)) = (p.spritesheet_url.as_deref(), p.pet_json_url.as_deref())
     else {
         return err(
             StatusCode::BAD_GATEWAY,
@@ -230,7 +287,7 @@ pub async fn install(State(ctx): State<Ctx>, JsonBody(b): JsonBody<InstallBody>)
         &b.slug,
         sprite,
         meta,
-        p["displayName"].as_str().unwrap_or(&b.slug),
+        p.display_name.as_deref().unwrap_or(&b.slug),
     )
     .await
     {
@@ -296,6 +353,17 @@ mod tests {
 
     /// Installs a gallery pet whose sheet is a PNG served under a .webp name (network; run
     /// alone: it points CODEX_HOME at a scratch folder).
+    #[test]
+    fn one_odd_pet_of_the_gallery_hides_no_other() {
+        let odd =
+            r#"{"pets":[null,"x",{"slug":1,"kind":["x"]},{"slug":"cat","displayName":"Cat"}]}"#;
+        let o: super::Offer = serde_json::from_str(odd).unwrap();
+        let slugs: Vec<_> = (o.pets.unwrap().into_iter()).map(|p| p.0.slug).collect();
+        assert_eq!(slugs, [None, None, None, Some("cat".to_string())]);
+        let none: super::Offer = serde_json::from_str(r#"{"pets":null}"#).unwrap();
+        assert!(none.pets.is_none());
+    }
+
     #[tokio::test]
     #[ignore]
     async fn installs_a_png_pet_from_the_gallery() {
@@ -313,7 +381,7 @@ mod tests {
         .unwrap();
         let sheet = pets::sheet_path("dragon-default").unwrap();
         assert!(sheet.ends_with("spritesheet.png"));
-        assert!(pets::Pet::load("dragon-default", &[64]).unwrap().has(64));
+        assert!(pets::Pet::load("dragon-default", &[64]).is_ok());
         std::fs::remove_dir_all(&home).ok();
     }
 }

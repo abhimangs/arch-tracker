@@ -430,6 +430,7 @@ fn spawn_overlay(
 /// then reloads it, so Settings shows the new size.
 async fn save_overlay_size(px: u32) {
     let r = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _one = crate::config::changing();
         let mut c = Config::load()?;
         if c.overlay.size != px {
             c.overlay.size = px;

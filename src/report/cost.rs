@@ -669,18 +669,17 @@ pub fn codex(conn: &Connection, cfg: &Config, from: &str, to: &str) -> Result<Co
             1,
         ))
     })?;
-    let mut all: Vec<Row> = rows.collect::<rusqlite::Result<_>>()?;
-    let (conversations, guessed) = codex_estimate(conn, ds, de)?;
-    if !guessed.is_empty() {
-        all.extend(guessed);
-        all.sort_by_key(|r| r.2);
-    }
-    aggregate(
-        &mut out,
-        cfg,
-        all.into_iter().map(Ok),
-        (ds, de_from, de, one_day),
-    )?;
+    let (conversations, mut guessed) = codex_estimate(conn, ds, de)?;
+    guessed.sort_by_key(|r| r.2);
+    // Both in order of time, one by one (a year of them at once would be megabytes).
+    let mut rows = rows.peekable();
+    let mut guessed = guessed.into_iter().peekable();
+    let all = std::iter::from_fn(|| match (rows.peek(), guessed.peek()) {
+        (Some(Ok(a)), Some(b)) if b.2 < a.2 => guessed.next().map(Ok),
+        (None, _) => guessed.next().map(Ok),
+        _ => rows.next(),
+    });
+    aggregate(&mut out, cfg, all, (ds, de_from, de, one_day))?;
     if let Some(e) = out.estimated.as_mut() {
         e.conversations = conversations;
     }

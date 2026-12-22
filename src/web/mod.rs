@@ -266,8 +266,8 @@ async fn guard(State(ctx): State<Ctx>, req: HttpRequest, next: Next) -> Response
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
+    // (A picture's own, stricter one stays.)
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(
         HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://assets.petdex.dev; \
              font-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
@@ -577,13 +577,21 @@ struct DayQ {
     date: Option<String>,
 }
 
+/// Before a report is made, memory is given back if this much is in use.
+const REPORT_ROOM: u64 = 9 << 20;
+
 async fn blocking<T: serde::Serialize + Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Response {
-    // A report allocates a lot for a moment; give it back once it is sent.
+    // A report allocates a lot for a moment, so they are made one at a time (a page asks for
+    // several at once), and each gives it back before the next starts.
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let turn = ONE.acquire().await;
     let job = move || {
+        crate::util::make_room(REPORT_ROOM);
         let r = f();
         crate::util::trim_memory();
+        drop(turn);
         r
     };
     match tokio::task::spawn_blocking(job).await {
@@ -607,6 +615,8 @@ fn db(path: &std::path::Path, viewer: bool) -> Result<rusqlite::Connection> {
         Err(_) => crate::store::open_readonly(path)?,
     };
     c.busy_timeout(std::time::Duration::from_secs(5))?;
+    // (The system keeps the file's pages; a second copy of them is memory for nothing.)
+    c.pragma_update(None, "cache_size", -512)?;
     Ok(c)
 }
 
@@ -960,7 +970,11 @@ async fn api_settings_put(
             "custom_css",
         );
     }
-    if let Err(e) = cfg.save() {
+    let saved = {
+        let _one = config::changing();
+        cfg.save()
+    };
+    if let Err(e) = saved {
         let _ = std::fs::remove_file(&css_tmp);
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1019,6 +1033,7 @@ async fn api_appearance(State(ctx): State<Ctx>, JsonBody(b): JsonBody<Appearance
     }
     // The file is the newest truth: two quick changes must not undo each other.
     // Refuse rather than write the running config over a file the user is fixing.
+    let _one = config::changing();
     let mut cfg = match Config::load() {
         Ok(c) => c,
         // No file at all (removed by hand): the running settings are the newest truth.
@@ -1081,6 +1096,7 @@ async fn api_rule(State(ctx): State<Ctx>, JsonBody(rule): JsonBody<config::Rule>
     if ctx.web.viewer {
         return err(StatusCode::FORBIDDEN, VIEWER_MSG);
     }
+    let _one = config::changing();
     let mut cfg = match Config::load() {
         Ok(c) => c,
         Err(_) if !config::config_path().exists() => ctx.web.config(),
@@ -1120,6 +1136,7 @@ async fn api_plan(State(ctx): State<Ctx>, JsonBody(b): JsonBody<PlanBody>) -> Re
     if ctx.web.viewer {
         return err(StatusCode::FORBIDDEN, VIEWER_MSG);
     }
+    let _one = config::changing();
     let mut cfg = match Config::load() {
         Ok(c) => c,
         Err(_) if !config::config_path().exists() => ctx.web.config(),
@@ -1274,7 +1291,8 @@ async fn api_folders(State(ctx): State<Ctx>, Params(q): Params<FoldersQ>) -> Res
     }
     let cfg = ctx.web.config();
     let db_path = ctx.web.db.clone();
-    blocking(move || {
+    // Not in turn with the reports: a folder of a drive that is gone may never answer.
+    let list = move || -> Result<serde_json::Value> {
         let home = util::home();
         let want = q.path.unwrap_or_else(|| "~".into());
         let mut v = serde_json::to_value(list_folders(&want, &home)?)?;
@@ -1283,8 +1301,12 @@ async fn api_folders(State(ctx): State<Ctx>, Params(q): Params<FoldersQ>) -> Res
             v["suggested"] = json!(suggested_folders(&conn, &home, &cfg.projects)?);
         }
         Ok(v)
-    })
-    .await
+    };
+    match tokio::task::spawn_blocking(list).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => report_err(e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 /// At most this many folders are listed from one folder.
