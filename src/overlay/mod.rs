@@ -83,8 +83,8 @@ pub const MIN_FPS: u32 = 10;
 /// would cost more, not less (further apart than BATCH_MAX, the compositor's answer to each
 /// frame wakes the thread on its own).
 const FLOOR_FPS: f64 = 3.0;
-/// With so many of them moving that even those frames cost twice the budget, he moves this
-/// seldom at the least.
+/// With so many of them moving that even those frames cost a third more than the budget, he
+/// moves this seldom at the least.
 const LEAST_FPS: f64 = 0.5;
 const _: () = assert!(1000.0 / FLOOR_FPS < BATCH_MAX.as_millis() as f64);
 /// How often the governor looks at what the thread used.
@@ -575,7 +575,7 @@ impl Governor {
         if self.frames >= 4 {
             let per_frame = used.as_secs_f64() / self.frames as f64;
             let affords = self.budget() / per_frame.max(1e-9);
-            let affords = if affords >= FLOOR_FPS / 2.0 {
+            let affords = if affords >= FLOOR_FPS * 0.75 {
                 affords.max(FLOOR_FPS)
             } else {
                 affords.max(LEAST_FPS)
@@ -2602,7 +2602,7 @@ mod tests {
         window(&mut g, 2, 0);
         assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / LEAST_FPS));
         // Dear, but not that dear: the floor holds.
-        window(&mut g, 20, 20 * 600);
+        window(&mut g, 20, 20 * 500);
         assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / FLOOR_FPS));
         // Cheap again: back to the setting at once.
         window(&mut g, 20, 20 * 40);

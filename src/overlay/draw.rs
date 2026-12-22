@@ -1074,6 +1074,7 @@ impl Art {
     pub fn set_pet(&mut self, name: &str) {
         if name != self.pet_name {
             self.pet_name = name.to_string();
+            self.sets = self.sets.wrapping_add(1);
             self.pet = None;
             self.pet_failed = None;
         }
@@ -1456,6 +1457,7 @@ impl Art {
             let k = mood.frame_at(now - j.since);
             if let Some(sp) = self.pet.as_ref().and_then(|p| p.frame(mood, k, h as u32)) {
                 sp.draw(pm, (x, y));
+                return Some(self.pet_painted(mood, k, w as u32, h as u32));
             }
             return None;
         }
@@ -1473,6 +1475,16 @@ impl Art {
             },
         );
         painted.filter(|_| !j.passing())
+    }
+
+    /// What a pet's place holds once its frame `k` is drawn.
+    fn pet_painted(&self, mood: Mood, k: u32, w: u32, h: u32) -> Painted {
+        Painted {
+            key: (usize::MAX, w, h, mood as u32),
+            frame: k,
+            upper: 0,
+            sets: self.sets,
+        }
     }
 
     /// Which frame a picture shows now (equal ids: the same pixels).
@@ -2088,11 +2100,34 @@ impl Art {
         now: i64,
         prev: Option<Painted>,
     ) -> Option<(Option<Rect>, Painted)> {
-        if j.pet.is_some() || j.passing() {
+        if j.passing() {
             return None;
         }
         let prev = prev?;
         let (w, h) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
+        if let Some(mood) = j.pet {
+            let k = mood.frame_at(now - j.since);
+            let held = self.pet_painted(mood, k, w, h);
+            if prev.key != held.key || prev.sets != held.sets {
+                return None;
+            }
+            let pet = self.pet.as_ref()?;
+            let c = pet.changed(mood, prev.frame, k, h)?;
+            let (x, y) = (j.rect.0, j.rect.1);
+            let Some(r) = clip((x + c.0, y + c.1, c.2, c.3), back.width(), back.height()) else {
+                return Some((None, held));
+            };
+            clear_rect(back, r);
+            pet.frame(mood, k, h)?.draw_part(
+                &mut back.as_mut(),
+                (x, y),
+                (r.0 - x, r.1 - y, r.2, r.3),
+            );
+            if let Some(o) = over {
+                o.put(back, r);
+            }
+            return Some((Some(r), held));
+        }
         let (pic, moment) = self.moment(j.role, j.since, w, h, fps, now)?;
         let (key, frame, upper) = match moment {
             Moment::Loop(frame, f) => ((pic, w, h, f), frame, None),
@@ -2493,6 +2528,72 @@ mod tests {
         let mut v = stack(20);
         crate::overlay::fit_stack(&mut v, &ranked, 136, 50);
         assert_eq!(v.iter().map(|c| c.pid).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn a_pet_redrawn_where_it_changed_is_the_pet_drawn_whole() {
+        // A sheet whose frames share a body and move an arm, with half-clear edges.
+        let (w, h) = (8 * 24u32, 9 * 26u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (k, row, cx, cy) = (x / 24, y / 26, x % 24, y % 26);
+                let body = (6..16).contains(&cx) && (8..24).contains(&cy);
+                let arm = (16..20).contains(&cx) && (4 + k..8 + k).contains(&cy);
+                if body || arm {
+                    let i = ((y * w + x) * 4) as usize;
+                    let a = if cy == 8 || arm && k % 2 == 1 {
+                        130
+                    } else {
+                        255
+                    };
+                    px[i..i + 4].copy_from_slice(&[(row * 25) as u8, (cx * 9) as u8, 80, a]);
+                }
+            }
+        }
+        let mut webp = vec![];
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(&px, w, h, image_webp::ColorType::Rgba8)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("at-pet-part-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sheet = dir.join("spritesheet.webp");
+        std::fs::write(&sheet, &webp).unwrap();
+        let small = (LIST_ROW - 4) as f32;
+        let load = || Pet::from_sheet(&sheet, &[small as u32, 64]).unwrap();
+        let (mut art, mut whole) = (
+            Art::new(&Pictures::default()),
+            Art::new(&Pictures::default()),
+        );
+        for a in [&mut art, &mut whole] {
+            a.set_pet("made-up");
+            a.pet = Some(load());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
+        let mut comp = Composer::default();
+        let (mut parts, mut now) = (0, 0);
+        for state in [State::Working, State::Waiting, State::Done, State::Working] {
+            for count in [1, 3] {
+                for _ in 0..12 {
+                    now += 173;
+                    let mut c = cell(state);
+                    (c.codex, c.count, c.wanting) = (true, count, 1);
+                    let cells = [c];
+                    let (l, none) = (Labels::Never, &[][..]);
+                    let d =
+                        art.compose(&mut comp, g.size(), 1.0, &g, &cells, none, None, l, 15, now);
+                    parts += d.is_some_and(|d| d.2 * d.3 < 59 * 64 / 2) as u32;
+                    let mut p = Pixmap::new(g.size().0, g.size().1).unwrap();
+                    whole.paint(&mut p.as_mut(), 1.0, &g, &cells, none, None, l, 15, now);
+                    assert!(
+                        diff(comp.bytes(), p.data()) <= 3,
+                        "{state:?} {count} at {now}"
+                    );
+                }
+            }
+        }
+        assert!(parts > 40, "{parts}");
     }
 
     #[test]
