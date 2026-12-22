@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows
 - A click goes to the exact place: tmux panes inside kitty and Ghostty (a detached tmux session opens
   in a new tab), Ghostty's tabs by themselves, the right one of several Ghostty windows on Plasma, and
   a terminal started from another one.
+- A double click opens a detached session once, and with several tmux clients the right terminal
+  comes forward. Claude Code's spare background processes are not listed as sessions.
 - One Clawd per session shows as many as the screen has room for, the last with how many more.
 - niri: windows come from niri's IPC event stream, so the tracker sees each change at once, and a click on an
   agent brings its window forward. The socket is found from `NIRI_SOCKET` or the one niri left in the runtime

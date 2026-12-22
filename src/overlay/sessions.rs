@@ -80,6 +80,8 @@ pub struct Record {
     pub entrypoint: Option<String>,
     pub status: Option<String>,
     pub waiting_for: Option<String>,
+    /// A background process kept ready for a session to come: nobody's yet.
+    pub spare: bool,
     /// When Claude Code last wrote the file (ms).
     pub updated_at: Option<i64>,
     /// When Claude Code wrote the status (ms).
@@ -230,6 +232,10 @@ impl Table {
         answered: impl FnOnce(i64) -> bool,
     ) -> Applied {
         let mut a = Applied::default();
+        if r.spare {
+            a.changed = self.sessions.remove(&r.pid).is_some();
+            return a;
+        }
         let background = matches!(r.kind.as_deref(), Some("bg" | "background"));
         if r.pid <= 1 || !background && r.kind.as_deref().is_some_and(|k| k != "interactive") {
             return a;
@@ -526,6 +532,21 @@ mod tests {
     fn state(t: &Table, pid: u32) -> (State, Option<Need>) {
         let s = &t.sessions[&pid];
         (s.state, s.need)
+    }
+
+    #[test]
+    fn a_process_kept_ready_is_no_session_until_it_gets_one() {
+        let mut t = Table::default();
+        let mut r = Record {
+            kind: Some("bg".into()),
+            spare: true,
+            ..rec(7, "idle", None)
+        };
+        assert!(!t.apply(&r, 0).changed && t.sessions.is_empty());
+        r.spare = false;
+        assert!(t.apply(&r, 1).created);
+        r.spare = true;
+        assert!(t.apply(&r, 2).changed && t.sessions.is_empty());
     }
 
     #[test]

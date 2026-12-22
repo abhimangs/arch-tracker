@@ -1,5 +1,5 @@
 //! The overlay's window: a wlr-layer-shell surface on the overlay layer (above every window,
-//! fullscreen ones too), never focused, drawn into shared memory. Clicks only land on Clawd:
+//! hidden while a fullscreen one is in front), never focused, drawn into shared memory. Clicks only land on Clawd:
 //! the rest of the surface lets them through.
 
 use super::draw::{Rect, clip, union};

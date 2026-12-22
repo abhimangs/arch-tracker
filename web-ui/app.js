@@ -1780,7 +1780,7 @@
         '<div class="grid clawd">' +
         panel(
           "Clawd",
-          field("Overlay", "Clawd stays on top of every window, fullscreen ones too, while a Claude Code session is open. Click him to jump to that session's tab; drag him anywhere; scroll over him to resize him. His × hides him until you show him again here or from the tray menu.", check("ovon", ov.enabled !== false, "Show Clawd while Claude Code runs")) +
+          field("Overlay", "Clawd stays on top of every window while a Claude Code or Codex session is open, and hides while a fullscreen one is in front. Click him to jump to that session's tab; drag him anywhere; scroll over him to resize him. His × hides him until you show him again here or from the tray menu.", check("ovon", ov.enabled !== false, "Show Clawd while Claude Code runs")) +
             '<div class="nsub" id="ovsub">' +
             field("Sessions", "With several sessions open: one Clawd for the session that wants you most, or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]])) +
             field("Size", "His height on screen.", '<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="' + esc(ov.size ?? 64) + '"><span class="unit" id="ovsizev">' + esc(ov.size ?? 64) + " px</span></div>") +

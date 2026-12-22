@@ -58,8 +58,8 @@ work, then shows it all in a local dashboard with a tray icon. It runs as a smal
 
 ## The Claude overlay
 
-While a Claude Code session is open, Clawd (the Claude Code mascot) sits on top of every window,
-fullscreen ones too, and shows what Claude is doing:
+While a Claude Code session is open, Clawd (the Claude Code mascot) sits on top of every window
+(he hides while a fullscreen one is in front) and shows what Claude is doing:
 
 | Clawd | Claude Code |
 | --- | --- |
@@ -409,20 +409,20 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 
 The whole app (tracker, dashboard server, tray and the Claude overlay) aims at 0.01 % of the
 processor: all its cores together, the way system monitors count. Measured with a release build at
-scale 1.7 with a 136 px Clawd, on a 16-thread Ryzen 7, with 8 to 20 agent sessions open and the ChatGPT
-app running, everything in one process, over one to three minutes each:
+scale 1.7 with a 136 px Clawd, on a 16-thread Ryzen 7, with 8 agent sessions open,
+everything in one process, over one to three minutes each:
 
 | State | CPU (whole processor) | CPU (of one core) | Memory (resident) |
 |---|---|---|---|
-| Away or locked | 0.001 % | 0.012 % | 18 MB |
-| You there, Clawd asleep or long done (he lies still) | 0.004 % | 0.06 % | 14 to 15 MB |
-| You there, Clawd at work | 0.010 % | 0.16 % | 15 to 16 MB |
-| You there, Clawd waiting for you | 0.009 to 0.010 % | 0.14 to 0.17 % | 14 to 19 MB |
-| You there, a Codex pet celebrating | 0.008 % | 0.13 % | 18 MB |
-| The list open | | | 12 to 19 MB, 21 for a moment |
+| Away or locked | 0.001 % | 0.02 % | 12 MB |
+| You there, Clawd at work | 0.006 % | 0.10 % | 14 MB |
+| The list open | 0.006 to 0.008 % | 0.10 to 0.13 % | 15 MB |
+| The list open, every dashboard page loading a year | | | 16 MB |
+| One Clawd per session | 0.006 % | 0.09 % | 17 MB |
 
+Memory is the highest it reached for a moment (8 sessions open; with 15 it was up to 19 MB).
 Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
-systemd unit caps it at 64 MB. These are steady figures. Short bursts go higher: the first seconds
+systemd unit caps it at 64 MB. Short bursts of CPU go higher: the first seconds
 after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
 The dashboard's page in your browser is not counted.
 
