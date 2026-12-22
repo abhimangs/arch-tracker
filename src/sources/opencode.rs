@@ -37,7 +37,7 @@ pub fn database(home: &Path) -> Option<PathBuf> {
 /// Reads new use every minute while agents.opencode_cost is on; never while paused.
 pub fn spawn(shared: SharedRef, db: PathBuf) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(20)).await;
+        tokio::time::sleep(super::claude::FIRST_PASS + Duration::from_secs(60)).await;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Their database as last read: unchanged, a pass costs a stat call or two.

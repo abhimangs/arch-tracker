@@ -47,7 +47,7 @@ pub fn roots() -> Vec<PathBuf> {
 /// agents.codex_cost is on; never while paused.
 pub fn spawn(shared: SharedRef, db: PathBuf) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(12)).await;
+        tokio::time::sleep(super::claude::FIRST_PASS + Duration::from_secs(20)).await;
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel::<()>();

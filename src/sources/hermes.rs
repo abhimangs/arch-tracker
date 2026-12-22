@@ -53,7 +53,7 @@ fn is_file(p: &Path) -> bool {
 /// Reads new use every minute while agents.hermes_cost is on; never while paused.
 pub fn spawn(shared: SharedRef, db: PathBuf) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::sleep(super::claude::FIRST_PASS + Duration::from_secs(40)).await;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Their databases as last read: unchanged, a pass costs a few stat calls.

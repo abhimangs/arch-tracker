@@ -65,6 +65,10 @@ fn roots_in(home: &Path, config: &Path, claude_config: Option<&Path>) -> Vec<Pat
     v
 }
 
+/// When the agents' records are first looked at after the start (Claude Code's; the others' follow
+/// one by one): what they feed is only looked at by people, and starting is busy enough.
+pub(crate) const FIRST_PASS: Duration = Duration::from_secs(80);
+
 /// The least time between two passes over an agent's records while it writes: each lists every
 /// log, and what it counts is only looked at by people.
 pub(crate) const PASS_GAP: Duration = Duration::from_secs(30);
@@ -74,7 +78,7 @@ pub(crate) const PASS_GAP: Duration = Duration::from_secs(30);
 /// while paused.
 pub fn spawn(shared: SharedRef, db: PathBuf) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        tokio::time::sleep(FIRST_PASS).await;
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (wtx, mut wrx) = tokio::sync::mpsc::unbounded_channel::<()>();
