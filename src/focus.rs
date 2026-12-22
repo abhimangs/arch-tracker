@@ -35,7 +35,11 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
 }
 
 async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
-    let table = procfs::ProcTable::read();
+    // (Every process is read only where tmux is between: its clients are elsewhere.)
+    let mut table = procfs::ProcTable::line_of(pid);
+    if table.iter().any(|s| s.comm.starts_with("tmux: server")) {
+        table = procfs::ProcTable::read();
+    }
     // One terminal started from another (or from a tmux pane): the session is in the nearest.
     let mut chain = to_terminal(&table, ancestors(&table, pid));
     if chain.is_empty() {

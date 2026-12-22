@@ -344,6 +344,20 @@ impl ProcTable {
         Self::from_procs(own_processes())
     }
 
+    /// Only a process and those that started it.
+    pub fn line_of(pid: u32) -> Self {
+        let mut procs: Vec<Stat> = vec![];
+        let mut cur = pid;
+        while cur > 1
+            && procs.len() < 64
+            && let Some(s) = stat(cur)
+        {
+            cur = s.ppid;
+            procs.push(s);
+        }
+        Self::from_procs(procs)
+    }
+
     pub fn from_procs(procs: Vec<Stat>) -> Self {
         let children = children_map(&procs);
         let index = procs.iter().enumerate().map(|(i, s)| (s.pid, i)).collect();

@@ -276,6 +276,16 @@ fn list_box(geo: &Geometry) -> Option<(f32, f32)> {
     Some((bx, lw as f32 - gap))
 }
 
+/// What the pointer changes in a frame. While the list is open Clawd's × stays, wherever the pointer
+/// is: nothing is drawn again as it goes from him to the list and away.
+fn held(geo: &Geometry, hover: Option<(usize, Part)>) -> Option<(usize, Part)> {
+    match hover {
+        Some((_, Part::Close | Part::Agent(_))) => hover,
+        _ if geo.list > 0 => Some((0, Part::Clawd)),
+        _ => hover,
+    }
+}
+
 /// The pet animation for a state: at work it runs, wanting you it waves, done it jumps (or, on an
 /// error, looks sorry), waiting for the usage limit it waits, asleep it idles.
 fn mood_of(state: State, failed: bool) -> Mood {
@@ -1268,6 +1278,7 @@ impl Art {
         fps: u32,
         now: i64,
     ) {
+        let hover = held(geo, hover);
         let pet = self.pet_ok(scale, geo, cells, rows);
         self.paint_under(pm, scale, geo);
         for j in &self.jobs(scale, geo, cells, rows, pet, now) {
@@ -1304,10 +1315,7 @@ impl Art {
             }
             _ => None,
         };
-        let hover = hover.map(|(i, p)| match p {
-            Part::Row(_) => (i, Part::List),
-            p => (i, p),
-        });
+        let hover = held(geo, hover);
         let drawn = self.compose_unlit(
             comp,
             (bw, bh),
@@ -1697,7 +1705,7 @@ impl Art {
             return;
         };
         let s = |v: f32| v * scale;
-        pill(
+        panel(
             pm,
             s(bx),
             s(ly as f32),
@@ -1834,7 +1842,7 @@ impl Art {
         );
         if let Some(f) = self.font() {
             let asc = f.ascent(px);
-            f.draw(
+            f.write(
                 pm,
                 &text,
                 cx - tw / 2.0,
@@ -2350,8 +2358,8 @@ impl Art {
         let head = list_head(geo.list_all);
         let px = s(11.5);
         if let Some(f) = self.font() {
-            let y = s(ly as f32 + LIST_PAD as f32 + 17.0);
-            f.draw(pm, &head, s(bx + 12.0), y, px, [150, 150, 150, 255]);
+            let y = s(ly as f32 + LIST_PAD as f32 + 17.0).round();
+            f.write(pm, &head, s(bx + 12.0), y, px, [150, 150, 150, 255]);
         }
         for (k, c) in rows.iter().take(geo.list).enumerate() {
             let (_, ry, _, rh) = geo.row_rect(k);
@@ -2359,7 +2367,7 @@ impl Art {
             let sw = sh * AREA.w / AREA.h;
             let tx = bx + 8.0 + sw + 8.0;
             let max = s(bx + bw - 10.0 - tx);
-            let base = s(ry as f32 + rh as f32 / 2.0 + 4.5);
+            let base = s(ry as f32 + rh as f32 / 2.0 + 4.5).round();
             let px = s(12.5);
             let agents = agents_at_work(c);
             let mut doing = format!("{} · {}", who(c), what(c, now));
@@ -2385,7 +2393,7 @@ impl Art {
             }
             let name = f.fit(&name, px, (max - doing_w).max(max * 0.3));
             let nw = f.width(&name, px);
-            f.draw(pm, &name, s(tx), base, px, [236, 236, 236, 255]);
+            f.write(pm, &name, s(tx), base, px, [236, 236, 236, 255]);
             let rest = f.fit(&format!("  {doing}"), px, (max - nw).max(0.0));
             let warm = matches!(c.state, State::Waiting | State::Done);
             let tone = if warm {
@@ -2393,7 +2401,7 @@ impl Art {
             } else {
                 [150, 150, 150, 255]
             };
-            f.draw(pm, &rest, s(tx) + nw, base, px, tone);
+            f.write(pm, &rest, s(tx) + nw, base, px, tone);
         }
     }
 
@@ -2417,7 +2425,7 @@ impl Art {
         if let Some(f) = self.font() {
             let tw = f.width(">_", px);
             let asc = f.ascent(px);
-            f.draw(
+            f.write(
                 pm,
                 ">_",
                 cx - tw / 2.0,
@@ -2460,7 +2468,7 @@ impl Art {
         if let Some(f) = self.font() {
             let tw = f.width(&text, px);
             let asc = f.ascent(px);
-            f.draw(
+            f.write(
                 pm,
                 &text,
                 cx - tw / 2.0,
@@ -2510,7 +2518,7 @@ impl Art {
             [44, 44, 44, 255],
             scale,
         );
-        f.draw(
+        f.write(
             pm,
             &text,
             bx + pad,
@@ -2518,6 +2526,63 @@ impl Art {
             px,
             [232, 232, 232, 255],
         );
+    }
+}
+
+/// A tall pill on an empty place. All of it between its round ends is one row over and over: only
+/// the ends and one such row are painted, the rest is copied.
+#[allow(clippy::too_many_arguments)]
+fn panel(
+    pm: &mut PixmapMut,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    fill: [u8; 4],
+    line: [u8; 4],
+    scale: f32,
+) {
+    let more = (h - 2.0 * r - 8.0).floor();
+    let (ox, oy) = (x.floor() - 1.0, y.floor() - 1.0);
+    let (sw, sh) = (w.ceil() + 3.0, (h - more).ceil() + 3.0);
+    let small = (more > 0.0)
+        .then(|| Pixmap::new(sw as u32, sh as u32))
+        .flatten();
+    let Some(mut p) = small else {
+        return pill(pm, x, y, w, h, r, fill, line, scale);
+    };
+    pill(
+        &mut p.as_mut(),
+        x - ox,
+        y - oy,
+        w,
+        h - more,
+        r,
+        fill,
+        line,
+        scale,
+    );
+    let (ox, oy, more) = (ox as i32, oy as i32, more as i32);
+    // The row that is the same up and down: past the round end and its line.
+    let mid = (r + 4.0).ceil() as i32;
+    let (from, to) = (sw as usize * 4, pm.width() as usize * 4);
+    // (What reaches past the frame's sides is left out.)
+    let (left, right) = (ox.max(0), (ox + sw as i32).min(pm.width() as i32));
+    if left >= right {
+        return;
+    }
+    let (skip, n) = ((left - ox) as usize * 4, (right - left) as usize * 4);
+    let height = pm.height() as i32;
+    let (src, dst) = (p.data(), pm.data_mut());
+    for k in 0..sh as i32 + more {
+        let at = oy + k;
+        if !(0..height).contains(&at) {
+            continue;
+        }
+        let k = if k <= mid { k } else { (k - more).max(mid) } as usize * from;
+        let at = at as usize * to + left as usize * 4;
+        dst[at..at + n].copy_from_slice(&src[k + skip..k + skip + n]);
     }
 }
 
@@ -2663,6 +2728,28 @@ mod tests {
         let mut v = stack(20);
         crate::overlay::fit_stack(&mut v, &ranked, 136, 50, 1.7);
         assert_eq!(v.iter().map(|c| c.pid).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn a_panel_is_the_pill_it_stands_for() {
+        for (x, y, w, h, scale) in [
+            (10.2, 8.5, 420.7, 530.4, 1.7),
+            (12.0, 6.0, 250.0, 98.0, 1.0),
+            (3.4, 5.1, 425.0, 40.0, 1.7),
+            (0.0, 6.0, 420.0, 300.0, 1.7),
+            (30.0, 0.0, 420.0, 560.0, 1.7),
+        ] {
+            let (fill, line) = ([11, 11, 11, 240], [44, 44, 44, 255]);
+            let mut a = Pixmap::new(450, 560).unwrap();
+            let mut b = a.clone();
+            let r = 11.0 * scale;
+            pill(&mut a.as_mut(), x, y, w, h, r, fill, line, scale);
+            panel(&mut b.as_mut(), x, y, w, h, r, fill, line, scale);
+            let far = (a.data().iter().zip(b.data())).map(|(p, q)| p.abs_diff(*q));
+            // (Where the frame cuts a corner off, a few pixels of its edge may differ.)
+            let few = if x < 1.0 || y < 1.0 { 140 } else { 0 };
+            assert!(far.filter(|d| *d > 1).count() <= few, "{w} x {h}");
+        }
     }
 
     #[test]
