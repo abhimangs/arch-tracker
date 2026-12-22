@@ -73,8 +73,35 @@ pub struct Fg {
     pub cwd: String,
 }
 
-/// Finds the remote-control socket of the kitty instance with this pid.
+/// The remote-control socket of the kitty instance with this pid. Remembered: /tmp can hold
+/// thousands of files, and this is asked every few seconds.
 pub fn socket_for(pid: i64) -> Option<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    type Known = std::collections::HashMap<i64, (Option<PathBuf>, std::time::Instant)>;
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    const NONE_FOR: Duration = Duration::from_secs(60);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_default();
+    let there = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket());
+    match known.get(&pid) {
+        Some((Some(p), _)) if there(p) => return Some(p.clone()),
+        Some((None, at)) if at.elapsed() < NONE_FOR => return None,
+        _ => {}
+    }
+    let found = find_socket(pid);
+    // (Those of kittys long gone aren't kept.)
+    known.retain(|_, (p, at)| p.as_ref().is_some_and(there) || at.elapsed() < NONE_FOR);
+    // (Its window shows before it listens: "none" says nothing of a kitty just started.)
+    let young = std::fs::metadata(format!("/proc/{pid}"))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < NONE_FOR / 2));
+    if found.is_some() || !young {
+        known.insert(pid, (found.clone(), std::time::Instant::now()));
+    }
+    found
+}
+
+fn find_socket(pid: i64) -> Option<PathBuf> {
     let mut dirs = vec![PathBuf::from("/tmp")];
     if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
         dirs.push(PathBuf::from(r));
@@ -119,6 +146,22 @@ fn has_pid_suffix(name: &str) -> bool {
 pub async fn ls(sock: &Path) -> Result<Vec<OsWindow>> {
     let data = command(sock, "ls", serde_json::json!({})).await?;
     Ok(serde_json::from_str(data.as_deref().unwrap_or("[]"))?)
+}
+
+/// The same of only the tab in front in each OS window: all that shows, at a fraction of the work
+/// (an answer about dozens of tabs is long, and this is asked every few seconds).
+pub async fn ls_front(sock: &Path) -> Result<Vec<OsWindow>> {
+    let front = serde_json::json!({"match_tab": "state:active"});
+    let osws: Vec<OsWindow> = match command(sock, "ls", front).await {
+        Ok(data) => serde_json::from_str(data.as_deref().unwrap_or("[]"))?,
+        // (An old kitty, say. One that doesn't answer won't the second time.)
+        Err(e) if e.to_string().starts_with("kitty refused") => vec![],
+        Err(e) => return Err(e),
+    };
+    if osws.is_empty() {
+        return ls(sock).await;
+    }
+    Ok(osws)
 }
 
 /// "kitty @ focus-window --match id:<id>": shows that pane, its tab and its OS window.

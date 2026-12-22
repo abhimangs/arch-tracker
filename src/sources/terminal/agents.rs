@@ -57,6 +57,16 @@ pub struct Scanner {
     clk_tck: f64,
 }
 
+impl Scanner {
+    /// Every process that is one of the tools, one that another started too (npm's).
+    pub fn tool_pids(&self) -> Vec<u32> {
+        (self.known.iter())
+            .filter(|(_, k)| k.2.is_some())
+            .map(|(p, _)| *p)
+            .collect()
+    }
+}
+
 impl Default for Scanner {
     fn default() -> Self {
         Scanner {
@@ -210,6 +220,7 @@ mod tests {
             stime: 0,
             cutime: 0,
             cstime: 0,
+            minflt: 0,
             start,
         }
     }

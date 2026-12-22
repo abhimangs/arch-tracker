@@ -79,6 +79,27 @@ pub(crate) async fn tmux(args: &[&str]) -> Option<std::process::Output> {
         .ok()
 }
 
+/// Which tmux server a client's command line names (-L name, -S path): to ask the same one.
+fn server_args(cmdline: &[String]) -> Vec<&str> {
+    let mut args = cmdline.iter().skip(1).map(String::as_str);
+    while let Some(o) = args.next().and_then(|a| a.strip_prefix('-')) {
+        // Several letters may share a dash; the one with a value ends them, the value after it or
+        // next.
+        let Some(i) = o.find(['L', 'S', 'c', 'f', 'T']) else {
+            continue;
+        };
+        let value = Some(&o[i + 1..])
+            .filter(|v| !v.is_empty())
+            .or_else(|| args.next());
+        match (&o[i..=i], value) {
+            ("L", Some(v)) => return vec!["-L", v],
+            ("S", Some(v)) => return vec!["-S", v],
+            _ => {}
+        }
+    }
+    vec![]
+}
+
 /// If the program is a tmux client, look through to the active pane of its session.
 async fn through_tmux(
     program: &str,
@@ -89,27 +110,17 @@ async fn through_tmux(
     if program != "tmux" {
         return None;
     }
-    let clients = tmux(&["list-clients", "-F", "#{client_pid} #{client_session}"]).await?;
+    let own = procfs::cmdline(pid);
+    let server = server_args(&own);
+    let tmux = async |args: &[&str]| tmux(&[&server, args].concat()).await;
+    // (A client's pane: the active one of its session.)
+    let clients = tmux(&["list-clients", "-F", "#{client_pid} #{pane_pid}"]).await?;
     let text = String::from_utf8_lossy(&clients.stdout);
-    let session = text.lines().find_map(|l| {
-        l.split_once(' ')
-            .filter(|(p, _)| p.parse::<u32>().ok() == Some(pid))
-            .map(|(_, s)| s.to_string())
+    let shell: u32 = text.lines().find_map(|l| {
+        let (client, pane) = l.split_once(' ')?;
+        let ours = client.parse::<u32>().ok() == Some(pid);
+        ours.then(|| pane.trim().parse().ok())?
     })?;
-    let panes = tmux(&[
-        "list-panes",
-        "-s",
-        "-t",
-        &session,
-        "-F",
-        "#{window_active}#{pane_active} #{pane_pid}",
-    ])
-    .await?;
-    let text = String::from_utf8_lossy(&panes.stdout);
-    let shell: u32 = text
-        .lines()
-        .find_map(|l| l.strip_prefix("11 "))
-        .and_then(|p| p.trim().parse().ok())?;
     let fg = procfs::stat(shell)
         .map(|s| if s.tpgid > 0 { s.tpgid as u32 } else { shell })
         .unwrap_or(shell);
@@ -136,7 +147,7 @@ pub async fn inspect(
     if cls.to_lowercase().contains("kitty")
         && let Some(sock) = kitty::socket_for(pid)
     {
-        match kitty::ls(&sock).await {
+        match kitty::ls_front(&sock).await {
             Ok(osws) => {
                 let pane = kitty::pick(&osws, focused, caption)?;
                 let mut fg: Vec<(u32, Vec<String>, String)> = pane
@@ -170,26 +181,11 @@ pub async fn inspect(
     inspect_proc(pid, tools, projects, procs).await
 }
 
-async fn inspect_proc(
-    term_pid: i64,
-    tools: &[Tool],
-    projects: &mut Projects,
-    procs: Option<&procfs::ProcTable>,
-) -> Option<TermInfo> {
-    if term_pid <= 0 {
-        return None;
-    }
-    let own;
-    let table = match procs {
-        Some(t) => t,
-        None => {
-            own = procfs::ProcTable::read();
-            &own
-        }
-    };
+/// The program in front in the shell of a terminal used last.
+fn in_front(table: &procfs::ProcTable, term: u32) -> Option<u32> {
     // Shells: direct children of the terminal that own a pty.
     let mut best: Option<(std::time::SystemTime, u32)> = None;
-    for &child in table.children_of(term_pid as u32) {
+    for &child in table.children_of(term) {
         let Some(s) = table.get(child) else {
             continue;
         };
@@ -204,7 +200,21 @@ async fn inspect_proc(
             best = Some((atime, fg));
         }
     }
-    let (_, fg) = best?;
+    best.map(|(_, fg)| fg)
+}
+
+async fn inspect_proc(
+    term_pid: i64,
+    tools: &[Tool],
+    projects: &mut Projects,
+    procs: Option<&procfs::ProcTable>,
+) -> Option<TermInfo> {
+    if term_pid <= 0 {
+        return None;
+    }
+    // (What is kept of the last look doesn't have a terminal that has just started.)
+    let fg = (procs.and_then(|t| in_front(t, term_pid as u32)))
+        .or_else(|| in_front(&procfs::ProcTable::read(), term_pid as u32))?;
     let (mut program, mut project, mut pid) =
         describe(fg, procfs::cmdline(fg), String::new(), tools, projects);
     if let Some((tp, tj, tpid)) = through_tmux(&program, pid, tools, projects).await {
@@ -223,6 +233,22 @@ async fn inspect_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tmux_clients_server_is_read_from_its_command() {
+        let of = |s: &str| {
+            let v: Vec<String> = s.split(' ').map(String::from).collect();
+            server_args(&v).join(" ")
+        };
+        assert_eq!(of("tmux attach"), "");
+        assert_eq!(of("tmux -L work new"), "-L work");
+        assert_eq!(of("tmux -2 -f x -S /run/s attach -t a"), "-S /run/s");
+        assert_eq!(of("tmux -Lwork"), "-L work");
+        assert_eq!(of("tmux -LTOOLS attach"), "-L TOOLS");
+        assert_eq!(of("tmux -f/x/TOOLS attach"), "");
+        assert_eq!(of("tmux -2L work attach"), "-L work");
+        assert_eq!(of("tmux attach -L no"), "");
+    }
 
     /// Run with: KITTY_PID=<pid> cargo test live_kitty -- --ignored --nocapture
     #[tokio::test(flavor = "current_thread")]

@@ -827,6 +827,7 @@ impl Tracker {
             }
         }
         self.usage.measure();
+        util::keep_small();
         if self.desktop_loaded.elapsed().as_secs() > 600 {
             self.desktop = Arc::new(DesktopIndex::load());
             self.desktop_loaded = Instant::now();
@@ -836,7 +837,7 @@ impl Tracker {
         }
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
         let procs = (self.paused.is_none() && !self.suspended).then(|| {
-            let agents: Vec<u32> = self.agents.iter().map(|a| a.pid).collect();
+            let agents = self.agent_scanner.tool_pids();
             Arc::new(self.procs.read(&agents))
         });
         self.look_for_locker(procs.as_deref());
@@ -2067,15 +2068,8 @@ struct SelfUsage {
 
 impl SelfUsage {
     fn measure(&mut self) {
-        if let Ok(s) = std::fs::read_to_string("/proc/self/statm")
-            && let Some(pages) = s
-                .split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse::<u64>().ok())
-        {
-            // SAFETY: sysconf has no preconditions.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
-            self.rss_bytes = pages * page;
+        if let Some(rss) = util::process_rss() {
+            self.rss_bytes = rss;
         }
         let (now, used) = (Instant::now(), util::process_cpu());
         if let Some((at, before)) = self.last {
@@ -2310,6 +2304,7 @@ mod tests {
             stime: 0,
             cutime: 0,
             cstime: 0,
+            minflt: 0,
             start: 0,
         }]);
         // Plasma says so itself: a lock screen process isn't looked for there.
@@ -2346,6 +2341,7 @@ mod tests {
             stime: 0,
             cutime: 0,
             cstime: 0,
+            minflt: 0,
             start: 0,
         };
         let mut t = test_tracker();

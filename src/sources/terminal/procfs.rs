@@ -14,6 +14,8 @@ pub struct Stat {
     pub stime: u64,
     pub cutime: u64,
     pub cstime: u64,
+    /// Memory pages it took: one that starts another mostly takes some, however little time it uses.
+    pub minflt: u64,
     /// Start time in clock ticks after boot.
     pub start: u64,
 }
@@ -41,6 +43,7 @@ fn parse_stat(pid: u32, s: &str) -> Option<Stat> {
         stime: g(15).parse().ok()?,
         cutime: g(16).parse().ok()?,
         cstime: g(17).parse().ok()?,
+        minflt: g(10).parse().unwrap_or(0),
         start: g(22).parse().unwrap_or(0),
     })
 }
@@ -108,6 +111,36 @@ pub fn own_processes() -> Vec<Stat> {
     out
 }
 
+/// When a process started (ms), as of `now`.
+pub fn start_ms(pid: u32, now: i64) -> Option<i64> {
+    // SAFETY: reads a system constant.
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let age = uptime_secs()? - stat(pid)?.start as f64 / tck;
+    Some(now - (age * 1000.0) as i64)
+}
+
+/// What a process started that still runs (the kernel keeps it per thread).
+pub fn started(pid: u32) -> Vec<u32> {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+    let mut out = vec![];
+    for t in threads.into_iter().flatten().flatten() {
+        let kids = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
+        out.extend(
+            kids.split_whitespace()
+                .filter_map(|p| p.parse::<u32>().ok()),
+        );
+    }
+    out
+}
+
+fn ours(pid: u32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid can't fail.
+    let uid = unsafe { libc::getuid() };
+    let m = std::fs::metadata(format!("/proc/{pid}")).ok()?;
+    Some(m.uid() == uid)
+}
+
 /// How often /proc is listed for processes that are new.
 const LIST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often every process is read again, whatever is known of it.
@@ -145,13 +178,28 @@ impl ProcCache {
 
     /// Reads again the known processes that matter. False: there are some not known yet.
     fn again(&mut self, agents: &[u32]) -> bool {
-        let hot = self.hot(agents);
+        // The terminals too (what the processes on a tty were started by): a new tab is theirs.
+        let mut hot = self.hot(agents);
+        // A terminal's shells are on another tty than itself (it has one when a shell started it).
+        let on_tty = self.seen.values().filter(|(s, _)| s.tty_nr != 0);
+        let terminals: Vec<u32> = on_tty
+            .filter_map(|(s, _)| self.seen.get(&s.ppid).filter(|(p, _)| p.tty_nr != s.tty_nr))
+            .map(|(p, _)| p.pid)
+            .collect();
+        hot.extend(terminals);
+        // Those that did something since the last look may have started others.
+        let mut look = vec![];
         self.seen.retain(|pid, (s, n)| {
             if *n >= SETTLED && s.tty_nr == 0 && !hot.contains(pid) {
                 return true;
             }
             match stat(*pid) {
                 Some(new) => {
+                    if hot.contains(pid)
+                        && (new.utime, new.stime, new.minflt) != (s.utime, s.stime, s.minflt)
+                    {
+                        look.push(*pid);
+                    }
                     *s = new;
                     *n = n.saturating_add(1);
                     true
@@ -159,6 +207,48 @@ impl ProcCache {
                 None => false,
             }
         });
+        // Several of them (each has dozens of threads, asked one by one): all of /proc is less.
+        if look.len() > 5 {
+            for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                if !self.seen.contains_key(&pid) && !self.foreign.contains(&pid) {
+                    match ours(pid) {
+                        Some(true) => {
+                            if let Some(s) = stat(pid) {
+                                self.seen.insert(pid, (s, 1));
+                            }
+                        }
+                        Some(false) => {
+                            self.foreign.insert(pid);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            look.clear();
+        }
+        while let Some(p) = look.pop() {
+            for kid in started(p) {
+                if self.seen.contains_key(&kid) || self.foreign.contains(&kid) {
+                    continue;
+                }
+                match ours(kid) {
+                    Some(true) => {
+                        if let Some(s) = stat(kid) {
+                            self.seen.insert(kid, (s, 1));
+                            look.push(kid);
+                        }
+                    }
+                    Some(false) => {
+                        self.foreign.insert(kid);
+                    }
+                    // It ended meanwhile.
+                    None => {}
+                }
+            }
+        }
         self.unknown(agents).all(|p| self.lost.contains(&p))
     }
 
@@ -363,6 +453,17 @@ mod tests {
         let _ = kid.kill();
         let _ = kid.wait();
         assert!(c.read(&[me]).get(kid.id()).is_none());
+        // What an agent that worked started since is there at once, not at the next list.
+        for (s, _) in c.seen.values_mut() {
+            s.utime = s.utime.wrapping_sub(1);
+        }
+        let mut kid = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(c.read(&[me]).get(kid.id()).is_some());
+        let _ = kid.kill();
+        let _ = kid.wait();
         // An agent not known yet is looked for at once.
         let mut kid = std::process::Command::new("sleep")
             .arg("30")

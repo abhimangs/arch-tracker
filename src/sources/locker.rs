@@ -172,6 +172,7 @@ mod tests {
             stime: 0,
             cutime: 0,
             cstime: 0,
+            minflt: 0,
             start: 0,
         }
     }
