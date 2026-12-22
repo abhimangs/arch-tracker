@@ -1027,6 +1027,13 @@ impl Tracker {
 
     /// Changes the pause state and persists it, so "pause until resumed" survives restarts.
     fn set_paused(&mut self, p: Option<Option<i64>>) {
+        if self.paused.is_some() && p.is_none() {
+            // The pause goes to the database at once: the agents' records are read by it, and what
+            // was written during the pause is left out.
+            let now = now_ms();
+            self.ledger.set_flag(Kind::Paused, false, now);
+            self.flush(now);
+        }
         self.paused = p;
         let v = p.map(|u| u.map_or("indefinite".to_string(), |t| t.to_string()));
         if let Err(e) = self.store.set_meta(PAUSE_KEY, v.as_deref()) {
@@ -2596,6 +2603,26 @@ mod tests {
         let m = util::next_local_midnight(now);
         assert!(m > now);
         assert!(m - now <= 25 * 3_600_000);
+    }
+
+    #[test]
+    fn a_pause_is_in_the_database_as_soon_as_it_ends() {
+        let mut t = test_tracker();
+        let now = now_ms();
+        t.control(Request::Pause { until_ms: None }, now - 9_000);
+        t.reconcile(now - 9_000);
+        t.control(Request::Resume, now);
+        let (from, to): (i64, i64) = t
+            .store
+            .conn
+            .query_row(
+                "SELECT start_ms, end_ms FROM spans WHERE kind = ?1",
+                [Kind::Paused as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(from, now - 9_000);
+        assert!(to >= now, "to its end, not to the last write");
     }
 
     #[test]

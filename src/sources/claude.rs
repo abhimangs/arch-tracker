@@ -233,6 +233,16 @@ pub(crate) struct Found {
     pub(crate) mtime_ns: i64,
 }
 
+/// Whether the transcripts were read before (by this version's rules).
+pub fn ever_read(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'claude_lines')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
 /// Reads what is new in every transcript, up to `budget` bytes, and stores the replies' usage.
 /// `keep_from`: replies older than this (ms) are skipped (general.keep_days).
 pub fn scan(conn: &mut Connection, roots: &[PathBuf], budget: u64, keep_from: i64) -> Result<Pass> {
@@ -889,8 +899,10 @@ mod tests {
             0
         );
         // An install from before line totals reads everything once more, counting nothing twice.
+        assert!(ever_read(&conn));
         conn.execute("DELETE FROM meta WHERE key = 'claude_lines'", [])
             .unwrap();
+        assert!(!ever_read(&conn));
         assert_eq!(scan(&mut conn, &[root], BUDGET, 0).unwrap().files, 2);
         let n: i64 = conn
             .query_row("SELECT count(*) FROM claude_usage", [], |r| r.get(0))

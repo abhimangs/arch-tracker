@@ -817,19 +817,17 @@ async fn api_claude(State(ctx): State<Ctx>, Params(q): Params<RangeQ>) -> Respon
     let path = ctx.web.db.clone();
     let viewer = ctx.web.viewer;
     // Still on the first read of Claude Code's history: the page says the totals will grow.
-    let reading = !viewer
-        && cfg.agents.claude_cost
-        && ctx
-            .web
-            .shared
-            .lock()
-            .map(|s| s.claude_scan.is_none_or(|p| !p.done))
-            .unwrap_or(false);
+    // (Before the first pass since the start: only if it was never read at all.)
+    let pass = ctx.web.shared.lock().ok().and_then(|s| s.claude_scan);
     let stats = cfg.agents.claude_cost && !viewer;
     blocking(move || {
         let conn = db(&path, viewer)?;
         let mut r = report::cost::claude(&conn, &cfg, &q.from, &q.to)?;
-        r.reading = reading;
+        r.reading = stats
+            && match pass {
+                Some(p) => !p.done,
+                None => !crate::sources::claude::ever_read(&conn),
+            };
         // Older than the transcripts: Claude Code's own statistics, when the range reaches there.
         if stats {
             r.earlier = report::cost::earlier(&conn, &cfg, &report::cost::stats_paths())?
