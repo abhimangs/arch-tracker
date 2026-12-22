@@ -417,9 +417,9 @@ app running, everything in one process, over one to three minutes each:
 | Away or locked | 0.001 % | 0.012 % | 18 MB |
 | You there, Clawd asleep or long done (he lies still) | 0.004 % | 0.06 % | 14 to 15 MB |
 | You there, Clawd at work | 0.010 % | 0.16 % | 15 to 16 MB |
-| You there, Clawd waiting for you | 0.009 to 0.010 % | 0.15 to 0.17 % | 16 to 19 MB |
+| You there, Clawd waiting for you | 0.009 to 0.010 % | 0.14 to 0.17 % | 14 to 19 MB |
 | You there, a Codex pet celebrating | 0.008 % | 0.13 % | 18 MB |
-| The list open | | | 14 to 21 MB |
+| The list open | | | 12 to 19 MB, 21 for a moment |
 
 Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
 systemd unit caps it at 64 MB. These are steady figures. Short bursts go higher: the first seconds
