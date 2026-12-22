@@ -312,6 +312,9 @@ fn live_note(s: &crate::overlay::sessions::Session) -> Note {
         format!("codex:{}", s.session_id)
     } else if s.desktop && !s.session_id.is_empty() {
         format!("desktop:{}", s.session_id)
+    } else if s.background {
+        let tool = if s.codex { "codex" } else { "claude" };
+        format!("background:{tool}:{}:{}", s.job, s.cwd)
     } else {
         format!("focus:{}", s.pid)
     };

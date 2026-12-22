@@ -256,8 +256,8 @@ async fn run(
                         let token = tokens.remove(&id);
                         // An agent's notice: its terminal, else its page in the dashboard.
                         if let Some(thread) = route.strip_prefix("codex:") {
-                            if let Some(link) = crate::overlay::desktop::codex_link(thread) {
-                                open_link(&link);
+                            if let Err(e) = crate::focus::chatgpt(&conn, thread).await {
+                                tracing::debug!("could not open the ChatGPT app: {e:#}");
                             }
                         } else if let Some(session) = route.strip_prefix("desktop:") {
                             let session = session.to_string();
@@ -267,6 +267,14 @@ async fn run(
                             .await;
                             if let Ok(link) = link {
                                 open_link(&link);
+                            }
+                        } else if let Some(bg) = route.strip_prefix("background:") {
+                            let mut f = bg.splitn(3, ':');
+                            let codex = f.next() == Some("codex");
+                            let (id, cwd) = (f.next().unwrap_or(""), f.next().unwrap_or(""));
+                            if let Err(e) = crate::focus::background(&conn, codex, id, cwd).await {
+                                tracing::debug!("could not open the background session: {e:#}");
+                                crate::tray::open_dashboard(&conn, &web, "agent/all/1", token).await;
                             }
                         } else if let Some(pid) = route.strip_prefix("focus:").and_then(|p| p.parse().ok()) {
                             if let Err(e) = crate::focus::agent(&conn, pid).await {

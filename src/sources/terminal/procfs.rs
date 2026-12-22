@@ -130,6 +130,10 @@ impl ProcTable {
         }
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Stat> {
+        self.procs.iter()
+    }
+
     pub fn get(&self, pid: u32) -> Option<&Stat> {
         self.index.get(&pid).map(|i| &self.procs[*i])
     }

@@ -379,17 +379,20 @@ fn spawn_overlay(
                     });
                 }
                 Out::OpenCodex(thread) => {
-                    if let Some(link) = crate::overlay::desktop::codex_link(&thread)
-                        && let Err(e) = tokio::process::Command::new("xdg-open")
-                            .arg(&link)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .await
-                    {
-                        tracing::debug!("could not open the ChatGPT app: {e:#}");
-                    }
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::focus::chatgpt(&conn, &thread).await {
+                            tracing::warn!("could not open the ChatGPT app: {e:#}");
+                        }
+                    });
+                }
+                Out::OpenBackground { codex, id, cwd } => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::focus::background(&conn, codex, &id, &cwd).await {
+                            tracing::warn!("could not open the background session: {e:#}");
+                        }
+                    });
                 }
                 Out::OpenSettings => {
                     crate::tray::open_dashboard(&conn, &web, "agent/claude/clawd", None).await;

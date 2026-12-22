@@ -71,8 +71,11 @@ pub struct Record {
     pub pid: u32,
     pub session_id: String,
     pub cwd: String,
-    /// "interactive" for a session in a terminal (or the Claude app's Code tab).
+    /// "interactive" for a session in a terminal (or the Claude app's Code tab), "bg" for one
+    /// that runs in the background (`claude --bg`, or sent out from `claude agents`).
     pub kind: Option<String>,
+    /// The name `claude attach` takes for a background session.
+    pub job_id: Option<String>,
     /// Where it runs: "cli", or "claude-desktop" for the Claude app.
     pub entrypoint: Option<String>,
     pub status: Option<String>,
@@ -107,6 +110,11 @@ pub struct Session {
     pub desktop: bool,
     /// A Codex session (its terminal's process), not Claude Code's.
     pub codex: bool,
+    /// It runs without a terminal: a click opens it in one.
+    pub background: bool,
+    /// What opens a background session: Claude Code's job, or Codex's conversation.
+    #[serde(skip)]
+    pub job: String,
     /// Its last turn stopped on an error (Codex says so).
     pub failed: bool,
     /// Claude Code's id for the conversation (a new one after /clear).
@@ -143,6 +151,8 @@ impl Session {
             agents: 0,
             desktop: false,
             codex: false,
+            background: false,
+            job: String::new(),
             failed: false,
             session_id: String::new(),
             status_at: None,
@@ -199,7 +209,8 @@ pub struct Remembered {
 }
 
 impl Table {
-    /// Applies a session file. Only sessions in a terminal ("interactive") are shown.
+    /// Applies a session file. Only sessions you talk to are shown: in a terminal ("interactive")
+    /// or in the background ("bg"), not `claude -p` runs.
     #[cfg(test)]
     pub fn apply(&mut self, r: &Record, now: i64) -> Applied {
         self.apply_with(r, now, |_| true)
@@ -216,7 +227,8 @@ impl Table {
         answered: impl FnOnce(i64) -> bool,
     ) -> Applied {
         let mut a = Applied::default();
-        if r.pid <= 1 || r.kind.as_deref().is_some_and(|k| k != "interactive") {
+        let background = matches!(r.kind.as_deref(), Some("bg" | "background"));
+        if r.pid <= 1 || !background && r.kind.as_deref().is_some_and(|k| k != "interactive") {
             return a;
         }
         let desktop = r
@@ -232,6 +244,14 @@ impl Table {
         a.changed |= a.created || !s.live;
         s.live = true;
         s.desktop = desktop;
+        s.background = background;
+        if background {
+            // The first part of its session's id, as Claude Code names its jobs.
+            s.job = r
+                .job_id
+                .clone()
+                .unwrap_or_else(|| r.session_id.split('-').next().unwrap_or("").to_string());
+        }
         if !r.cwd.is_empty() && s.cwd != r.cwd {
             s.cwd = r.cwd.clone();
             a.changed = true;
@@ -794,12 +814,23 @@ mod tests {
     }
 
     #[test]
-    fn only_terminal_sessions_and_nothing_guessed() {
+    fn sessions_you_talk_to_and_nothing_guessed() {
         let mut t = Table::default();
-        let mut bg = rec(8, "busy", None);
-        bg.kind = Some("background".into());
-        assert!(!t.apply(&bg, 0).changed);
+        // `claude -p` runs aren't.
+        let mut once = rec(8, "busy", None);
+        once.kind = Some("print".into());
+        assert!(!t.apply(&once, 0).changed);
         assert!(t.sessions.is_empty());
+        // One in the background is: a click opens it by its job's name.
+        let mut bg = rec(7, "waiting", Some("input needed"));
+        bg.kind = Some("bg".into());
+        bg.session_id = "ab12cd34-1111-4111-8111-111111111111".into();
+        assert!(t.apply(&bg, 0).created);
+        assert!(t.sessions[&7].background);
+        assert_eq!(t.sessions[&7].job, "ab12cd34");
+        bg.job_id = Some("ffee0011".into());
+        t.apply(&bg, 1);
+        assert_eq!(t.sessions[&7].job, "ffee0011");
         // No kind (an older file): shown.
         let mut old = rec(9, "busy", None);
         old.kind = None;

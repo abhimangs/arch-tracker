@@ -8,7 +8,8 @@
 //! says. The ChatGPT app (Codex's desktop app) uses the same server, so its conversations come
 //! along: they have no terminal process, and are told apart by the app's name for itself.
 
-use std::collections::HashMap;
+use super::pairs::Event;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 /// A frame bigger than this is not read (the overlay asks only for short answers).
 const FRAME_MAX: usize = 4 << 20;
 /// How long to wait before trying the server again: it isn't running, or went away.
+/// A server lost for less than this may just be restarting: its sessions stay as they were.
+pub const LEFT: Duration = Duration::from_secs(40);
 const RETRY_MIN: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 /// How long the server may take to answer the HTTP upgrade before the overlay gives up on it.
@@ -26,8 +29,9 @@ const UPGRADE_MAX: Duration = Duration::from_secs(5);
 const PARTIAL_MAX: usize = 16 << 20;
 
 /// What a conversation is doing, as the server says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Status {
+    #[default]
     Idle,
     Working,
     /// Waiting for you to approve a command or a change.
@@ -38,8 +42,15 @@ pub enum Status {
     Error,
 }
 
+impl Status {
+    /// In a turn (working, or waiting for you in one).
+    pub fn at_work(self) -> bool {
+        matches!(self, Status::Working | Status::Approval | Status::Answer)
+    }
+}
+
 /// An open conversation: of a terminal session, or of the ChatGPT app.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Thread {
     pub cwd: String,
     /// It runs in the ChatGPT app (Codex's desktop app), not in a terminal.
@@ -47,6 +58,12 @@ pub struct Thread {
     pub status: Status,
     /// Its last turn ran into the usage limit, which resets then (ms); None: unknown.
     pub limit: Option<Option<i64>>,
+    /// The conversation that sent it out: a subagent's.
+    pub parent: Option<String>,
+    /// What a subagent is called.
+    pub name: String,
+    /// When it last changed (ms).
+    pub recent: i64,
 }
 
 enum Conn {
@@ -73,13 +90,23 @@ pub struct Server {
     listing: Vec<String>,
     /// The ids of that list's requests: pages of an older list (asked again since) are ignored.
     list_ids: Vec<u64>,
-    /// Which conversation a thread/read was for.
-    reading: HashMap<u64, String>,
+    /// Which conversation a thread/read was for, and whether it is news (not from the list).
+    reading: HashMap<u64, (String, bool)>,
+    /// Conversations that are nobody's session (Codex's own, to name one).
+    ignored: HashSet<String>,
+    /// What was said of conversations since last taken (see take_events).
+    events: Vec<Event>,
+    /// The request for the usage limits a stopped turn asked for.
+    limits_id: Option<u64>,
     pub threads: HashMap<String, Thread>,
     /// When the plan's usage limits reset (ms), from the server's last report.
     resets: Option<i64>,
     /// The server has answered the overlay's hello: questions can go out.
     ready: bool,
+    /// The whole list of open conversations was read since.
+    listed: bool,
+    /// When it was lost, with conversations open.
+    left: Option<Instant>,
 }
 
 /// Codex's home: $CODEX_HOME, else ~/.codex.
@@ -204,12 +231,12 @@ fn status_of(v: &serde_json::Value) -> Option<Status> {
 
 /// Whether a conversation was started by the ChatGPT app ("Codex Desktop", "codex_work_desktop"),
 /// from the name the app gives the server.
-fn from_app(originator: &str) -> bool {
+pub fn from_app(originator: &str) -> bool {
     originator.to_ascii_lowercase().contains("desktop")
 }
 
 /// A reset time in ms, whether the server gave seconds or ms.
-fn ms(v: &serde_json::Value) -> Option<i64> {
+pub fn ms(v: &serde_json::Value) -> Option<i64> {
     let n = v.as_i64()?;
     // Saturating: the server's word for a time is not trusted to be sane.
     Some(if n < 100_000_000_000 {
@@ -237,9 +264,14 @@ impl Server {
             listing: vec![],
             list_ids: vec![],
             reading: HashMap::new(),
+            ignored: HashSet::new(),
+            events: vec![],
+            limits_id: None,
             threads: HashMap::new(),
             resets: None,
             ready: false,
+            listed: false,
+            left: None,
         }
     }
 
@@ -259,6 +291,38 @@ impl Server {
             Conn::Upgrading(_, since) => Some(since + UPGRADE_MAX),
             Conn::Open(_) => None,
         }
+    }
+
+    /// The server is there and has said which conversations are open and what each is.
+    pub fn settled(&self) -> bool {
+        self.ready && self.listed && self.reading.values().all(|(_, news)| *news)
+    }
+
+    pub fn connected(&self) -> bool {
+        matches!(self.conn, Conn::Open(_))
+    }
+
+    /// It went away a moment ago (an update restarts it) and may be back soon.
+    pub fn just_left(&self) -> bool {
+        self.left.is_some_and(|t| t.elapsed() < LEFT)
+    }
+
+    /// The conversations that opened or began a turn since last asked, in order.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Asks what a conversation is; `news`: it was just heard of.
+    fn ask(&mut self, thread: &str, news: bool) {
+        if self
+            .reading
+            .values()
+            .any(|(t, n)| t == thread && *n == news)
+        {
+            return;
+        }
+        let id = self.request("thread/read", serde_json::json!({"threadId": thread}));
+        self.reading.insert(id, (thread.to_string(), news));
     }
 
     /// Tries the server now rather than at the next retry: a Codex process has just started.
@@ -316,11 +380,18 @@ impl Server {
     fn down(&mut self) -> bool {
         let changed = !self.threads.is_empty();
         self.ready = false;
+        self.listed = false;
+        if changed {
+            self.left = Some(Instant::now());
+        }
         // Ids start again on the next connection.
         self.next_id = 1;
         self.init_id = None;
         self.threads.clear();
         self.reading.clear();
+        self.ignored.clear();
+        self.events.clear();
+        self.limits_id = None;
         self.listing.clear();
         self.list_ids.clear();
         self.inbuf.clear();
@@ -494,35 +565,73 @@ impl Server {
                     let listing = &self.listing;
                     self.threads.retain(|k, _| listing.contains(k));
                 }
-                for t in &page {
-                    let id = self.request("thread/read", serde_json::json!({"threadId": t}));
-                    self.reading.insert(id, t.clone());
+                for t in page
+                    .iter()
+                    .filter(|t| !self.ignored.contains(*t))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    self.ask(&t, false);
                 }
                 if let Some(c) = result["nextCursor"].as_str() {
                     let id = self.request("thread/loaded/list", serde_json::json!({"cursor": c}));
                     self.list_ids.push(id);
+                    return gone;
                 }
-                return gone;
+                let first = !std::mem::replace(&mut self.listed, true);
+                return gone || first && self.settled();
             }
-            if self.reading.remove(&id).is_some() {
-                return self.thread(&result["thread"]);
+            if let Some((t, news)) = self.reading.remove(&id) {
+                // The last answer awaited: what is open is known as a whole.
+                let changed = self.thread(&result["thread"]) | self.settled();
+                if news && let Some(k) = self.threads.get(&t) {
+                    let at = super::now_ms();
+                    self.events.push(Event::Opened(t.clone(), at));
+                    if k.status.at_work() {
+                        self.events.push(Event::Began(t, at));
+                    }
+                }
+                return changed;
             }
-            self.rate_limits(&result["rateLimits"]);
+            let full = self.rate_limits(&result["rateLimits"]);
+            // A turn stopped on an error, and the plan is used up: that was the error.
+            if self.limits_id == Some(id) {
+                self.limits_id = None;
+                if let Some(at) = full {
+                    let mut changed = false;
+                    for t in self.threads.values_mut() {
+                        if t.status == Status::Error && t.limit.is_none() {
+                            t.limit = Some(Some(at));
+                            changed = true;
+                        }
+                    }
+                    return changed;
+                }
+            }
             return false;
         }
         let p = &v["params"];
         match v["method"].as_str().unwrap_or("") {
             "thread/started" => {
                 // Started while a list is on its way: its pages may not name it, and it is open.
-                if let Some(id) = p["thread"]["id"].as_str() {
-                    self.heard_of(id);
+                let id = p["thread"]["id"].as_str().unwrap_or("").to_string();
+                if !id.is_empty() {
+                    self.heard_of(&id);
                 }
-                self.thread(&p["thread"])
+                let known = self.threads.contains_key(&id);
+                let changed = self.thread(&p["thread"]);
+                if !known && self.threads.contains_key(&id) {
+                    self.events.push(Event::Opened(id, super::now_ms()));
+                }
+                changed
             }
             "thread/status/changed" => {
                 let Some(id) = p["threadId"].as_str() else {
                     return false;
                 };
+                if self.ignored.contains(id) {
+                    return false;
+                }
                 if status_of(&p["status"]).is_some() {
                     self.heard_of(id);
                 }
@@ -530,25 +639,36 @@ impl Server {
                     (Some(st), Some(t)) => {
                         let was = t.status;
                         t.status = st;
+                        t.recent = super::now_ms();
+                        if st.at_work() && !was.at_work() {
+                            self.events.push(Event::Began(id.to_string(), t.recent));
+                        }
                         // At work again: whatever limit it had is over.
                         if st == Status::Working {
                             t.limit = None;
+                        }
+                        if st == Status::Error && was != st && self.limits_id.is_none() {
+                            let id =
+                                self.request("account/rateLimits/read", serde_json::json!(null));
+                            self.limits_id = Some(id);
                         }
                         was != st
                     }
                     (None, Some(_)) => self.threads.remove(id).is_some(),
                     (Some(_), None) => {
                         // A conversation not seen start (opened before): its folder first.
-                        let rid = self.request("thread/read", serde_json::json!({"threadId": id}));
-                        self.reading.insert(rid, id.to_string());
+                        self.ask(id, true);
                         false
                     }
                     (None, None) => false,
                 }
             }
-            "thread/closed" | "thread/deleted" | "thread/archived" => p["threadId"]
-                .as_str()
-                .is_some_and(|id| self.threads.remove(id).is_some()),
+            "thread/closed" | "thread/deleted" | "thread/archived" => {
+                p["threadId"].as_str().is_some_and(|id| {
+                    self.ignored.remove(id);
+                    self.threads.remove(id).is_some()
+                })
+            }
             "turn/completed" => {
                 let id = p["threadId"].as_str().unwrap_or("");
                 let error = p["turn"]["error"].to_string();
@@ -569,7 +689,8 @@ impl Server {
     }
 
     /// When the plan's limits reset: the soonest window that is used up, else the soonest.
-    fn rate_limits(&mut self, r: &serde_json::Value) {
+    /// Returns that of a used up one.
+    fn rate_limits(&mut self, r: &serde_json::Value) -> Option<i64> {
         let windows: Vec<&serde_json::Value> = ["primary", "secondary"]
             .iter()
             .map(|k| &r[*k])
@@ -584,15 +705,17 @@ impl Server {
         if let Some(at) = full.or(any) {
             self.resets = Some(at);
         }
+        full
     }
 
-    /// Adds or updates a conversation from the server's description of it. Subagents' and
-    /// throwaway conversations aren't sessions of their own.
+    /// Adds or updates a conversation from the server's description of it. Throwaway ones (Codex's
+    /// own, to name a conversation) aren't kept.
     fn thread(&mut self, t: &serde_json::Value) -> bool {
         let Some(id) = t["id"].as_str() else {
             return false;
         };
-        if t["parentThreadId"].is_string() || t["ephemeral"].as_bool() == Some(true) {
+        if t["ephemeral"].as_bool() == Some(true) {
+            self.ignored.insert(id.to_string());
             return false;
         }
         let Some(status) = status_of(&t["status"]) else {
@@ -603,6 +726,15 @@ impl Server {
             app: from_app(t["originator"].as_str().unwrap_or("")),
             status,
             limit: self.threads.get(id).and_then(|o| o.limit),
+            parent: t["parentThreadId"].as_str().map(String::from),
+            name: ["agentNickname", "agentRole"]
+                .iter()
+                .find_map(|k| t[*k].as_str())
+                .unwrap_or("")
+                .to_string(),
+            recent: ms(&t["recencyAt"])
+                .or_else(|| ms(&t["updatedAt"]))
+                .unwrap_or(0),
         };
         if self.threads.get(id) == Some(&new) {
             return false;
@@ -668,15 +800,44 @@ mod tests {
         s.message(&msg(r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":1795960000},"secondary":{"usedPercent":40,"resetsAt":1796300000}}}}"#), now);
         assert!(s.message(&msg(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"status":"failed","error":{"message":"limit","codexErrorInfo":"usageLimitExceeded"}}}}"#), now));
         assert_eq!(s.threads["t1"].limit, Some(Some(1_795_960_000_000)));
-        // Subagents and throwaway conversations are no sessions of their own.
-        assert!(!s.message(&msg(r#"{"method":"thread/started","params":{"thread":{"id":"t2","cwd":"/x","parentThreadId":"t1","status":{"type":"idle"}}}}"#), now));
+        // A subagent says whose it is; a throwaway conversation is nobody's.
+        assert!(s.message(&msg(r#"{"method":"thread/started","params":{"thread":{"id":"t2","cwd":"/x","parentThreadId":"t1","agentNickname":"Boyle","status":{"type":"idle"}}}}"#), now));
+        assert_eq!(s.threads["t2"].parent.as_deref(), Some("t1"));
+        assert_eq!(s.threads["t2"].name, "Boyle");
         assert!(!s.message(&msg(r#"{"method":"thread/started","params":{"thread":{"id":"t3","cwd":"/x","ephemeral":true,"status":{"type":"idle"}}}}"#), now));
+        s.outbuf.clear();
+        assert!(!s.message(&msg(r#"{"method":"thread/status/changed","params":{"threadId":"t3","status":{"type":"active","activeFlags":[]}}}"#), now));
+        assert!(s.outbuf.is_empty() && !s.threads.contains_key("t3"));
+        // What opened and what began a turn, in order, once.
+        let ev = s.take_events();
+        let names: Vec<(&str, bool)> = ev
+            .iter()
+            .map(|e| match e {
+                Event::Opened(id, _) => (id.as_str(), false),
+                Event::Began(id, _) => (id.as_str(), true),
+            })
+            .collect();
+        assert_eq!(names, [("t1", false), ("t1", true), ("t2", false)]);
+        assert!(s.take_events().is_empty());
         // It closes.
         assert!(s.message(
             &msg(r#"{"method":"thread/closed","params":{"threadId":"t1"}}"#),
             now
         ));
-        assert!(s.threads.is_empty());
+        assert!(!s.threads.contains_key("t1"));
+    }
+
+    #[test]
+    fn an_error_on_a_used_up_plan_is_its_limit() {
+        let mut s = server();
+        let now = Instant::now();
+        let msg = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        s.message(&msg(r#"{"method":"thread/started","params":{"thread":{"id":"t1","cwd":"/p","status":{"type":"active","activeFlags":[]}}}}"#), now);
+        s.message(&msg(r#"{"method":"thread/status/changed","params":{"threadId":"t1","status":{"type":"systemError"}}}"#), now);
+        assert!(sent(&s).contains("account/rateLimits/read"));
+        let id = s.limits_id.unwrap();
+        assert!(s.message(&msg(&format!(r#"{{"id":{id},"result":{{"rateLimits":{{"primary":{{"usedPercent":100,"resetsAt":1795960000}}}}}}}}"#)), now));
+        assert_eq!(s.threads["t1"].limit, Some(Some(1_795_960_000_000)));
     }
 
     #[test]
@@ -701,6 +862,7 @@ mod tests {
                 app: false,
                 status: Status::Idle,
                 limit: None,
+                ..Default::default()
             },
         );
         let id = s.next_id - 1;
@@ -760,6 +922,7 @@ mod tests {
                     app: false,
                     status: Status::Idle,
                     limit: None,
+                    ..Default::default()
                 },
             );
         }
@@ -792,6 +955,7 @@ mod tests {
                 app: false,
                 status: Status::Working,
                 limit: None,
+                ..Default::default()
             },
         );
         // Page 1 of the first list (id 2) has a cursor: "b" is read (id 4), page 2 asked (id 5).
@@ -883,7 +1047,7 @@ mod tests {
         let (rid, _) = s
             .reading
             .iter()
-            .find(|(_, t)| *t == "b")
+            .find(|(_, t)| t.0 == "b")
             .map(|(k, v)| (*k, v.clone()))
             .unwrap();
         let answer = format!(
@@ -896,7 +1060,7 @@ mod tests {
                 cwd: "/home/u/api".into(),
                 app: false,
                 status: Status::Working,
-                limit: None
+                ..Default::default()
             }
         );
         // The ChatGPT app's conversations say so.

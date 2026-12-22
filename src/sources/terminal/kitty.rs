@@ -117,6 +117,22 @@ pub async fn focus_window(sock: &Path, id: u64) -> Result<()> {
     .map(|_| ())
 }
 
+/// "kitty @ launch --type=tab": runs a program in a new tab of the window used last; the new
+/// pane's id.
+pub async fn launch_tab(sock: &Path, args: &[String], cwd: &str) -> Result<u64> {
+    let data = command(
+        sock,
+        "launch",
+        serde_json::json!({"args": args, "type": "tab", "cwd": cwd, "location": "default"}),
+    )
+    .await?;
+    data.as_deref()
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .context("kitty named no window")
+}
+
 /// One remote-control command; its answer's data.
 async fn command(sock: &Path, cmd: &str, payload: serde_json::Value) -> Result<Option<String>> {
     let fut = async {

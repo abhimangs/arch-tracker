@@ -65,7 +65,13 @@ const LABEL_W: u32 = 300;
 const LIST_HEAD: u32 = 26;
 const LIST_ROW: u32 = 30;
 const LIST_PAD: u32 = 6;
-pub const LIST_MAX: usize = 8;
+pub const LIST_MAX: usize = 14;
+
+/// How many rows of the list fit on a screen `height` high (the rest scroll).
+pub fn list_fits(height: i32) -> usize {
+    let room = (height as f32 * 0.8) as i32 - (LIST_HEAD + 2 * LIST_PAD) as i32;
+    ((room / LIST_ROW as i32).max(3) as usize).min(LIST_MAX)
+}
 
 /// Where labels go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,14 +186,10 @@ fn mood_of(state: State, failed: bool) -> Mood {
 }
 
 /// "4 open · 2 want you"
-fn list_head(rows: &[Cell]) -> String {
-    let want = rows
-        .iter()
-        .filter(|c| matches!(c.state, State::Waiting | State::Done))
-        .count();
+fn list_head((open, want): (usize, usize)) -> String {
     match want {
-        0 => format!("{} open", rows.len()),
-        n => format!("{} open · {n} want you", rows.len()),
+        0 => format!("{open} open"),
+        n => format!("{open} open · {n} want you"),
     }
 }
 
@@ -302,8 +304,21 @@ pub struct Cell {
     pub limit_until: Option<i64>,
     /// A Codex session: its pet plays (else Clawd, with Codex's mark).
     pub codex: bool,
+    /// It runs in a desktop app (a Codex one: ChatGPT).
+    pub app: bool,
+    /// It runs in the background, without a terminal.
+    pub background: bool,
     /// Its turn stopped on an error (Codex).
     pub failed: bool,
+}
+
+/// Whose session it is.
+fn who(c: &Cell) -> &'static str {
+    match (c.codex, c.app) {
+        (true, true) => "ChatGPT",
+        (true, false) => "Codex",
+        _ => "Claude",
+    }
 }
 
 /// What is under the pointer in a cell.
@@ -333,6 +348,9 @@ pub struct Geometry {
     pub upwards: bool,
     /// Rows in the list of sessions beside the column (0: no list).
     pub list: usize,
+    /// Sessions in the whole list, how many of them want you, and the first one on screen.
+    pub list_all: (usize, usize),
+    pub list_top: usize,
 }
 
 impl Geometry {
@@ -362,12 +380,17 @@ impl Geometry {
             labels_left,
             upwards,
             list: 0,
+            list_all: (0, 0),
+            list_top: 0,
         }
     }
 
-    /// With the list of sessions (`rows` of them, at most LIST_MAX) in the label area.
-    pub fn with_list(mut self, rows: usize) -> Geometry {
+    /// With the list of sessions (`rows` of them, at most LIST_MAX, from the `top`th) in the
+    /// label area; `all`: how many there are, and want you.
+    pub fn with_list(mut self, rows: usize, all: (usize, usize), top: usize) -> Geometry {
         self.list = rows.min(LIST_MAX);
+        self.list_all = all;
+        self.list_top = top;
         if self.list > 0 {
             self.label_w = LABEL_W;
         }
@@ -587,7 +610,10 @@ pub fn label(c: &Cell, now: i64) -> String {
         parts.push(c.project.clone());
     }
     if c.codex {
-        parts.push("Codex".into());
+        parts.push(who(c).into());
+    }
+    if c.background {
+        parts.push("background".into());
     }
     parts.push(what(c, now));
     match c.minis.iter().filter(|a| a.end.is_none()).count() {
@@ -1460,14 +1486,14 @@ impl Art {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (size, scale.to_bits(), geo, hover, labels, pet).hash(&mut h);
         if geo.list > 0 {
-            list_head(rows).hash(&mut h);
             for c in rows.iter().take(geo.list) {
                 (
                     &c.project,
                     what(c, now),
                     c.state,
                     agents_at_work(c),
-                    c.codex,
+                    who(c),
+                    c.background,
                 )
                     .hash(&mut h);
             }
@@ -1517,6 +1543,26 @@ impl Art {
             [44, 44, 44, 255],
             scale,
         );
+        // Longer than fits: where in it you are.
+        let (all, top) = (geo.list_all.0, geo.list_top);
+        if all > geo.list {
+            let (_, ry, _, _) = geo.row_rect(0);
+            let track = (geo.list as u32 * LIST_ROW) as f32;
+            let h = (track * geo.list as f32 / all as f32).max(18.0);
+            let y = ry as f32 + (track - h) * top as f32 / (all - geo.list) as f32;
+            let c = [84, 84, 84, 255];
+            pill(
+                pm,
+                s(bx + bw - 4.0),
+                s(y),
+                s(2.5),
+                s(h),
+                s(1.25),
+                c,
+                c,
+                scale,
+            );
+        }
         if let Some((_, Part::Row(k))) = hover
             && k < geo.list
         {
@@ -2114,7 +2160,7 @@ impl Art {
             return;
         };
         let s = |v: f32| v * scale;
-        let head = list_head(rows);
+        let head = list_head(geo.list_all);
         let px = s(11.5);
         if let Some(f) = self.font() {
             let y = s(ly as f32 + LIST_PAD as f32 + 17.0);
@@ -2129,21 +2175,23 @@ impl Art {
             let base = s(ry as f32 + rh as f32 / 2.0 + 4.5);
             let px = s(12.5);
             let agents = agents_at_work(c);
-            let mut doing = if c.codex {
-                format!("Codex · {}", what(c, now))
-            } else {
-                what(c, now)
-            };
+            let mut doing = format!("{} · {}", who(c), what(c, now));
+            // What it wants of you comes first; there is no room for both.
+            if c.background && c.state != State::Waiting {
+                doing += " · background";
+            }
             if agents > 0 {
                 doing += &format!(" · {agents} agent{}", if agents == 1 { "" } else { "s" });
             }
             let Some(f) = self.font() else { continue };
             let name = if c.project.is_empty() {
-                "Claude".to_string()
+                "~".to_string()
             } else {
                 c.project.clone()
             };
-            let name = f.fit(&name, px, max * 0.55);
+            // What it does is never cut for a long name.
+            let doing_w = f.width(&format!("  {doing}"), px);
+            let name = f.fit(&name, px, (max - doing_w).max(max * 0.3));
             let nw = f.width(&name, px);
             f.draw(pm, &name, s(tx), base, px, [236, 236, 236, 255]);
             let rest = f.fit(&format!("  {doing}"), px, (max - nw).max(0.0));
@@ -2385,6 +2433,8 @@ mod tests {
             minis: vec![],
             limit_until: None,
             codex: false,
+            app: false,
+            background: false,
             failed: false,
         }
     }
@@ -2538,7 +2588,11 @@ mod tests {
             cell(State::Done),
             cell(State::Working),
         ];
-        let g = Geometry::new(64, &[0], Labels::Hover, false, false).with_list(rows.len());
+        let g = Geometry::new(64, &[0], Labels::Hover, false, false).with_list(
+            rows.len(),
+            (rows.len(), 2),
+            0,
+        );
         let (w, h) = g.size();
         let cells = std::slice::from_ref(&top);
         let hover = Some((0, Part::Row(1)));
@@ -2640,7 +2694,7 @@ mod tests {
     #[test]
     fn the_list_of_sessions_sits_beside_clawd() {
         // From a top-right corner: the list on his left, level with his top.
-        let g = Geometry::new(64, &[0], Labels::Never, true, false).with_list(3);
+        let g = Geometry::new(64, &[0], Labels::Never, true, false).with_list(3, (3, 0), 0);
         let (w, h) = g.size();
         assert_eq!(w, 81 + LABEL_W);
         assert_eq!(h, LIST_PAD * 2 + LIST_HEAD + 3 * LIST_ROW);
@@ -2655,7 +2709,7 @@ mod tests {
         assert_eq!(g.hit(cx as f64 + 5.0, 30.0), Some((0, Part::Clawd)));
         assert!(g.input_rects().contains(&(lx, ly, lw, lh)));
         // From a bottom-left corner: on his right, level with his bottom, where he stays.
-        let g = Geometry::new(64, &[0], Labels::Never, false, true).with_list(5);
+        let g = Geometry::new(64, &[0], Labels::Never, false, true).with_list(5, (5, 0), 0);
         let (_, h) = g.size();
         let (lx, ly, _, lh) = g.list_rect().unwrap();
         assert_eq!(lx, 81);
@@ -2676,14 +2730,29 @@ mod tests {
                 Place::keeping((900, 500), (cx, cy), corner, out, (sw as i32, sh as i32))
             };
             let plain = Geometry::new(64, &[2], Labels::Never, left, up);
-            assert_eq!(place(&plain), place(&plain.clone().with_list(6)));
+            assert_eq!(place(&plain), place(&plain.clone().with_list(6, (6, 0), 0)));
         }
         assert_eq!(
             Geometry::new(64, &[0], Labels::Never, false, false)
-                .with_list(20)
+                .with_list(20, (20, 0), 0)
                 .list,
             LIST_MAX
         );
+    }
+
+    #[test]
+    fn a_long_list_shows_what_fits_and_how_many_there_are() {
+        assert_eq!(list_fits(2160), LIST_MAX);
+        assert!(list_fits(400) < LIST_MAX);
+        assert_eq!(list_fits(0), 3);
+        assert_eq!(list_head((12, 0)), "12 open");
+        assert_eq!(list_head((20, 3)), "20 open · 3 want you");
+        let mut c = cell(State::Working);
+        assert_eq!(who(&c), "Claude");
+        c.codex = true;
+        assert_eq!(who(&c), "Codex");
+        c.app = true;
+        assert_eq!(who(&c), "ChatGPT");
     }
 
     /// The list of sessions as it looks, raw RGBA at scale 2:
@@ -2715,7 +2784,11 @@ mod tests {
             ("list-right-corner", true, Some((0, Part::Row(1)))),
             ("list-left-corner", false, None),
         ] {
-            let g = Geometry::new(64, &[0], Labels::Hover, left, false).with_list(rows.len());
+            let g = Geometry::new(64, &[0], Labels::Hover, left, false).with_list(
+                rows.len(),
+                (rows.len(), 2),
+                0,
+            );
             let (w, h) = g.size();
             let mut p = Pixmap::new(w * 2, h * 2).unwrap();
             for t in [0, 400] {
@@ -3628,7 +3701,7 @@ mod tests {
                 let mut g = Geometry::new(64, &minis, Labels::Never, true, false);
                 let rows: Vec<Cell> = if list { cells.clone() } else { vec![] };
                 if list {
-                    g = g.with_list(rows.len());
+                    g = g.with_list(rows.len(), (rows.len(), 2), 0);
                 }
                 let (w, h) = g.size();
                 let (bw, bh) = (

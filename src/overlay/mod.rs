@@ -17,10 +17,12 @@
 pub mod agents;
 pub mod anim;
 pub mod codex;
+pub mod codex_log;
 pub mod desktop;
 pub mod draw;
 pub mod font;
 mod limit;
+pub mod pairs;
 pub mod pets;
 pub mod pictures;
 pub mod sessions;
@@ -76,6 +78,13 @@ const LIMIT_RECHECK: Duration = Duration::from_millis(600);
 pub const SIZE_MIN: u32 = 24;
 pub const SIZE_MAX: u32 = 256;
 const SIZE_STEP: i32 = 4;
+/// Codex opened a conversation: its terminal is looked for this long after (it may still be
+/// starting), once for a burst.
+const CODEX_SETTLE: Duration = Duration::from_millis(200);
+/// How long a terminal opened for a Codex conversation takes to show it.
+const CODEX_OPENS: Duration = Duration::from_millis(2500);
+/// Codex's own words send the overlay looking for new terminals at most this often.
+const CODEX_SCAN_EVERY: Duration = Duration::from_secs(2);
 /// How long a session whose file went away is not brought back from the process list (the
 /// process takes a moment to exit).
 const ENDED_GRACE: Duration = Duration::from_secs(10);
@@ -186,6 +195,13 @@ pub enum Out {
     OpenDesktop(String),
     /// Open this Codex conversation (its id) in the ChatGPT app.
     OpenCodex(String),
+    /// Open a session that runs in the background in a terminal: Codex's conversation or Claude
+    /// Code's job, and its folder.
+    OpenBackground {
+        codex: bool,
+        id: String,
+        cwd: String,
+    },
     Sessions(Vec<Session>),
     Status(Status),
     /// Clawd's new height (scrolled or slid): the daemon saves it as overlay.size.
@@ -307,6 +323,15 @@ pub fn session_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Codex's folder (a test's own in tests).
+fn codex_home() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = scratch() {
+        return d.join("codex");
+    }
+    codex::home()
+}
+
 /// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
 /// 10 s, 1 min, and 5 min from the fourth on.
 fn restart_wait(n: usize) -> Duration {
@@ -414,6 +439,11 @@ struct Runtime {
     /// the pointer has left.
     rows: Vec<Cell>,
     list_close_at: Option<Instant>,
+    /// The order of the open list: it doesn't change under the pointer. And its first row on
+    /// screen (the wheel scrolls it), its rows in all and how many of them want you.
+    list_order: Vec<u32>,
+    list_top: usize,
+    list_size: (usize, usize),
     /// The frame on screen, redrawn only where pictures move.
     comp: Composer,
     /// Held still (locked, away) or hidden (a fullscreen window in front).
@@ -426,8 +456,18 @@ struct Runtime {
     /// Codex's server (what its conversations do) and its terminal processes.
     codex: codex::Server,
     codex_procs: Vec<(u32, bool)>,
-    /// The Codex conversation each terminal process was given (see codex_thread).
-    codex_assigned: HashMap<u32, String>,
+    /// The Codex conversation each terminal shows.
+    pairs: pairs::Pairs,
+    /// Codex's lock folder, and the logs of terminals that run their conversation themselves.
+    logs: codex_log::Logs,
+    /// The subagents of Codex sessions.
+    codex_crews: HashMap<u32, agents::Crew>,
+    /// Servers the ChatGPT app runs for itself, and the conversations in them.
+    codex_apps: Vec<u32>,
+    app_threads: HashMap<String, codex::Thread>,
+    /// When to look for a new Codex terminal, and when that was last done.
+    codex_look: Option<Instant>,
+    codex_scanned: Option<Instant>,
     gov: Governor,
     /// When pointer events were last handled (the next burst waits POINTER_BATCH).
     pointer_seen: Option<Instant>,
@@ -562,9 +602,17 @@ fn interactive_claude(pid: u32) -> bool {
         return false;
     }
     let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    !args
-        .split(|b| *b == 0)
-        .any(|a| a == b"-p" || a == b"--print")
+    // Claude Code's own helpers, and its views of sessions that run elsewhere.
+    let not_one = args.split(|b| *b == 0).nth(1).is_some_and(|a| {
+        matches!(
+            a,
+            b"agents" | b"attach" | b"logs" | b"daemon" | b"bg-spare" | b"bg-pty-host"
+        )
+    });
+    !not_one
+        && !args
+            .split(|b| *b == 0)
+            .any(|a| a == b"-p" || a == b"--print")
 }
 
 /// The key of a ChatGPT app conversation among the sessions: from its id, above any pid (Linux's
@@ -591,8 +639,80 @@ fn interactive_codex(pid: u32) -> bool {
     !args.split(|b| *b == 0).any(|a| {
         matches!(
             a,
-            b"app-server" | b"exec" | b"e" | b"mcp-server" | b"login" | b"logout" | b"proto"
+            b"app-server"
+                | b"exec"
+                | b"e"
+                | b"mcp-server"
+                | b"login"
+                | b"logout"
+                | b"proto"
+                | b"agents"
+                | b"review"
+                | b"update"
+                | b"cloud"
+                | b"mcp"
         )
+    })
+}
+
+/// Codex's terminals: the outermost process of each.
+fn codex_terminals() -> Vec<u32> {
+    use crate::sources::terminal::procfs;
+    let procs = procfs::own_processes();
+    let is = |s: &procfs::Stat| s.comm.starts_with("codex") && s.tty_nr != 0;
+    procs
+        .iter()
+        .filter(|s| is(s) && !procs.iter().any(|p| p.pid == s.ppid && is(p)))
+        .map(|s| s.pid)
+        .filter(|p| interactive_codex(*p))
+        .collect()
+}
+
+/// The Codex servers programs run for themselves (the ChatGPT app), not the shared one: they
+/// listen to nobody else. Arguments are only looked at.
+fn codex_private_servers() -> Vec<u32> {
+    use crate::sources::terminal::procfs;
+    procfs::own_processes()
+        .iter()
+        .filter(|s| s.comm.starts_with("codex") && s.tty_nr == 0)
+        .filter(|s| {
+            let args = procfs::cmdline(s.pid);
+            args.iter().any(|a| a == "app-server")
+                && !args
+                    .iter()
+                    .any(|a| a == "daemon" || a == "proxy" || a.starts_with("--listen"))
+        })
+        .map(|s| s.pid)
+        .collect()
+}
+
+/// What tells which conversation a Codex terminal shows: where and when it started, when you last
+/// typed into it, and whether it goes on with an earlier one (its arguments are only looked at).
+fn codex_tui(pid: u32, busy: bool, now: i64) -> Option<pairs::Tui> {
+    use crate::sources::terminal::procfs;
+    let s = procfs::stat(pid)?;
+    // SAFETY: reads a system constant.
+    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let age = procfs::uptime_secs()? - s.start as f64 / tck;
+    let input = procfs::pts_path(s.tty_nr)
+        .and_then(|p| std::fs::metadata(p).ok()?.accessed().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    let args = procfs::cmdline(pid);
+    Some(pairs::Tui {
+        pid,
+        cwd: procfs::cwd(pid)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        start: now - (age * 1000.0) as i64,
+        input,
+        resumes: args.iter().any(|a| matches!(a.as_str(), "resume" | "fork")),
+        wants: args
+            .iter()
+            .skip_while(|a| *a != "resume")
+            .find(|a| pairs::born(a).is_some())
+            .cloned(),
+        busy,
     })
 }
 
@@ -768,6 +888,9 @@ impl Runtime {
             limit_checks: HashMap::new(),
             rows: vec![],
             list_close_at: None,
+            list_order: vec![],
+            list_top: 0,
+            list_size: (0, 0),
             comp: Composer::default(),
             frozen: false,
             quiet_hide: false,
@@ -775,7 +898,13 @@ impl Runtime {
             chatgpt_front: false,
             codex: codex::Server::new(),
             codex_procs: vec![],
-            codex_assigned: HashMap::new(),
+            pairs: pairs::Pairs::default(),
+            logs: codex_log::Logs::new(codex_home()),
+            codex_crews: HashMap::new(),
+            codex_apps: vec![],
+            app_threads: HashMap::new(),
+            codex_look: Some(Instant::now()),
+            codex_scanned: None,
             gov: Governor::new(),
             pointer_seen: None,
             out,
@@ -822,6 +951,7 @@ impl Runtime {
                 cpoll.events |= libc::POLLOUT;
             }
             fds.push(cpoll);
+            fds.push(pollfd(self.logs.fd()));
             let pids: Vec<u32> = self.pidfds.keys().copied().collect();
             for p in &pids {
                 fds.push(pollfd(self.pidfds[p].as_raw_fd()));
@@ -860,18 +990,43 @@ impl Runtime {
             }
             // Codex's server: what it said, or the next try to reach it.
             let codex_due = self.codex.retry_at().is_some_and(|t| Instant::now() >= t);
-            if (ready(4) || fds[4].revents & libc::POLLOUT != 0 || codex_due)
-                && self.codex.poll(Instant::now())
-            {
+            let mut codex_news = (ready(4) || fds[4].revents & libc::POLLOUT != 0 || codex_due)
+                && self.codex.poll(Instant::now());
+            if codex_news && self.codex.just_left() && !self.codex.connected() {
+                // Its sessions wait a moment for it to come back.
+                self.codex_look = Some(Instant::now() + codex::LEFT);
+            }
+            // Codex's lock folder and its terminals' own logs.
+            if ready(5) {
+                let heard = self.logs.events(now_ms());
+                if heard.opened && self.codex_look.is_none() {
+                    self.codex_look = Some(Instant::now() + CODEX_SETTLE);
+                }
+                codex_news |= heard.changed;
+            }
+            if self.logs.look_at().is_some_and(|t| t <= Instant::now()) {
+                codex_news |= self.logs.due();
+            }
+            if self.codex_look.is_some_and(|t| t <= Instant::now()) {
+                self.codex_look = None;
+                self.find_codex();
+                self.look_into_codex(now_ms());
+                self.codex.soon();
+                codex_news = true;
+            }
+            if codex_news {
                 self.sync_codex();
             }
             for (i, p) in pids.iter().enumerate() {
-                if ready(5 + i) {
+                if ready(6 + i) {
                     self.end(*p);
                 }
             }
             if self.agents.prune(now_ms()) {
                 self.dirty = true;
+            }
+            for c in self.codex_crews.values_mut() {
+                self.dirty |= c.prune(now_ms());
             }
             self.limits();
             if self.list_close_at.is_some_and(|t| Instant::now() >= t) {
@@ -895,12 +1050,17 @@ impl Runtime {
                     .values()
                     .map(|s| {
                         let mut s = s.clone();
-                        s.agents = self.agents.crew(s.pid).map_or(0, |c| c.working());
+                        s.agents = self.crew(s.pid).map_or(0, |c| c.working());
                         s
                     })
                     .collect();
                 let _ = self.out.send(Out::Sessions(sessions));
-                self.status.agents = self.agents.working();
+                self.status.agents = self.agents.working()
+                    + self
+                        .codex_crews
+                        .values()
+                        .map(|c| c.working())
+                        .sum::<usize>();
                 self.remember();
                 self.ensure_window();
                 self.layout();
@@ -926,6 +1086,9 @@ impl Runtime {
         let gone = self
             .agents
             .next_gone()
+            .into_iter()
+            .chain(self.codex_crews.values().filter_map(|c| c.next_gone()))
+            .min()
             .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 60_000) as u64));
         let limit_end = self
             .table
@@ -935,6 +1098,8 @@ impl Runtime {
             frame,
             self.read_after(now),
             self.codex.retry_at(),
+            self.codex_look,
+            self.logs.look_at(),
             self.list_close_at,
             limit_end,
             self.limit_checks.values().min().copied(),
@@ -1124,13 +1289,29 @@ impl Runtime {
                 }
             }
             Cmd::Codex(list) => {
-                if list != self.codex_procs {
+                // One it hasn't seen yet (its looks are seconds apart) stays while it runs.
+                let mut list = list;
+                for (pid, busy) in &self.codex_procs {
+                    if !list.iter().any(|(p, _)| p == pid) && interactive_codex(*pid) {
+                        list.push((*pid, *busy));
+                    }
+                }
+                list.sort_unstable();
+                let same = list
+                    .iter()
+                    .map(|l| l.0)
+                    .eq(self.codex_procs.iter().map(|l| l.0));
+                if same && self.logs.has_locks() && self.codex.settled() {
+                    // Only busier or quieter, and Codex itself says what each does.
+                    self.codex_procs = list;
+                } else if list != self.codex_procs {
                     self.codex_procs = list;
                     // A process started, stopped or began or ended work: what its conversation
                     // does is asked again (answers come in as they arrive).
                     // A Codex process may have just started its server: tried now, not in minutes.
                     self.codex.soon();
                     self.codex.relook();
+                    self.look_into_codex(now_ms());
                     self.sync_codex();
                 }
             }
@@ -1334,6 +1515,11 @@ impl Runtime {
         if !self.order.contains(&pid) {
             self.order.push(pid);
         }
+        self.watch_end(pid);
+    }
+
+    /// Hears of a process's end the moment it comes.
+    fn watch_end(&mut self, pid: u32) {
         if self.pidfds.contains_key(&pid) {
             return;
         }
@@ -1353,8 +1539,15 @@ impl Runtime {
         self.order.retain(|p| *p != pid);
         self.seen_at.remove(&pid);
         self.limit_checks.remove(&pid);
-        self.codex_assigned.remove(&pid);
+        self.pairs.forget(pid);
+        self.logs.forget(pid);
+        self.codex_crews.remove(&pid);
         self.pidfds.remove(&pid);
+        if self.codex_apps.contains(&pid) {
+            // The app was closed: its conversations go with it.
+            self.codex_apps.retain(|p| *p != pid);
+            self.codex_look = Some(Instant::now());
+        }
         self.ended.insert(pid, Instant::now());
         self.dirty = true;
     }
@@ -1391,18 +1584,59 @@ impl Runtime {
             .table
             .sessions
             .get(&pid)
-            .is_some_and(|s| s.codex && s.desktop && s.state == State::Idle)
+            .is_some_and(|s| s.codex && (s.desktop || s.background) && s.state == State::Idle)
         {
             self.end(pid);
         }
     }
 
-    /// Codex sessions: each Codex terminal process, its conversation's state from Codex's server
-    /// (the open conversation in the same folder), else whether the process is busy; and each
-    /// conversation of the ChatGPT app, from when it works until you have seen it finish.
+    /// Looks for Codex's terminals now (one has just opened a conversation) rather than at the
+    /// tracker's next look at the processes.
+    fn find_codex(&mut self) {
+        self.codex_scanned = Some(Instant::now());
+        let found = codex_terminals();
+        self.codex_procs.retain(|(p, _)| found.contains(p));
+        for p in found {
+            if !self.codex_procs.iter().any(|(q, _)| *q == p) {
+                self.codex_procs.push((p, false));
+            }
+        }
+        self.codex_procs.sort_unstable();
+        self.codex_apps = codex_private_servers();
+        for pid in self.codex_apps.clone() {
+            self.watch_end(pid);
+        }
+    }
+
+    /// Codex sessions: each Codex terminal, with what its conversation does (from Codex's server,
+    /// or from its own log when it runs the conversation itself); each conversation of the
+    /// ChatGPT app, and each that runs on the server without a terminal, from when it works until
+    /// you have seen it finish.
     fn sync_codex(&mut self) {
         let now = now_ms();
-        self.sync_codex_app(now);
+        // While it is still being read which conversations are open, the pairs stay as they are.
+        let whole = self.codex.settled();
+        let events = if whole {
+            self.codex.take_events()
+        } else {
+            vec![]
+        };
+        // News of a conversation no known terminal shows: its terminal may be a new one.
+        if self
+            .codex_scanned
+            .is_none_or(|t| t.elapsed() > CODEX_SCAN_EVERY)
+            && events.iter().any(|e| {
+                let (pairs::Event::Opened(id, _) | pairs::Event::Began(id, _)) = e;
+                self.pairs.holder(id).is_none()
+                    && self
+                        .codex
+                        .threads
+                        .get(id)
+                        .is_some_and(|t| !t.app && t.parent.is_none())
+            })
+        {
+            self.find_codex();
+        }
         let procs: Vec<(u32, bool)> = self
             .codex_procs
             .iter()
@@ -1413,31 +1647,160 @@ impl Runtime {
             .table
             .sessions
             .values()
-            .filter(|s| s.codex && !s.desktop && !procs.iter().any(|(p, _)| *p == s.pid))
+            .filter(|s| {
+                s.codex && !s.desktop && !s.background && !procs.iter().any(|(p, _)| *p == s.pid)
+            })
             .map(|s| s.pid)
             .collect();
         for pid in gone {
             self.end(pid);
         }
+        let tuis: Vec<pairs::Tui> = procs
+            .iter()
+            .filter(|(pid, _)| !self.logs.follows(*pid))
+            .filter_map(|(pid, busy)| codex_tui(*pid, *busy, now))
+            .collect();
+        let talks: Vec<pairs::Talk> = self
+            .codex
+            .threads
+            .iter()
+            .filter(|(_, t)| !t.app && t.parent.is_none())
+            .map(|(id, t)| pairs::Talk {
+                id: id.clone(),
+                cwd: t.cwd.clone(),
+                at_work: t.status.at_work(),
+                recent: t.recent,
+            })
+            .collect();
+        if whole {
+            self.pairs.heard(&events, &tuis, &talks);
+            self.pairs.settle(&tuis, &talks, now);
+        }
+        self.app_threads = self
+            .codex_apps
+            .iter()
+            .flat_map(|p| self.logs.threads(*p))
+            .filter(|(_, t)| t.app || t.parent.is_some())
+            .collect();
         for (pid, busy) in procs {
             self.codex_proc(pid, busy, now);
         }
+        self.sync_codex_loose(now);
     }
 
-    /// One Codex terminal process: its conversation's state (the open one in its folder), else
-    /// whether it is busy.
+    /// Looks into Codex's terminals the server says nothing of: they may run their conversation
+    /// themselves.
+    fn look_into_codex(&mut self, now: i64) {
+        self.logs.watch_locks();
+        let pids: Vec<u32> = self
+            .codex_procs
+            .iter()
+            .map(|(p, _)| *p)
+            .filter(|p| self.pairs.get(*p).is_none())
+            .chain(self.codex_apps.iter().copied())
+            .collect();
+        for pid in pids {
+            self.logs.look(pid, now);
+        }
+    }
+
+    /// The conversations a conversation sent out (and theirs).
+    fn codex_subs(&self, id: &str) -> Vec<(&String, &codex::Thread)> {
+        let mut v: Vec<(&String, &codex::Thread)> = vec![];
+        let mut of = vec![id];
+        while let Some(up) = of.pop() {
+            for (k, t) in self.codex.threads.iter().chain(&self.app_threads) {
+                if t.parent.as_deref() == Some(up) && !v.iter().any(|(x, _)| *x == k) {
+                    v.push((k, t));
+                    of.push(k);
+                }
+            }
+        }
+        v
+    }
+
+    /// What a conversation does, its subagents' questions included (they are asked in it).
+    fn codex_status(&self, id: &str, t: &codex::Thread) -> codex::Status {
+        if t.status != codex::Status::Working {
+            return t.status;
+        }
+        self.codex_subs(id)
+            .into_iter()
+            .map(|(_, s)| s.status)
+            .find(|s| matches!(s, codex::Status::Approval | codex::Status::Answer))
+            .unwrap_or(t.status)
+    }
+
+    /// Takes in which subagents a Codex session has: (id, name, at work).
+    fn codex_crew(&mut self, key: u32, subs: Vec<(String, String, bool)>, now: i64) {
+        if subs.is_empty() && !self.codex_crews.contains_key(&key) {
+            return;
+        }
+        let crew = self.codex_crews.entry(key).or_default();
+        for (id, a) in crew.agents.iter_mut() {
+            if a.end.is_none() && !subs.iter().any(|(k, _, w)| k == id && *w) {
+                a.end = Some((agents::End::Finished, now));
+                self.dirty = true;
+            }
+        }
+        for (id, name, _) in subs.into_iter().filter(|(_, _, w)| *w) {
+            if crew.agents.get(&id).is_some_and(|a| a.end.is_none()) {
+                continue;
+            }
+            crew.agents.insert(
+                id.clone(),
+                agents::Agent {
+                    id,
+                    kind: "subagent".into(),
+                    what: name,
+                    depth: 1,
+                    since: now,
+                    end: None,
+                },
+            );
+            self.dirty = true;
+        }
+    }
+
+    /// The subagents of a session, Claude Code's or Codex's.
+    fn crew(&self, pid: u32) -> Option<&agents::Crew> {
+        self.agents.crew(pid).or_else(|| self.codex_crews.get(&pid))
+    }
+
+    /// One Codex terminal: what its conversation does.
     fn codex_proc(&mut self, pid: u32, busy: bool, now: i64) {
-        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let thread = self.codex_thread(pid, busy, &cwd);
-        let status = thread.as_ref().map(|t| t.status);
-        let limit = thread.and_then(|t| t.limit);
+        let id = self.pairs.get(pid).cloned();
+        let thread = id
+            .as_ref()
+            .and_then(|id| self.codex.threads.get(id).cloned());
+        let own = self.logs.status(pid);
+        let status = match (&id, &thread, own) {
+            (_, _, Some(st)) => Some(st),
+            (Some(id), Some(t), _) => Some(self.codex_status(id, t)),
+            // An older Codex, which says nothing: whether its process is busy.
+            _ if !self.logs.has_locks() => None,
+            // The server went away for a moment (an update): as it was.
+            _ if self.table.sessions.contains_key(&pid)
+                && (self.codex.just_left() || self.codex.connected() && !self.codex.settled()) =>
+            {
+                return;
+            }
+            _ => Some(codex::Status::Idle),
+        };
+        let cwd = match &thread {
+            Some(t) if !t.cwd.is_empty() => t.cwd.clone(),
+            _ => std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
         let a = self.table.codex(pid, &cwd, status, busy, now);
         if a.created {
             self.track(pid);
         }
         self.dirty |= a.changed;
+        let limit = thread
+            .and_then(|t| t.limit)
+            .or_else(|| self.logs.limit(pid));
         if let Some(Some(until)) = limit {
             self.dirty |= self.table.limited(pid, until, now);
         }
@@ -1445,79 +1808,45 @@ impl Runtime {
         if a.changed {
             self.finished(pid);
         }
-    }
-
-    /// The Codex conversation of one terminal process: the one it had before (while it is still
-    /// open in its folder), else one no other process has. Among those, a working one goes to a
-    /// busy process and an idle one to the rest. When every one is taken, the first is shared.
-    fn codex_thread(&mut self, pid: u32, busy: bool, cwd: &str) -> Option<codex::Thread> {
-        let mut here: Vec<(&String, &codex::Thread)> = self
-            .codex
-            .threads
-            .iter()
-            .filter(|(_, t)| !t.app && !cwd.is_empty() && t.cwd == cwd)
-            .collect();
-        // Sorted, so that the same processes get the same conversations every time.
-        here.sort_by(|a, b| a.0.cmp(b.0));
-        let kept = self
-            .codex_assigned
-            .get(&pid)
-            .filter(|id| here.iter().any(|(k, _)| k == id))
-            .cloned();
-        let id = match kept {
-            Some(id) => id,
-            None => {
-                let taken: Vec<&String> = self
-                    .codex_assigned
-                    .iter()
-                    .filter(|(p, _)| **p != pid)
-                    .map(|(_, id)| id)
-                    .collect();
-                let free: Vec<(&String, &codex::Thread)> = here
-                    .iter()
-                    .copied()
-                    .filter(|(k, _)| !taken.contains(k))
-                    .collect();
-                let at_work = |t: &codex::Thread| {
-                    matches!(
-                        t.status,
-                        codex::Status::Working | codex::Status::Approval | codex::Status::Answer
-                    ) == busy
-                };
-                let pick = free
-                    .iter()
-                    .find(|(_, t)| at_work(t))
-                    .or(free.first())
-                    .or(here.first());
-                match pick {
-                    Some((k, _)) => (*k).clone(),
-                    None => {
-                        self.codex_assigned.remove(&pid);
-                        return None;
-                    }
-                }
-            }
+        let subs = match &id {
+            Some(id) => self
+                .codex_subs(id)
+                .into_iter()
+                .map(|(k, t)| (k.clone(), t.name.clone(), t.status.at_work()))
+                .collect(),
+            None => self
+                .logs
+                .subs(pid)
+                .into_iter()
+                .map(|s| (s.id, s.name, s.working))
+                .collect(),
         };
-        self.codex_assigned.insert(pid, id.clone());
-        self.codex.threads.get(&id).cloned()
+        self.codex_crew(pid, subs, now);
     }
 
-    /// The ChatGPT app's conversations: each its own session, keyed by a number no process has
-    /// (above the kernel's largest pid). One shows once it works (the app keeps idle ones open
-    /// by the dozen), and leaves when it closes or once you have seen it finish.
-    fn sync_codex_app(&mut self, now: i64) {
+    /// Conversations without a terminal of their own: the ChatGPT app's, and those Codex's server
+    /// runs in the background (sent out from `codex agents`, or whose terminal was closed). Each
+    /// is its own session, keyed by a number no process has (above the kernel's largest pid). One
+    /// shows once it works (the app keeps idle ones open by the dozen), and leaves when it closes
+    /// or once you have seen it finish.
+    fn sync_codex_loose(&mut self, now: i64) {
         let open: Vec<(u32, String, codex::Thread)> = self
             .codex
             .threads
             .iter()
-            .filter(|(_, t)| t.app)
+            .chain(&self.app_threads)
+            .filter(|(id, t)| t.parent.is_none() && (t.app || self.pairs.holder(id).is_none()))
             .map(|(id, t)| (app_key(id), id.clone(), t.clone()))
             .collect();
         let gone: Vec<u32> = self
             .table
             .sessions
             .values()
-            .filter(|s| s.codex && s.desktop && !open.iter().any(|(k, _, _)| *k == s.pid))
+            .filter(|s| {
+                s.codex && (s.desktop || s.background) && !open.iter().any(|(k, _, _)| *k == s.pid)
+            })
+            // The server went away for a moment (an update): its sessions wait for it.
+            .filter(|_| !self.codex.just_left() || self.codex.settled())
             .map(|s| s.pid)
             .collect();
         for key in gone {
@@ -1525,17 +1854,16 @@ impl Runtime {
         }
         for (key, id, t) in open {
             let shown = self.table.sessions.contains_key(&key);
-            let at_work = matches!(
-                t.status,
-                codex::Status::Working | codex::Status::Approval | codex::Status::Answer
-            );
-            if !shown && !at_work {
+            if !shown && !t.status.at_work() {
                 continue;
             }
-            let a = self.table.codex(key, &t.cwd, Some(t.status), false, now);
+            let status = self.codex_status(&id, &t);
+            let a = self.table.codex(key, &t.cwd, Some(status), false, now);
             if let Some(s) = self.table.sessions.get_mut(&key) {
-                s.desktop = true;
-                s.session_id = id;
+                s.desktop = t.app;
+                s.background = !t.app;
+                s.job = id.clone();
+                s.session_id = id.clone();
             }
             if a.created {
                 self.ended.remove(&key);
@@ -1551,6 +1879,12 @@ impl Runtime {
             if a.changed {
                 self.finished(key);
             }
+            let subs = self
+                .codex_subs(&id)
+                .into_iter()
+                .map(|(k, t)| (k.clone(), t.name.clone(), t.status.at_work()))
+                .collect();
+            self.codex_crew(key, subs, now);
             if self
                 .table
                 .sessions
@@ -1574,11 +1908,20 @@ impl Runtime {
     fn open(&mut self, pid: u32) {
         let out = match self.table.sessions.get(&pid) {
             Some(s) if s.desktop && s.codex => Out::OpenCodex(s.session_id.clone()),
+            Some(s) if s.background => Out::OpenBackground {
+                codex: s.codex,
+                id: s.job.clone(),
+                cwd: s.cwd.clone(),
+            },
             Some(s) if s.desktop && !s.session_id.is_empty() => {
                 Out::OpenDesktop(s.session_id.clone())
             }
             _ => Out::Jump(pid),
         };
+        if matches!(out, Out::OpenBackground { codex: true, .. }) {
+            // The terminal that opens it takes its place.
+            self.codex_look = Some(Instant::now() + CODEX_OPENS);
+        }
         let _ = self.out.send(out);
         if self.table.looking_at(pid, now_ms()) {
             self.dirty = true;
@@ -1703,28 +2046,52 @@ impl Runtime {
             project: project_name(&s.cwd),
             count,
             wanting,
-            minis: self
-                .agents
-                .crew(s.pid)
-                .map(|c| c.shown())
-                .unwrap_or_default(),
+            minis: self.crew(s.pid).map(|c| c.shown()).unwrap_or_default(),
             limit_until: s.limit_until,
             codex: s.codex,
+            app: s.desktop,
+            background: s.background,
             failed: s.failed,
         }
     }
 
     /// The list of sessions on hover: with one Clawd for several sessions, while the pointer is
-    /// on him or the list (and a moment after it leaves), every session, most wanted first.
-    fn list_rows(&self) -> Vec<Cell> {
+    /// on him or the list (and a moment after it leaves), every session, most wanted first as of
+    /// when it opened (new ones come last: no row moves away from under a click). The part of it
+    /// that fits on a screen `height` high.
+    fn list_rows(&mut self, height: i32) -> Vec<Cell> {
         let open = self.drag.is_none()
             && (self.hover.is_some() || self.list_close_at.is_some_and(|t| Instant::now() < t));
         if self.settings.stacked || !open || self.table.sessions.len() < 2 {
+            self.list_order.clear();
+            self.list_top = 0;
+            self.list_size = (0, 0);
             return vec![];
         }
-        self.table
-            .ranked()
-            .into_iter()
+        self.list_order
+            .retain(|p| self.table.sessions.contains_key(p));
+        let ranked: Vec<u32> = self.table.ranked().iter().map(|s| s.pid).collect();
+        for p in ranked {
+            if !self.list_order.contains(&p) {
+                self.list_order.push(p);
+            }
+        }
+        let wanting = self
+            .table
+            .sessions
+            .values()
+            .filter(|s| matches!(s.state, State::Waiting | State::Done))
+            .count();
+        self.list_size = (self.list_order.len(), wanting);
+        let fits = draw::list_fits(height);
+        self.list_top = self
+            .list_top
+            .min(self.list_order.len().saturating_sub(fits));
+        self.list_order
+            .iter()
+            .skip(self.list_top)
+            .take(fits)
+            .filter_map(|p| self.table.sessions.get(p))
             .map(|s| self.cell(s, 1, 0))
             .collect()
     }
@@ -1755,8 +2122,11 @@ impl Runtime {
             return;
         }
         let corner = self.saved.place.corner;
-        self.rows = self.list_rows();
-        let geo = self.geometry(corner).with_list(self.rows.len());
+        let height = self.win.as_ref().map_or(1080, |w| w.output_size().1);
+        self.rows = self.list_rows(height);
+        let geo = self
+            .geometry(corner)
+            .with_list(self.rows.len(), self.list_size, self.list_top);
         let (nx, ny, _, _) = geo.cell_rect(0);
         // Clawd stays put on screen when the label area (or a wider row of agents) comes or
         // goes around him: the pointer's place on the surface moves instead.
@@ -1939,6 +2309,23 @@ impl Runtime {
                     self.comp.clear();
                     self.status.shown = false;
                     self.dirty = true;
+                }
+                UiEvent::Scroll(notches)
+                    if self
+                        .hover
+                        .and_then(|(x, y)| self.geo.as_ref()?.hit(x, y))
+                        .is_some_and(|(_, p)| matches!(p, Part::List | Part::Row(_))) =>
+                {
+                    // Over the list: its rows, when they don't all fit.
+                    let last = self.list_size.0.saturating_sub(self.rows.len());
+                    let top = self
+                        .list_top
+                        .saturating_add_signed(notches as isize)
+                        .min(last);
+                    if top != self.list_top {
+                        self.list_top = top;
+                        self.dirty = true;
+                    }
                 }
                 UiEvent::Scroll(notches) => {
                     // Up makes him bigger, a few pixels a notch.
@@ -2197,6 +2584,7 @@ mod tests {
         // not this test's business.
         rt.codex = codex::Server::at(dir.join("codex.sock"));
         let _ = rt.codex.poll(Instant::now());
+        rt.codex_look = None;
         // Held still and moving again with no window (no session since start): no frame is due,
         // so the loop may sleep (a 0 wait here spun the thread at 100 %).
         rt.command(Cmd::Quiet {
@@ -2230,49 +2618,92 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let settings = Settings::from_config(&crate::config::Config::default().overlay);
         let mut rt = Runtime::new(settings, tx);
-        let thread = |status| codex::Thread {
+        // Codex says which conversation is whose (its lock folder): what a terminal's process
+        // does never makes one up.
+        std::fs::create_dir_all(dir.join("codex/thread-writer-locks")).unwrap();
+        rt.logs = codex_log::Logs::new(codex_home());
+        let thread = |status, recent| codex::Thread {
             cwd: "/p/demo".into(),
-            app: false,
             status,
-            limit: None,
+            recent,
+            ..Default::default()
         };
-        rt.codex
+        let mut kids: Vec<std::process::Child> = (0..2)
+            .map(|_| {
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let (a, b) = (kids[0].id(), kids[1].id());
+        rt.codex_proc(a, true, 5);
+        assert_eq!(rt.table.sessions[&a].state, State::Idle);
+        // Each shows its own conversation's work.
+        for (id, st) in [("t1", codex::Status::Idle), ("t2", codex::Status::Working)] {
+            rt.codex.threads.insert(id.into(), thread(st, 1));
+        }
+        let tui = |pid, busy| pairs::Tui {
+            pid,
+            cwd: "/p/demo".into(),
+            start: 0,
+            input: 0,
+            resumes: true,
+            wants: None,
+            busy,
+        };
+        let talks: Vec<pairs::Talk> = rt
+            .codex
             .threads
-            .insert("t1".into(), thread(codex::Status::Idle));
-        rt.codex
-            .threads
-            .insert("t2".into(), thread(codex::Status::Working));
-        let (a, b) = (4_000_011, 4_000_012);
-        // The busy process gets the working conversation, the other the idle one.
-        assert_eq!(
-            rt.codex_thread(a, true, "/p/demo").unwrap().status,
-            codex::Status::Working
+            .iter()
+            .map(|(id, t)| pairs::Talk {
+                id: id.clone(),
+                cwd: t.cwd.clone(),
+                at_work: t.status.at_work(),
+                recent: t.recent,
+            })
+            .collect();
+        rt.pairs.settle(&[tui(a, true), tui(b, false)], &talks, 10);
+        rt.codex_proc(a, false, 10);
+        rt.codex_proc(b, true, 10);
+        assert_eq!(rt.table.sessions[&a].state, State::Working);
+        assert_eq!(rt.table.sessions[&b].state, State::Idle);
+        // A subagent's question is the session's; the subagent shows beside it.
+        rt.codex.threads.insert(
+            "s1".into(),
+            codex::Thread {
+                parent: Some("t2".into()),
+                name: "Boyle".into(),
+                status: codex::Status::Approval,
+                ..Default::default()
+            },
         );
-        assert_eq!(
-            rt.codex_thread(b, false, "/p/demo").unwrap().status,
-            codex::Status::Idle
-        );
-        // Each keeps its own, however it is asked later.
-        assert_eq!(
-            rt.codex_thread(a, false, "/p/demo").unwrap().status,
-            codex::Status::Working
-        );
-        assert_eq!(
-            rt.codex_thread(b, true, "/p/demo").unwrap().status,
-            codex::Status::Idle
-        );
-        // A process that ends frees its conversation.
+        rt.codex_proc(a, false, 20);
+        assert_eq!(rt.table.sessions[&a].state, State::Waiting);
+        assert_eq!(rt.crew(a).unwrap().working(), 1);
+        rt.codex.threads.get_mut("s1").unwrap().status = codex::Status::Idle;
+        rt.codex_proc(a, false, 30);
+        assert_eq!(rt.crew(a).unwrap().working(), 0);
+        assert_eq!(rt.table.sessions[&a].state, State::Working);
+        // A process that ends frees its conversation, which then goes on in the background.
         rt.end(a);
-        assert!(!rt.codex_assigned.contains_key(&a));
-        assert_eq!(rt.codex_assigned.get(&b).map(String::as_str), Some("t1"));
-        // Another folder's conversation is never picked.
-        assert!(rt.codex_thread(4_000_013, false, "/p/other").is_none());
-        // A single conversation in the folder is shared by all its processes, as before.
+        assert_eq!(rt.pairs.holder("t2"), None);
+        rt.sync_codex_loose(40);
+        let bg = &rt.table.sessions[&app_key("t2")];
+        assert!(bg.background && bg.codex && !bg.desktop);
+        assert_eq!((bg.state, bg.job.as_str()), (State::Working, "t2"));
+        // Finished and seen, it leaves; an idle one never shows.
+        rt.codex.threads.get_mut("t2").unwrap().status = codex::Status::Idle;
+        rt.sync_codex_loose(50);
+        assert_eq!(rt.table.sessions[&app_key("t2")].state, State::Done);
         rt.codex.threads.remove("t2");
-        assert_eq!(
-            rt.codex_thread(a, true, "/p/demo").unwrap().status,
-            codex::Status::Idle
-        );
+        rt.sync_codex_loose(60);
+        assert!(!rt.table.sessions.contains_key(&app_key("t2")));
+        assert!(!rt.table.sessions.contains_key(&app_key("s1")));
+        for k in &mut kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2500,8 +2931,9 @@ mod tests {
             cwd: dir.to_string_lossy().into_owned(),
             app: false,
             status,
-            limit: None,
+            ..Default::default()
         };
+        rt.pairs.give(p, "t");
         rt.command(Cmd::Looking(Some(p)));
         rt.codex
             .threads
