@@ -1602,6 +1602,18 @@ impl Runtime {
 
     /// The session is over (its file went away, or its process did).
     fn end(&mut self, pid: u32) {
+        // A Codex terminal: what its conversation still does goes on in Codex's server, and shows
+        // on its own from now on.
+        let look = Instant::now() + CODEX_SETTLE;
+        if self
+            .table
+            .sessions
+            .get(&pid)
+            .is_some_and(|s| s.codex && !s.desktop && !s.background)
+            && self.codex_look.is_none_or(|t| t > look)
+        {
+            self.codex_look = Some(look);
+        }
         self.table.ended(pid);
         self.agents.forget(pid);
         self.order.retain(|p| *p != pid);
