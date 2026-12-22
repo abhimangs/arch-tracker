@@ -329,6 +329,10 @@ struct Press {
     at: (f64, f64),
     moved: (f64, f64),
     dragging: bool,
+    /// Motion since the press: how many events came, and whether the relative pointer told of it
+    /// too (some devices, a tablet's or a virtual machine's, only say where the pointer is).
+    motions: u32,
+    relative: bool,
 }
 
 pub struct Wl {
@@ -1076,9 +1080,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Wl {
                 }
                 let prev = st.pointer_at;
                 st.pointer_at = Some((surface_x, surface_y));
-                if st.rel_pointer.is_none()
-                    && let (Some(p), Some(_)) = (&st.press, prev)
-                {
+                let told = st.rel_pointer.is_some()
+                    && st.press.as_mut().is_none_or(|p| {
+                        p.motions += 1;
+                        p.relative || p.motions < 2
+                    });
+                if !told && let (Some(p), Some(_)) = (&st.press, prev) {
                     // No relative pointer: while the surface follows the pointer, the pointer
                     // stays where it was pressed on the surface.
                     let (dx, dy) = (surface_x - p.at.0, surface_y - p.at.1);
@@ -1099,6 +1106,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Wl {
                             at,
                             moved: (0.0, 0.0),
                             dragging: false,
+                            motions: 0,
+                            relative: false,
                         });
                     }
                 }
@@ -1147,6 +1156,9 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Wl {
         _: &QueueHandle<Self>,
     ) {
         if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = ev {
+            if let Some(p) = &mut st.press {
+                p.relative = true;
+            }
             st.drag(dx, dy);
         }
     }
