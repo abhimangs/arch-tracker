@@ -1871,6 +1871,18 @@ impl Tracker {
         self.focused_pid()
     }
 
+    /// Whether the Claude app is in front, and whether the ChatGPT app is.
+    fn apps_front(&self) -> (bool, bool) {
+        let Some(w) = self.kwin.as_ref().and_then(|k| k.focused()) else {
+            return (false, false);
+        };
+        (
+            w.df.eq_ignore_ascii_case("com.anthropic.Claude")
+                || w.cls.eq_ignore_ascii_case("claude"),
+            crate::overlay::desktop::is_chatgpt(&w.df, &w.cls),
+        )
+    }
+
     /// Tells the Claude overlay which session is in front of you and which Claude processes
     /// run, when that changed.
     fn feed_overlay(&mut self) {
@@ -1888,13 +1900,8 @@ impl Tracker {
         let hide = !freeze && front.is_some_and(|w| w.fs);
         // The Claude app in front: its Code sessions count as looked at; the ChatGPT app: its
         // Codex conversations.
-        let desktop = !freeze
-            && front.is_some_and(|w| {
-                w.df.eq_ignore_ascii_case("com.anthropic.Claude")
-                    || w.cls.eq_ignore_ascii_case("claude")
-            });
-        let chatgpt =
-            !freeze && front.is_some_and(|w| crate::overlay::desktop::is_chatgpt(&w.df, &w.cls));
+        let (desktop, chatgpt) = self.apps_front();
+        let (desktop, chatgpt) = (desktop && !freeze, chatgpt && !freeze);
         // Codex's terminal processes: the overlay asks Codex's server what each one does.
         let codex: Vec<(u32, bool)> = self
             .agents
@@ -1990,6 +1997,7 @@ impl Tracker {
             "paused_until_ms": self.paused.flatten(),
             "focus": self.focus,
             "focus_pid": self.focused_pid(),
+            "apps_front": self.apps_front(),
             "focus_since_ms": self.focus_since,
             "app_since_ms": self.app_since,
             "idle_since_ms": self.idle_since,

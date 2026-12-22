@@ -139,11 +139,16 @@ pub async fn inspect(
         match kitty::ls(&sock).await {
             Ok(osws) => {
                 let pane = kitty::pick(&osws, focused, caption)?;
-                let fg: Vec<(u32, Vec<String>, String)> = pane
+                let mut fg: Vec<(u32, Vec<String>, String)> = pane
                     .foreground_processes
                     .into_iter()
                     .map(|f| (f.pid, f.cmdline, f.cwd))
                     .collect();
+                if fg.is_empty() && pane.pid != 0 {
+                    let cwd = procfs::cwd(pane.pid).unwrap_or_default();
+                    let cwd = cwd.to_string_lossy().into_owned();
+                    fg.push((pane.pid, procfs::cmdline(pane.pid), cwd));
+                }
                 let i = primary(&fg, tools)?;
                 let (p, cmd, cwd) = fg[i].clone();
                 let (mut program, mut project, mut pid) = describe(p, cmd, cwd, tools, projects);

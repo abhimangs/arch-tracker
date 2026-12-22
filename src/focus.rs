@@ -32,11 +32,7 @@ pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
                 .iter()
                 .flat_map(|o| &o.tabs)
                 .flat_map(|t| &t.windows)
-                .find(|w| {
-                    w.foreground_processes
-                        .iter()
-                        .any(|f| chain.contains(&f.pid))
-                })
+                .find(|w| w.holds(&chain))
         {
             // The tab and pane; the window is raised below even if kitty refuses.
             if kitty::focus_window(&sock, w.id).await.is_ok() {

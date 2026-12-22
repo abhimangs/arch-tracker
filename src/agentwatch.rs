@@ -227,14 +227,15 @@ impl LiveWatch {
     }
 
     /// The notices due now, and when to look again (a turn still in its grace period).
-    /// `looking`: the process in the terminal tab in front of you.
+    /// `looking`: what is in front of you.
     pub fn check(
         &mut self,
         sessions: &[crate::overlay::sessions::Session],
-        looking: Option<u32>,
+        looking: impl Into<Front>,
         now: i64,
     ) -> (Vec<Note>, Option<i64>) {
         use crate::overlay::sessions::State;
+        let looking = looking.into();
         self.handled
             .retain(|pid, _| sessions.iter().any(|s| s.pid == *pid));
         let mut notes = vec![];
@@ -248,7 +249,7 @@ impl LiveWatch {
             if self.handled.get(&s.pid) == Some(&key) {
                 continue;
             }
-            if s.since < self.started || now - s.since > STALE_MS || looking == Some(s.pid) {
+            if s.since < self.started || now - s.since > STALE_MS || looking.at(s) {
                 self.handled.insert(s.pid, key);
                 continue;
             }
@@ -261,6 +262,33 @@ impl LiveWatch {
             notes.push(live_note(s));
         }
         (notes, again)
+    }
+}
+
+/// What is in front of you: the process in a terminal tab, the Claude app, or the ChatGPT app.
+#[derive(Clone, Copy, Default)]
+pub struct Front {
+    pub pid: Option<u32>,
+    pub claude: bool,
+    pub chatgpt: bool,
+}
+
+impl From<Option<u32>> for Front {
+    fn from(pid: Option<u32>) -> Front {
+        Front {
+            pid,
+            ..Default::default()
+        }
+    }
+}
+
+impl Front {
+    fn at(&self, s: &crate::overlay::sessions::Session) -> bool {
+        match (s.desktop, s.codex) {
+            (true, true) => self.chatgpt,
+            (true, false) => self.claude,
+            _ => self.pid == Some(s.pid),
+        }
     }
 }
 
@@ -279,7 +307,11 @@ fn live_note(s: &crate::overlay::sessions::Session) -> Note {
     } else {
         String::new()
     };
-    let who = if s.codex { "Codex" } else { "Claude Code" };
+    let who = match (s.codex, s.desktop) {
+        (true, true) => "ChatGPT",
+        (true, false) => "Codex",
+        _ => "Claude Code",
+    };
     let (summary, body) = match (s.state, s.need) {
         (State::Done, _) if s.failed => (
             format!("{who} stopped on an error"),
@@ -718,6 +750,23 @@ mod tests {
         ask2.need = Some(Need::Answer);
         let (n, _) = w.check(&[ask2], None, 34_000);
         assert_eq!(n[0].summary, "Claude Code needs your answer");
+        // A conversation of the ChatGPT app: not while the app is in front.
+        let mut chat = session(11, State::Done, 40_000);
+        (chat.codex, chat.desktop) = (true, true);
+        let front = Front {
+            chatgpt: true,
+            ..Default::default()
+        };
+        let mut other = LiveWatch::new(1_000);
+        assert!(
+            other
+                .check(std::slice::from_ref(&chat), front, 44_000)
+                .0
+                .is_empty()
+        );
+        let mut other = LiveWatch::new(1_000);
+        let (n, _) = other.check(&[chat], None, 44_000);
+        assert_eq!(n[0].summary, "ChatGPT finished");
         // What happened before the daemon started, or long ago, is not announced.
         let mut w = LiveWatch::new(50_000);
         assert!(

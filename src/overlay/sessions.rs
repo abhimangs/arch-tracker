@@ -473,15 +473,22 @@ impl Table {
     /// Every session, the one that wants you most first (the longest in its state first).
     pub fn ranked(&self) -> Vec<&Session> {
         let mut v: Vec<&Session> = self.sessions.values().collect();
-        v.sort_by(|a, b| (b.state.urgency().cmp(&a.state.urgency())).then(a.since.cmp(&b.since)));
+        // (By pid at last: the same order each time the list opens.)
+        v.sort_by(|a, b| {
+            (b.state.urgency().cmp(&a.state.urgency()))
+                .then(a.since.cmp(&b.since))
+                .then(a.pid.cmp(&b.pid))
+        });
         v
     }
 
     /// The session to show in one-logo mode: the most urgent, the longest in that state first.
     pub fn top(&self) -> Option<&Session> {
-        self.sessions
-            .values()
-            .max_by(|a, b| (a.state.urgency().cmp(&b.state.urgency())).then(b.since.cmp(&a.since)))
+        self.sessions.values().max_by(|a, b| {
+            (a.state.urgency().cmp(&b.state.urgency()))
+                .then(b.since.cmp(&a.since))
+                .then(b.pid.cmp(&a.pid))
+        })
     }
 }
 

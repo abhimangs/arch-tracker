@@ -643,6 +643,26 @@ fn app_key(thread: &str) -> u32 {
     0x8000_0000 | (h & 0x7fff_ffff)
 }
 
+/// Whether an agent's process only shows sessions that run elsewhere ("codex agents", "claude
+/// attach"): it has no turns of its own to tell about.
+pub fn only_shows(pid: u32) -> bool {
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    shows_others(&args)
+}
+
+fn shows_others(args: &[u8]) -> bool {
+    let mut args = args.split(|b| *b == 0);
+    let program = args.next().unwrap_or_default();
+    let program = program.rsplit(|b| *b == b'/').next().unwrap_or_default();
+    match program {
+        b"claude" => args
+            .next()
+            .is_some_and(|a| matches!(a, b"agents" | b"attach" | b"logs")),
+        b"codex" => args.any(|a| a == b"agents"),
+        _ => false,
+    }
+}
+
 /// A Codex process in a terminal: its interface, not its server or a one-off run. The arguments
 /// are only looked at, never kept.
 fn interactive_codex(pid: u32) -> bool {
@@ -2466,6 +2486,29 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_of_other_sessions_is_told_from_a_session() {
+        let args = |a: &str| a.replace(' ', "\0").into_bytes();
+        for a in [
+            "codex agents",
+            "/usr/bin/codex -c a=1 agents",
+            "claude attach ab12",
+            "claude logs x",
+        ] {
+            assert!(shows_others(&args(a)), "{a}");
+        }
+        for a in [
+            "codex",
+            "codex resume 01-ab",
+            "claude",
+            "claude --model haiku",
+            "vim agents",
+            "",
+        ] {
+            assert!(!shows_others(&args(a)), "{a}");
+        }
+    }
 
     /// A window of `frames` frames that used `cpu_us` of CPU.
     fn window(g: &mut Governor, frames: u32, cpu_us: u64) {

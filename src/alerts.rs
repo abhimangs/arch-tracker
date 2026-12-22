@@ -148,7 +148,7 @@ async fn run(
                     .lock()
                     .map(|s| s.claude_sessions.iter().filter(|c| c.live).map(|c| c.pid).collect())
                     .unwrap_or_default();
-                agents.retain(|a| !live.contains(&a.pid));
+                agents.retain(|a| !live.contains(&a.pid) && !crate::overlay::only_shows(a.pid));
                 // No other agent running: nothing to look at, and the next look a while later.
                 if agents.is_empty() {
                     agent_next = tokio::time::Instant::now() + AGENTS_IDLE_EVERY;
@@ -311,8 +311,12 @@ fn live_notes(
     let (sessions, looking) = shared
         .lock()
         .map(|s| {
-            let pid = s.status["focus_pid"].as_u64().map(|p| p as u32);
-            (s.claude_sessions.clone(), pid)
+            let front = crate::agentwatch::Front {
+                pid: s.status["focus_pid"].as_u64().map(|p| p as u32),
+                claude: s.status["apps_front"][0] == true,
+                chatgpt: s.status["apps_front"][1] == true,
+            };
+            (s.claude_sessions.clone(), front)
         })
         .unwrap_or_default();
     let (notes, again) = hooks.check(&sessions, looking, now);

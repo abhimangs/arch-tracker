@@ -46,7 +46,22 @@ pub struct KWindow {
     pub title: String,
     #[serde(default, deserialize_with = "null_default")]
     pub foreground_processes: Vec<Fg>,
+    /// The process kitty started in it.
+    #[serde(default, deserialize_with = "null_default")]
+    pub pid: u32,
     // NOTE: kitty also sends "env"; it is deliberately not deserialized.
+}
+
+impl KWindow {
+    /// Whether one of these processes (an agent and what it runs in) is this pane's. What runs in
+    /// front can be missing from kitty's answer (a tmux client's often is): then the process it
+    /// started there tells.
+    pub fn holds(&self, chain: &[u32]) -> bool {
+        self.foreground_processes
+            .iter()
+            .any(|f| chain.contains(&f.pid))
+            || (self.pid != 0 && chain.contains(&self.pid))
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -228,5 +243,18 @@ mod tests {
         assert_eq!(fg[0].cwd, "/p/demo");
         assert_eq!(fg[1].cwd, "");
         assert!(fg[2].cmdline.is_empty());
+    }
+
+    #[test]
+    fn a_pane_whose_front_process_is_missing_is_known_by_its_own() {
+        let json = r#"[{"tabs":[{"windows":[
+            {"id":1,"pid":20,"foreground_processes":[{"pid":21,"cmdline":["codex"],"cwd":"/"}]},
+            {"id":2,"pid":30,"foreground_processes":[]},
+            {"id":3,"foreground_processes":[]}]}]}]"#;
+        let w: Vec<OsWindow> = serde_json::from_str(json).unwrap();
+        let w = &w[0].tabs[0].windows;
+        assert!(w[0].holds(&[21, 5]) && w[0].holds(&[99, 20, 5]));
+        assert!(w[1].holds(&[30, 5]) && !w[1].holds(&[21, 20, 5]));
+        assert!(!w[2].holds(&[0, 5]));
     }
 }
