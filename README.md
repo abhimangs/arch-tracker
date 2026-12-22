@@ -424,8 +424,8 @@ Memory is the highest it reached for a moment. With 16 sessions open the list to
 0.0083 %, and one Clawd per session 0.0072 %.
 Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
 systemd unit caps it at 64 MB. What you do costs a little on top: opening and
-closing the list takes about 0.02 s of processor time and a click 0.035 s. A minute with two clicks from
-the list averaged 0.0099 %, one with four 0.017 %. Other short bursts: the first seconds
+closing the list, or a click from it, takes about 0.013 s of processor time: a minute with four clicks averaged
+0.0098 %. Other short bursts: the first seconds
 after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
 The dashboard's page in your browser is not counted.
 
