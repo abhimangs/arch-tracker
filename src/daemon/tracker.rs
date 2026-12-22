@@ -176,6 +176,8 @@ struct TabPick {
     split: Vec<(String, String)>,
 }
 
+/// How often logind is asked whether the screen is locked.
+const HINT_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// Meta key holding an active pause: "indefinite" or the end in ms.
 const PAUSE_KEY: &str = "paused_until";
 
@@ -362,14 +364,17 @@ pub struct Tracker {
     suspended: bool,
     players: Vec<Player>,
     mic: bool,
+    mics: media::Mic,
     sys_conn: Option<zbus::Connection>,
     locked_hint: session::LockedHint,
+    hint_at: Option<Instant>,
     /// Per KWin window: (normalized caption when inspected, when, what runs inside).
     term_cache: HashMap<String, (String, i64, TermInfo)>,
     /// Terminal windows being looked into beside the loop: not asked again until they answer.
     term_busy: HashSet<String>,
     projects: Projects,
     agent_scanner: agents::Scanner,
+    procs: terminal::procfs::ProcCache,
     agents: Vec<agents::AgentState>,
     /// What the Claude overlay was last told: (pid in front of you, Claude processes).
     overlay_fed: Option<OverlayFeed>,
@@ -463,12 +468,15 @@ impl Tracker {
             suspended: false,
             players: vec![],
             mic: false,
+            mics: Default::default(),
             sys_conn: None,
             locked_hint: Default::default(),
+            hint_at: None,
             term_cache: HashMap::new(),
             term_busy: HashSet::new(),
             projects: Projects::default(),
             agent_scanner: agents::Scanner::default(),
+            procs: Default::default(),
             agents: vec![],
             overlay_fed: None,
             term_retry_at: None,
@@ -792,13 +800,16 @@ impl Tracker {
             tracing::info!("pause expired");
             self.set_paused(None);
         }
-        self.mic = media::mic_active();
+        self.mic = self.mics.active();
         if self.sys_conn.is_none() {
             self.sys_conn = util::system_bus().await.ok();
         }
-        if let Some(sys) = &self.sys_conn
+        // (A backup for the signals, which come at once.)
+        if self.hint_at.is_none_or(|t| t.elapsed() >= HINT_EVERY)
+            && let Some(sys) = &self.sys_conn
             && let Some(hint) = self.locked_hint.get(sys).await
         {
+            self.hint_at = Some(Instant::now());
             self.logind_locked = hint;
         }
         if now >= self.prune_at {
@@ -824,7 +835,10 @@ impl Tracker {
             util::trim_heap();
         }
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
-        let procs = (self.paused.is_none() && !self.suspended).then(|| Arc::new(ProcTable::read()));
+        let procs = (self.paused.is_none() && !self.suspended).then(|| {
+            let agents: Vec<u32> = self.agents.iter().map(|a| a.pid).collect();
+            Arc::new(self.procs.read(&agents))
+        });
         self.look_for_locker(procs.as_deref());
         // Locked or away, what the windows show doesn't change anything: they aren't looked into.
         if !(self.locked() || self.input_idle) {
@@ -2040,7 +2054,7 @@ struct SelfUsage {
     rss_bytes: u64,
     /// Share of one core since the previous measurement.
     cpu_percent: f64,
-    last: Option<(Instant, u64)>,
+    last: Option<(Instant, std::time::Duration)>,
 }
 
 impl SelfUsage {
@@ -2055,30 +2069,15 @@ impl SelfUsage {
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
             self.rss_bytes = pages * page;
         }
-        let Some(ticks) = std::fs::read_to_string("/proc/self/stat")
-            .ok()
-            .and_then(|s| cpu_ticks(&s))
-        else {
-            return;
-        };
-        let now = Instant::now();
+        let (now, used) = (Instant::now(), util::process_cpu());
         if let Some((at, before)) = self.last {
             let secs = now.duration_since(at).as_secs_f64();
-            // SAFETY: sysconf has no preconditions.
-            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
             if secs > 0.0 {
-                self.cpu_percent = ticks.saturating_sub(before) as f64 / hz / secs * 100.0;
+                self.cpu_percent = used.saturating_sub(before).as_secs_f64() / secs * 100.0;
             }
         }
-        self.last = Some((now, ticks));
+        self.last = Some((now, used));
     }
-}
-
-/// utime + stime from /proc/<pid>/stat (fields 14 and 15, after the parenthesised name).
-fn cpu_ticks(stat: &str) -> Option<u64> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
 }
 
 #[cfg(test)]

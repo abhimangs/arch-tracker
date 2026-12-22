@@ -583,7 +583,7 @@ async fn blocking<T: serde::Serialize + Send + 'static>(
     // A report allocates a lot for a moment; give it back once it is sent.
     let job = move || {
         let r = f();
-        crate::util::trim_heap();
+        crate::util::trim_memory();
         r
     };
     match tokio::task::spawn_blocking(job).await {

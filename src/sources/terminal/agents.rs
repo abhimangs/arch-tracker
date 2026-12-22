@@ -12,7 +12,7 @@ use std::time::Instant;
 const STALE_SECS: f64 = 120.0;
 /// Descendants running longer than this are background helpers (language servers, MCP servers,
 /// dev servers, browsers), not work the agent is doing right now.
-const BACKGROUND_SECS: f64 = 600.0;
+pub const BACKGROUND_SECS: f64 = 600.0;
 
 /// CPU ticks of work an agent started: descendants that aren't the agent itself, skipping
 /// long-running helpers and everything under them. Parents come before children in `desc`.
@@ -49,6 +49,10 @@ pub struct Scanner {
     /// How often it is asked to scan (general.sample_interval_secs).
     pub interval_secs: u64,
     prev: HashMap<u32, Sample>,
+    /// The tools looked for, and which of them each terminal process is (by its pid, start and
+    /// name: another program in it has another name).
+    tools: Vec<crate::config::Tool>,
+    known: HashMap<u32, (u64, String, Option<usize>)>,
     at: Instant,
     clk_tck: f64,
 }
@@ -58,6 +62,8 @@ impl Default for Scanner {
         Scanner {
             interval_secs: 10,
             prev: HashMap::new(),
+            tools: vec![],
+            known: HashMap::new(),
             at: Instant::now(),
             clk_tck: (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as f64,
         }
@@ -93,14 +99,27 @@ impl Scanner {
         let children = &table.children;
         let by_pid: HashMap<u32, &procfs::Stat> = procs.iter().map(|s| (s.pid, s)).collect();
         let mut tool_of: HashMap<u32, usize> = HashMap::new();
+        if self.tools != cfg.tools {
+            self.tools = cfg.tools.clone();
+            self.known.clear();
+        }
+        let mut known = HashMap::with_capacity(self.known.len());
         for p in procs.iter().filter(|p| p.tty_nr != 0) {
-            let cmd = procfs::cmdline(p.pid);
-            if let Some(t) = tools::match_tool(&cmd, &cfg.tools)
-                && let Some(i) = cfg.tools.iter().position(|x| x.id == t.id)
-            {
+            let is = match self.known.remove(&p.pid) {
+                Some(k) if k.0 == p.start && k.1 == p.comm => k,
+                _ => {
+                    let cmd = procfs::cmdline(p.pid);
+                    let i = tools::match_tool(&cmd, &cfg.tools)
+                        .and_then(|t| cfg.tools.iter().position(|x| x.id == t.id));
+                    (p.start, p.comm.clone(), i)
+                }
+            };
+            if let Some(i) = is.2 {
                 tool_of.insert(p.pid, i);
             }
+            known.insert(p.pid, is);
         }
+        self.known = known;
         let mut out = vec![];
         let mut seen = HashSet::new();
         for (&pid, &ti) in &tool_of {

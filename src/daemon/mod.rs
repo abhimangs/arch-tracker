@@ -616,6 +616,9 @@ fn limit_malloc_arenas() {
     // SAFETY: mallopt only changes allocator tuning; called before any other thread exists.
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 1);
+        // Pictures and reports come and go in big blocks: each in pages of its own, given back
+        // the moment it is freed (glibc otherwise raises this after the first).
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
     }
 }
 

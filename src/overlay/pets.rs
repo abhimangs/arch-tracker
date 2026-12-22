@@ -268,7 +268,65 @@ fn decode_webp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 
 /// A pet's frames at the heights shown (Clawd's, the list's).
 pub struct Pet {
-    frames: HashMap<(Mood, u32, u32), Pixmap>,
+    frames: HashMap<(Mood, u32, u32), Packed>,
+}
+
+/// A frame without its empty pixels (about half of one): the rest, premultiplied RGBA, in runs
+/// along its rows.
+pub struct Packed {
+    w: u32,
+    /// Where each run starts (y * w + x) and how many pixels it has.
+    runs: Vec<(u32, u32)>,
+    px: Vec<[u8; 4]>,
+}
+
+impl Packed {
+    fn of(p: &Pixmap) -> Packed {
+        let w = p.width();
+        let (mut runs, mut px): (Vec<(u32, u32)>, Vec<[u8; 4]>) = (vec![], vec![]);
+        for (i, c) in p.data().as_chunks::<4>().0.iter().enumerate() {
+            if c[3] == 0 {
+                continue;
+            }
+            let i = i as u32;
+            match runs.last_mut() {
+                Some((at, n)) if *at + *n == i && !i.is_multiple_of(w) => *n += 1,
+                _ => runs.push((i, 1)),
+            }
+            px.push(*c);
+        }
+        runs.shrink_to_fit();
+        px.shrink_to_fit();
+        Packed { w, runs, px }
+    }
+
+    /// Puts the frame at (x, y) over what is there; what falls outside is left out.
+    pub fn draw(&self, to: &mut tiny_skia::PixmapMut, (x, y): (i32, i32)) {
+        let (tw, th) = (to.width() as i32, to.height() as i32);
+        let dst = to.data_mut().as_chunks_mut::<4>().0;
+        let mut px = self.px.as_slice();
+        for &(at, n) in &self.runs {
+            let (run, rest) = px.split_at(n as usize);
+            px = rest;
+            let (rx, ry) = (x + (at % self.w) as i32, y + (at / self.w) as i32);
+            let (from, till) = (rx.max(0), (rx + n as i32).min(tw));
+            if ry < 0 || ry >= th || from >= till {
+                continue;
+            }
+            let row = (ry * tw) as usize;
+            let cells = &mut dst[row + from as usize..row + till as usize];
+            for (d, s) in cells.iter_mut().zip(&run[(from - rx) as usize..]) {
+                if s[3] == 255 {
+                    *d = *s;
+                    continue;
+                }
+                let k = 255 - s[3] as u32;
+                for c in 0..4 {
+                    d[c] = (s[c] as u32 + (d[c] as u32 * k + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
 }
 
 impl Pet {
@@ -305,7 +363,7 @@ impl Pet {
                     let t =
                         Transform::from_scale(width as f32 / fw as f32, height as f32 / fh as f32);
                     out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
-                    frames.insert((mood, k, height), out);
+                    frames.insert((mood, k, height), Packed::of(&out));
                 }
             }
         }
@@ -316,7 +374,7 @@ impl Pet {
         self.frames.contains_key(&(Mood::Idle, 0, height.max(8)))
     }
 
-    pub fn frame(&self, mood: Mood, k: u32, height: u32) -> Option<&Pixmap> {
+    pub fn frame(&self, mood: Mood, k: u32, height: u32) -> Option<&Packed> {
         self.frames.get(&(mood, k, height.max(8)))
     }
 }
@@ -324,6 +382,45 @@ impl Pet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixel(f: &Packed, x: u32, y: u32) -> [u8; 3] {
+        let mut p = Pixmap::new(f.w, y + 1).unwrap();
+        f.draw(&mut p.as_mut(), (0, 0));
+        let c = p.pixel(x, y).unwrap();
+        [c.red(), c.green(), c.blue()]
+    }
+
+    #[test]
+    fn a_packed_frame_is_the_same_picture() {
+        // Holes, half-clear pixels, runs that end at one row's edge and go on at the next.
+        let mut src = Pixmap::new(13, 9).unwrap();
+        for (i, c) in src.data_mut().chunks_mut(4).enumerate() {
+            match i * 7 % 5 {
+                0 => {}
+                1 => c.copy_from_slice(&[40, 20, 10, 90]),
+                _ => c.copy_from_slice(&[(i % 200) as u8, 9, 3, 255]),
+            }
+        }
+        let packed = Packed::of(&src);
+        let paint = tiny_skia::PixmapPaint::default();
+        for at in [(0, 0), (4, 3), (-5, -2), (15, 12), (40, 0), (-20, 0)] {
+            let mut a = Pixmap::new(20, 15).unwrap();
+            a.fill(tiny_skia::Color::from_rgba8(10, 80, 60, 200));
+            let mut b = a.clone();
+            packed.draw(&mut a.as_mut(), at);
+            b.draw_pixmap(
+                at.0,
+                at.1,
+                src.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
+            );
+            for (p, q) in a.data().iter().zip(b.data()) {
+                assert!(p.abs_diff(*q) <= 2, "{at:?}");
+            }
+        }
+    }
 
     #[test]
     fn sheets_are_known_by_their_size() {
@@ -363,9 +460,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         // Running is row 7: frame 2 of it is the colour of (column 2, row 7).
         let f = pet.frame(Mood::Running, 2, 64).unwrap();
-        assert_eq!((f.width(), f.height()), (59, 64));
-        let mid = ((32 * f.width() + 29) * 4) as usize;
-        assert_eq!(&f.data()[mid..mid + 3], &[60, 175, 200]);
+        assert_eq!(f.w, 59);
+        assert_eq!(pixel(f, 29, 32), [60, 175, 200]);
         assert!(pet.has(26) && pet.frame(Mood::Waving, 3, 26).is_some());
         assert!(pet.frame(Mood::Waving, 4, 26).is_none());
     }
@@ -396,8 +492,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         // Waving is row 3: frame 1 is the colour of (column 1, row 3).
         let f = pet.frame(Mood::Waving, 1, 26).unwrap();
-        let mid = ((13 * f.width() + 12) * 4) as usize;
-        assert_eq!(&f.data()[mid..mid + 3], &[30, 60, 90]);
+        assert_eq!(pixel(f, 12, 13), [30, 60, 90]);
         assert_eq!(kind_of(b"RIFF\0\0\0\0WEBPVP8L"), Some("webp"));
         assert_eq!(kind_of(b"GIF89a"), None);
     }

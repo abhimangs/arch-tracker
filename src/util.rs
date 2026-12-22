@@ -24,6 +24,68 @@ pub fn trim_heap() {
     }
 }
 
+/// Gives back what a burst of work left behind: freed heap, and the pages of the program and its
+/// libraries that were only needed for it (the kernel has them still; any used again is mapped
+/// again at once).
+pub fn trim_memory() {
+    trim_heap();
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+    for (from, len) in clean_code(&maps) {
+        // SAFETY: a file's pages in a private, read-only mapping that has none of our own
+        // (nothing written, no relocations): dropped, they are read from the file again.
+        unsafe { libc::madvise(from as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+    }
+}
+
+/// The mappings of a process's smaps that only show a file as it is: read-only, private, and
+/// without a page of the process's own.
+fn clean_code(smaps: &str) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut at: Option<(usize, usize)> = None;
+    for l in smaps.lines() {
+        let mut f = l.split_whitespace();
+        let (Some(a), Some(b)) = (f.next(), f.next()) else {
+            continue;
+        };
+        if !a.ends_with(':') {
+            let file = f.nth(3).is_some_and(|p| p.starts_with('/'));
+            at = a
+                .split_once('-')
+                .filter(|_| file && matches!(b, "r--p" | "r-xp"))
+                .and_then(|(s, e)| {
+                    let s = usize::from_str_radix(s, 16).ok()?;
+                    Some((s, usize::from_str_radix(e, 16).ok()?.checked_sub(s)?))
+                });
+        } else if a == "Anonymous:" && b == "0" {
+            out.extend(at.take());
+        }
+    }
+    out
+}
+
+/// The CPU time this thread has used.
+pub fn thread_cpu() -> std::time::Duration {
+    cpu_time(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+/// The CPU time the whole process has used.
+pub fn process_cpu() -> std::time::Duration {
+    cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
+
+fn cpu_time(clock: libc::clockid_t) -> std::time::Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: fills a timespec; both clocks always exist on Linux.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    std::time::Duration::new(
+        ts.tv_sec.max(0) as u64,
+        ts.tv_nsec.clamp(0, 999_999_999) as u32,
+    )
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -375,6 +437,28 @@ fn strip_counter(t: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pages_that_are_a_files_own_are_dropped() {
+        let map = |range: &str, perms: &str, path: &str, anon: u32| {
+            format!(
+                "{range} {perms} 00000000 08:01 42 {path}\nSize: 8 kB\nAnonymous: {anon} kB\nVmFlags: rd\n"
+            )
+        };
+        let text = [
+            map("1000-3000", "r-xp", "/usr/bin/x", 0),
+            map("3000-5000", "r--p", "/usr/bin/x", 8),
+            map("5000-7000", "rw-p", "/usr/bin/x", 0),
+            map("7000-9000", "r--p", "/usr/lib/a b.so", 0),
+            "9000-a000 rw-p 00000000 00:00 0 [heap]\nAnonymous: 0 kB\n".to_string(),
+            "a000-b000 r-xp 00000000 00:00 0\nAnonymous: 0 kB\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(clean_code(&text), [(0x1000, 0x2000), (0x7000, 0x2000)]);
+        // The real thing: everything still works after.
+        trim_memory();
+        assert_eq!(local_date(0).len(), 10);
+    }
 
     #[test]
     fn durations() {

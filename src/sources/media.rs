@@ -174,10 +174,32 @@ fn dedupe(players: Vec<Player>) -> Vec<Player> {
         .collect()
 }
 
-/// True if any ALSA capture device is actively capturing (PipeWire closes idle sources).
-pub fn mic_active() -> bool {
+/// Whether a microphone is in use. The capture devices are listed once a minute (a headset can
+/// be plugged in); in between only their status is read.
+#[derive(Default)]
+pub struct Mic {
+    devices: Vec<std::path::PathBuf>,
+    listed: Option<std::time::Instant>,
+}
+
+impl Mic {
+    /// True if any ALSA capture device is actively capturing (PipeWire closes idle sources).
+    pub fn active(&mut self) -> bool {
+        if self.listed.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            self.listed = Some(std::time::Instant::now());
+            self.devices = capture_devices();
+        }
+        self.devices
+            .iter()
+            .any(|d| std::fs::read_to_string(d).is_ok_and(|s| s.contains("RUNNING")))
+    }
+}
+
+/// The status file of every ALSA capture device.
+fn capture_devices() -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
     let Ok(cards) = std::fs::read_dir("/proc/asound") else {
-        return false;
+        return out;
     };
     for card in cards.flatten() {
         let name = card.file_name();
@@ -196,16 +218,10 @@ pub fn mic_active() -> bool {
             let Ok(subs) = std::fs::read_dir(pcm.path()) else {
                 continue;
             };
-            for sub in subs.flatten() {
-                if let Ok(s) = std::fs::read_to_string(sub.path().join("status"))
-                    && s.contains("RUNNING")
-                {
-                    return true;
-                }
-            }
+            out.extend(subs.flatten().map(|s| s.path().join("status")));
         }
     }
-    false
+    out
 }
 
 /// "https://www.youtube.com/watch?v=x" -> "www.youtube.com"

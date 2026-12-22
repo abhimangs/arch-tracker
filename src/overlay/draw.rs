@@ -66,6 +66,8 @@ const LIST_HEAD: u32 = 26;
 const LIST_ROW: u32 = 30;
 const LIST_PAD: u32 = 6;
 pub const LIST_MAX: usize = 14;
+/// The moment of its picture a row's small Clawd shows.
+const ROW_POSE_MS: i64 = 1400;
 
 /// How many rows of the list fit on a screen `height` high (the rest scroll).
 pub fn list_fits(height: i32) -> usize {
@@ -136,16 +138,44 @@ enum Moment {
 }
 
 /// The frame on screen, kept so that the next one redraws only the pictures that moved: what
-/// lies under them (the list's panel) and over them (badges, labels, the list's words) is drawn
-/// once, and again only when it changes.
+/// lies over them (badges, labels, the list's words) is drawn once, and again only when it
+/// changes.
 #[derive(Default)]
 pub struct Composer {
     back: Option<Pixmap>,
-    under: Option<Pixmap>,
-    over: Option<Pixmap>,
+    over: Option<Over>,
     key: u64,
     /// The pictures drawn: where, and which of their frames.
     slots: Vec<(Rect, u64, Option<Painted>)>,
+}
+
+/// What lies over the pictures that move: only that part of it, and where it is.
+struct Over {
+    pix: Pixmap,
+    at: Rect,
+}
+
+impl Over {
+    /// The part of `whole` over `at`.
+    fn part(whole: &Pixmap, at: Rect) -> Option<Over> {
+        let at = clip(at, whole.width(), whole.height())?;
+        let mut pix = Pixmap::new(at.2 as u32, at.3 as u32)?;
+        let (from, to) = (whole.width() as usize * 4, at.2 as usize * 4);
+        for (k, row) in pix.data_mut().chunks_exact_mut(to).enumerate() {
+            let i = (at.1 as usize + k) * from + at.0 as usize * 4;
+            row.copy_from_slice(&whole.data()[i..i + to]);
+        }
+        Some(Over { pix, at })
+    }
+
+    /// Puts what of it lies within `r` on the frame.
+    fn put(&self, back: &mut Pixmap, r: Rect) {
+        let (x, y) = (self.at.0, self.at.1);
+        let r = (r.0 - x, r.1 - y, r.2, r.3);
+        if let Some(r) = clip(r, self.pix.width(), self.pix.height()) {
+            blend_at(back, &self.pix, (x, y), r);
+        }
+    }
 }
 
 impl Composer {
@@ -231,17 +261,6 @@ fn copy_part(dst: &mut Pixmap, src: &Pixmap, (x, y): (i32, i32), r: Rect) {
         if let (Some(from), Some(to)) = (from.get(s..s + n), to.get_mut(d..d + n)) {
             to.copy_from_slice(from);
         }
-    }
-}
-
-/// Copies `r` of `src` into `dst` (the same size).
-fn copy_rect(dst: &mut Pixmap, src: &Pixmap, r: Rect) {
-    let stride = dst.width() as usize * 4;
-    let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
-    let (s, d) = (src.data(), dst.data_mut());
-    for row in y..y + h {
-        let at = row * stride + x * 4;
-        d[at..at + w * 4].copy_from_slice(&s[at..at + w * 4]);
     }
 }
 
@@ -1093,9 +1112,16 @@ impl Art {
         if !shown {
             return false;
         }
+        // The list's size takes next to nothing; Clawd's a few megabytes, so only once a Codex
+        // session is him.
         let main = (geo.cell.1 as f32 * scale).round() as u32;
-        let small = ((LIST_ROW as f32 - 4.0) * scale).round() as u32;
-        self.ready_pet(&[main, small])
+        let mut heights = vec![((LIST_ROW as f32 - 4.0) * scale).round() as u32];
+        if cells.iter().take(geo.n()).any(|c| c.codex)
+            || self.pet.as_ref().is_some_and(|p| p.has(main))
+        {
+            heights.push(main);
+        }
+        self.ready_pet(&heights)
     }
 
     /// Plays these pictures from now on.
@@ -1224,13 +1250,9 @@ impl Art {
                 }
                 _ => Pixmap::new(bw, bh)?,
             };
-            comp.under = None;
             comp.over = None;
             if geo.list > 0 {
-                let mut u = Pixmap::new(bw, bh)?;
-                self.paint_under(&mut u.as_mut(), scale, geo, hover);
-                back.data_mut().copy_from_slice(u.data());
-                comp.under = Some(u);
+                self.paint_under(&mut back.as_mut(), scale, geo, hover);
             }
             let painted: Vec<Option<Painted>> = jobs
                 .iter()
@@ -1249,7 +1271,9 @@ impl Art {
                 now,
             ) {
                 blend_rect(&mut back, &o, (0, 0, bw as i32, bh as i32));
-                comp.over = Some(o);
+                // (The list's rows hold still.)
+                let moving = jobs.iter().skip(geo.list.min(rows.len())).map(|j| j.rect);
+                comp.over = moving.reduce(union).and_then(|r| Over::part(&o, r));
             }
             comp.back = Some(back);
             comp.key = key;
@@ -1271,10 +1295,10 @@ impl Art {
             let Some(r) = clip(j.rect, bw, bh) else {
                 continue;
             };
-            // Nothing under him: only what changed since the frame his place holds is put in.
-            if comp.under.is_none()
-                && let Some((c, p)) =
-                    self.advance(back, comp.over.as_ref(), j, fps, now, comp.slots[k].2)
+            // Nothing lies under him (the list's rows hold still): only what changed since the
+            // frame his place holds is put in.
+            if let Some((c, p)) =
+                self.advance(back, comp.over.as_ref(), j, fps, now, comp.slots[k].2)
             {
                 comp.slots[k].2 = Some(p);
                 if let Some(c) = c {
@@ -1283,16 +1307,12 @@ impl Art {
                 continue;
             }
             // A picture copied in whole (nothing under it) needs nothing cleared first.
-            let whole_copy = comp.under.is_none() && j.pet.is_none() && !j.passing();
-            match &comp.under {
-                Some(u) => copy_rect(back, u, r),
-                None if !whole_copy => clear_rect(back, r),
-                None => {}
+            if j.pet.is_some() || j.passing() {
+                clear_rect(back, r);
             }
-            // Nothing under him: his frame's pixels go in as they are.
-            comp.slots[k].2 = self.draw_job(&mut back.as_mut(), j, fps, now, comp.under.is_none());
+            comp.slots[k].2 = self.draw_job(&mut back.as_mut(), j, fps, now, true);
             if let Some(o) = &comp.over {
-                blend_rect(back, o, r);
+                o.put(back, r);
             }
             dirty = Some(dirty.map_or(r, |d| union(d, r)));
         }
@@ -1333,7 +1353,9 @@ impl Art {
                 v.push(Job {
                     rect: if pet.is_some() { pet_rect(rect) } else { rect },
                     role: Role::Session(c.state),
-                    since: c.since,
+                    // One look of it, held still: a dozen moving at once would cost more than
+                    // all else he does, and only make the list harder to read.
+                    since: now - ROW_POSE_MS,
                     alpha: 1.0,
                     grow: None,
                     pet,
@@ -1425,11 +1447,7 @@ impl Art {
         if let Some(mood) = j.pet {
             let k = mood.frame_at(now - j.since);
             if let Some(sp) = self.pet.as_ref().and_then(|p| p.frame(mood, k, h as u32)) {
-                if copy {
-                    copy_pixmap(pm, sp, x, y);
-                } else {
-                    pm.draw_pixmap(x, y, sp.as_ref(), &paint, Transform::identity(), None);
-                }
+                sp.draw(pm, (x, y));
             }
             return None;
         }
@@ -2056,7 +2074,7 @@ impl Art {
     fn advance(
         &mut self,
         back: &mut Pixmap,
-        over: Option<&Pixmap>,
+        over: Option<&Over>,
         j: &Job,
         fps: u32,
         now: i64,
@@ -2114,7 +2132,7 @@ impl Art {
             blend_at(back, &self.cache.get(&top)?.pix, (x, y), sub);
         }
         if let Some(o) = over {
-            blend_rect(back, o, r);
+            o.put(back, r);
         }
         Some((Some(r), held))
     }

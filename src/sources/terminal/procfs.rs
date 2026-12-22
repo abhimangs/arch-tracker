@@ -108,6 +108,140 @@ pub fn own_processes() -> Vec<Stat> {
     out
 }
 
+/// How often /proc is listed for processes that are new.
+const LIST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often every process is read again, whatever is known of it.
+const FULL_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// A process is read this many times after it appears before it counts as settled (a new one
+/// may still run the program it was made for).
+const SETTLED: u8 = 3;
+
+/// Reads /proc for the daemon's regular looks at a fraction of the cost: other users' processes
+/// and those that don't matter between looks (no terminal, no agent's work, there for a while)
+/// are taken as they were, and all is read afresh once a minute.
+#[derive(Default)]
+pub struct ProcCache {
+    seen: HashMap<u32, (Stat, u8)>,
+    foreign: std::collections::HashSet<u32>,
+    /// Looked for in the last list and not there (a job whose first process ended).
+    lost: std::collections::HashSet<u32>,
+    listed_at: Option<std::time::Instant>,
+    full_at: Option<std::time::Instant>,
+}
+
+impl ProcCache {
+    /// `agents`: processes whose own work, and that of what they started, is measured.
+    pub fn read(&mut self, agents: &[u32]) -> ProcTable {
+        let due = |at: Option<std::time::Instant>, every| at.is_none_or(|t| t.elapsed() >= every);
+        let list = due(self.listed_at, LIST_EVERY) || due(self.full_at, FULL_EVERY);
+        // Between lists, a terminal's job that isn't known, or a hot process that went (what it
+        // made is somebody else's now), means there is something new to list.
+        if list || !self.again(agents) {
+            self.list(agents);
+            self.lost = self.unknown(agents).collect();
+        }
+        ProcTable::from_procs(self.seen.values().map(|(s, _)| s.clone()).collect())
+    }
+
+    /// Reads again the known processes that matter. False: there are some not known yet.
+    fn again(&mut self, agents: &[u32]) -> bool {
+        let hot = self.hot(agents);
+        self.seen.retain(|pid, (s, n)| {
+            if *n >= SETTLED && s.tty_nr == 0 && !hot.contains(pid) {
+                return true;
+            }
+            match stat(*pid) {
+                Some(new) => {
+                    *s = new;
+                    *n = n.saturating_add(1);
+                    true
+                }
+                None => false,
+            }
+        });
+        self.unknown(agents).all(|p| self.lost.contains(&p))
+    }
+
+    /// Agents, and the jobs terminals run, that aren't among the known processes.
+    fn unknown(&self, agents: &[u32]) -> impl Iterator<Item = u32> {
+        let jobs = self.seen.values().map(|(s, _)| s.tpgid.max(0) as u32);
+        let jobs = jobs.filter(|p| *p != 0 && !self.foreign.contains(p));
+        agents
+            .iter()
+            .copied()
+            .chain(jobs)
+            .filter(|p| !self.seen.contains_key(p))
+    }
+
+    /// The agents and the work they started.
+    fn hot(&self, agents: &[u32]) -> std::collections::HashSet<u32> {
+        let kids = children_map_of(self.seen.values().map(|(s, _)| (s.pid, s.ppid)));
+        // What runs under an agent for long is a helper of its (a language server, an MCP
+        // server), not its work: neither it nor what it starts is measured.
+        // SAFETY: sysconf only reads a constant.
+        let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        let up = uptime_secs().unwrap_or(0.0);
+        let mut hot: std::collections::HashSet<u32> = agents.iter().copied().collect();
+        let mut look = agents.to_vec();
+        while let Some(p) = look.pop() {
+            for k in kids.get(&p).into_iter().flatten() {
+                let helper = self.seen.get(k).is_some_and(|(s, _)| {
+                    up - s.start as f64 / clk > super::agents::BACKGROUND_SECS
+                });
+                if !helper && hot.insert(*k) {
+                    look.push(*k);
+                }
+            }
+        }
+        hot
+    }
+
+    /// Lists /proc: what is new is read, what is gone goes, the rest as in `again`.
+    fn list(&mut self, agents: &[u32]) {
+        self.listed_at = Some(std::time::Instant::now());
+        use std::os::unix::fs::MetadataExt;
+        let full = self.full_at.is_none_or(|t| t.elapsed() >= FULL_EVERY);
+        if full {
+            self.full_at = Some(std::time::Instant::now());
+            self.foreign.clear();
+        }
+        // SAFETY: getuid can't fail.
+        let uid = unsafe { libc::getuid() };
+        let hot = self.hot(agents);
+        let mut now = HashMap::with_capacity(self.seen.len() + 8);
+        let mut foreign = std::collections::HashSet::with_capacity(self.foreign.len());
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if self.foreign.contains(&pid) {
+                foreign.insert(pid);
+                continue;
+            }
+            let known = self.seen.remove(&pid);
+            if let Some((s, n)) = &known
+                && !full
+                && *n >= SETTLED
+                && s.tty_nr == 0
+                && !hot.contains(&pid)
+            {
+                now.extend(known.map(|k| (pid, k)));
+                continue;
+            }
+            if (known.is_none() || full) && !e.metadata().is_ok_and(|m| m.uid() == uid) {
+                foreign.insert(pid);
+                continue;
+            }
+            if let Some(s) = stat(pid) {
+                let looks = known.map_or(0, |(_, n)| n).saturating_add(1);
+                now.insert(pid, (s, looks));
+            }
+        }
+        self.seen = now;
+        self.foreign = foreign;
+    }
+}
+
 /// One read of /proc (own processes), shared by everything that looks at processes in a tick.
 pub struct ProcTable {
     pub procs: Vec<Stat>,
@@ -146,12 +280,16 @@ impl ProcTable {
     }
 }
 
-pub fn children_map(procs: &[Stat]) -> HashMap<u32, Vec<u32>> {
+fn children_map_of(procs: impl Iterator<Item = (u32, u32)>) -> HashMap<u32, Vec<u32>> {
     let mut m: HashMap<u32, Vec<u32>> = HashMap::new();
-    for p in procs {
-        m.entry(p.ppid).or_default().push(p.pid);
+    for (pid, ppid) in procs {
+        m.entry(ppid).or_default().push(pid);
     }
     m
+}
+
+pub fn children_map(procs: &[Stat]) -> HashMap<u32, Vec<u32>> {
+    children_map_of(procs.iter().map(|p| (p.pid, p.ppid)))
 }
 
 pub fn descendants(root: u32, children: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
@@ -206,6 +344,37 @@ mod tests {
         // major 136, minor 1 -> /dev/pts/1
         assert_eq!(pts_path((136 << 8) | 1), Some(PathBuf::from("/dev/pts/1")));
         assert_eq!(pts_path(1025), None);
+    }
+
+    #[test]
+    fn a_look_that_remembers_sees_what_a_whole_one_does() {
+        let mut c = ProcCache::default();
+        let mut kid = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let me = std::process::id();
+        for _ in 0..5 {
+            let t = c.read(&[me]);
+            assert_eq!(t.get(kid.id()).map(|s| s.ppid), Some(me));
+            assert!(t.children_of(me).contains(&kid.id()));
+        }
+        // An agent's work that ended is gone at once.
+        let _ = kid.kill();
+        let _ = kid.wait();
+        assert!(c.read(&[me]).get(kid.id()).is_none());
+        // An agent not known yet is looked for at once.
+        let mut kid = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(c.read(&[kid.id()]).get(kid.id()).is_some());
+        let _ = kid.kill();
+        let _ = kid.wait();
+        // Everything of ours, nothing of anybody else's.
+        let all = own_processes().len() as i64;
+        let known = c.read(&[]).iter().count() as i64;
+        assert!((all - known).abs() <= 20, "{all} {known}");
     }
 
     #[test]

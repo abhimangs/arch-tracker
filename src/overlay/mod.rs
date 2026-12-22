@@ -20,6 +20,7 @@ pub mod codex;
 pub mod codex_log;
 pub mod desktop;
 pub mod draw;
+pub mod ends;
 pub mod font;
 mod limit;
 pub mod pairs;
@@ -57,19 +58,32 @@ const LIST_LINGER: Duration = Duration::from_millis(350);
 /// While the pointer is on the overlay, its events are read at most this often: a burst of
 /// motion costs one wake-up, not one per event.
 const POINTER_BATCH: Duration = Duration::from_millis(30);
-/// The whole app stays under 0.2 % of one core: what the rest of the process uses plus the
-/// overlay's thread aim at this, and beyond it frames are drawn further apart.
-const APP_BUDGET: f64 = 0.0018;
+/// What the whole app may use, as a share of one core: what the rest of the process uses plus
+/// the overlay's thread aim at this, and beyond it frames are drawn further apart. It is
+/// 0.01 % of the machine's processors together, less a tenth for what a window can overshoot;
+/// never so little on a small machine that he can't move, nor more than 0.15 % of one core.
+fn app_budget() -> f64 {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+    budget_for(n)
+}
+
+fn budget_for(cores: usize) -> f64 {
+    (cores as f64 * 0.0001 * 0.9).clamp(0.0008, 0.0015)
+}
 /// The most the overlay's thread takes of that, however quiet the rest is.
-const BUDGET: f64 = 0.0014;
+const BUDGET: f64 = 0.0012;
 /// What it keeps while the rest is busy (a report being made, say), so Clawd never stops.
 const BUDGET_LEAST: f64 = 0.0006;
 /// How far back the rest's use is averaged (its work comes in bursts).
 const OTHERS_OVER: Duration = Duration::from_secs(30);
 /// The slowest a picture's animation runs (or the frame rate in the settings, if that is lower).
 pub const MIN_FPS: u32 = 10;
-/// The fewest frames drawn a second while Clawd moves: below it he would look stopped.
+/// The fewest frames drawn a second while Clawd moves: below it he would look stopped, and it
+/// would cost more, not less (further apart than BATCH_MAX, the compositor's answer to each
+/// frame wakes the thread on its own).
 const FLOOR_FPS: f64 = 3.0;
+const _: () = assert!(1000.0 / FLOOR_FPS < BATCH_MAX.as_millis() as f64);
 /// How often the governor looks at what the thread used.
 const BUDGET_WINDOW: Duration = Duration::from_secs(2);
 /// A turn's end is looked at again this long after, for the usage limit's note.
@@ -85,6 +99,11 @@ const CODEX_SETTLE: Duration = Duration::from_millis(200);
 const CODEX_OPENS: Duration = Duration::from_millis(2500);
 /// Codex's own words send the overlay looking for new terminals at most this often.
 const CODEX_SCAN_EVERY: Duration = Duration::from_secs(2);
+/// A Clawd who fell asleep, or finished, moves for this long; then he lies still.
+const REST_IDLE_MS: i64 = 20_000;
+const REST_DONE_MS: i64 = 90_000;
+/// How often a label beside a still Clawd is brought up to date ("done 5m").
+const REST_LABEL: Duration = Duration::from_secs(20);
 /// How long a session whose file went away is not brought back from the process list (the
 /// process takes a moment to exit).
 const ENDED_GRACE: Duration = Duration::from_secs(10);
@@ -332,6 +351,12 @@ fn codex_home() -> PathBuf {
     codex::home()
 }
 
+/// What starting up needed is given back this long after.
+const SETTLED: Duration = Duration::from_secs(25);
+
+/// How often memory is given back while the list is open.
+const LIST_TRIM: Duration = Duration::from_secs(10);
+
 /// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
 /// 10 s, 1 min, and 5 min from the fourth on.
 fn restart_wait(n: usize) -> Duration {
@@ -408,7 +433,7 @@ struct Runtime {
     table: Table,
     agents: agents::Watcher,
     order: Vec<u32>,
-    pidfds: HashMap<u32, OwnedFd>,
+    ends: ends::Ends,
     inotify: Option<OwnedFd>,
     /// Watched folders of session files: watch descriptor -> folder.
     dirs: HashMap<i32, PathBuf>,
@@ -468,6 +493,8 @@ struct Runtime {
     /// When to look for a new Codex terminal, and when that was last done.
     codex_look: Option<Instant>,
     codex_scanned: Option<Instant>,
+    /// When memory no longer needed is given back.
+    trim_at: Option<Instant>,
     gov: Governor,
     /// When pointer events were last handled (the next burst waits POINTER_BATCH).
     pointer_seen: Option<Instant>,
@@ -480,6 +507,8 @@ struct Runtime {
 /// animation keeps its own time, so a slower rate shows fewer of its frames, not slower motion.
 /// The full rate comes back as soon as it is cheap again.
 struct Governor {
+    /// What the whole app may use (app_budget).
+    app: f64,
     since: Instant,
     cpu: Duration,
     /// The whole process's CPU time at `since`.
@@ -495,9 +524,10 @@ struct Governor {
 impl Governor {
     fn new() -> Governor {
         Governor {
+            app: app_budget(),
             since: Instant::now(),
-            cpu: thread_cpu(),
-            process: process_cpu(),
+            cpu: crate::util::thread_cpu(),
+            process: crate::util::process_cpu(),
             others: 0.0,
             frames: 0,
             rate: f64::MAX,
@@ -510,7 +540,7 @@ impl Governor {
         if wall < BUDGET_WINDOW {
             return;
         }
-        let (cpu, process) = (thread_cpu(), process_cpu());
+        let (cpu, process) = (crate::util::thread_cpu(), crate::util::process_cpu());
         let used = cpu.saturating_sub(self.cpu);
         let rest = process.saturating_sub(self.process).saturating_sub(used);
         self.rest(rest, wall);
@@ -529,7 +559,7 @@ impl Governor {
 
     /// The share of a core this thread may use now.
     fn budget(&self) -> f64 {
-        (APP_BUDGET - self.others).clamp(BUDGET_LEAST, BUDGET)
+        (self.app - self.others).clamp(BUDGET_LEAST, BUDGET)
     }
 
     /// Sets the rate from what the last window cost (`used` of CPU).
@@ -553,27 +583,14 @@ impl Governor {
     }
 }
 
-/// The CPU time this thread has used.
-fn thread_cpu() -> Duration {
-    cpu_time(libc::CLOCK_THREAD_CPUTIME_ID)
-}
-
-/// The CPU time the whole process has used.
-fn process_cpu() -> Duration {
-    cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID)
-}
-
-fn cpu_time(clock: libc::clockid_t) -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+/// Whether a Clawd has moved long enough for what he shows.
+fn rests(c: &Cell, now: i64) -> bool {
+    let after = match c.state {
+        State::Idle => REST_IDLE_MS,
+        State::Done => REST_DONE_MS,
+        _ => return false,
     };
-    // SAFETY: fills a timespec; both clocks always exist on Linux.
-    unsafe { libc::clock_gettime(clock, &mut ts) };
-    Duration::new(
-        ts.tv_sec.max(0) as u64,
-        ts.tv_nsec.clamp(0, 999_999_999) as u32,
-    )
+    c.minis.is_empty() && now - c.since >= after
 }
 
 fn now_ms() -> i64 {
@@ -866,7 +883,7 @@ impl Runtime {
             table: Table::default(),
             agents: agents::Watcher::new(),
             order: vec![],
-            pidfds: HashMap::new(),
+            ends: ends::Ends::new(),
             inotify: (ino >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ino) }),
             dirs: HashMap::new(),
             sent_status: None,
@@ -905,6 +922,7 @@ impl Runtime {
             app_threads: HashMap::new(),
             codex_look: Some(Instant::now()),
             codex_scanned: None,
+            trim_at: Some(Instant::now() + SETTLED),
             gov: Governor::new(),
             pointer_seen: None,
             out,
@@ -952,10 +970,7 @@ impl Runtime {
             }
             fds.push(cpoll);
             fds.push(pollfd(self.logs.fd()));
-            let pids: Vec<u32> = self.pidfds.keys().copied().collect();
-            for p in &pids {
-                fds.push(pollfd(self.pidfds[p].as_raw_fd()));
-            }
+            fds.push(pollfd(self.ends.fd()));
             let timeout = match self.timeout() {
                 t if wake >= 0 => t,
                 t if t < 0 => 250,
@@ -1017,9 +1032,14 @@ impl Runtime {
             if codex_news {
                 self.sync_codex();
             }
-            for (i, p) in pids.iter().enumerate() {
-                if ready(6 + i) {
-                    self.end(*p);
+            if self.trim_at.is_some_and(|t| t <= Instant::now()) {
+                crate::util::trim_memory();
+                // Again now and then while the list is open: it is when the most is in use.
+                self.trim_at = (!self.rows.is_empty()).then(|| Instant::now() + LIST_TRIM);
+            }
+            if ready(6) {
+                for p in self.ends.ended() {
+                    self.end(p);
                 }
             }
             if self.agents.prune(now_ms()) {
@@ -1099,6 +1119,7 @@ impl Runtime {
             self.read_after(now),
             self.codex.retry_at(),
             self.codex_look,
+            self.trim_at,
             self.logs.look_at(),
             self.list_close_at,
             limit_end,
@@ -1520,14 +1541,7 @@ impl Runtime {
 
     /// Hears of a process's end the moment it comes.
     fn watch_end(&mut self, pid: u32) {
-        if self.pidfds.contains_key(&pid) {
-            return;
-        }
-        // SAFETY: pidfd_open returns a new descriptor or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) } as i32;
-        if fd >= 0 {
-            self.pidfds.insert(pid, unsafe { OwnedFd::from_raw_fd(fd) });
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        if !self.ends.watch(pid) {
             self.end(pid);
         }
     }
@@ -1542,7 +1556,7 @@ impl Runtime {
         self.pairs.forget(pid);
         self.logs.forget(pid);
         self.codex_crews.remove(&pid);
-        self.pidfds.remove(&pid);
+        self.ends.forget(pid);
         if self.codex_apps.contains(&pid) {
             // The app was closed: its conversations go with it.
             self.codex_apps.retain(|p| *p != pid);
@@ -2123,7 +2137,12 @@ impl Runtime {
         }
         let corner = self.saved.place.corner;
         let height = self.win.as_ref().map_or(1080, |w| w.output_size().1);
+        let listed = !self.rows.is_empty();
         self.rows = self.list_rows(height);
+        if listed == self.rows.is_empty() {
+            // The list took a few megabytes to draw, and more once it is off the screen.
+            self.trim_at = Some(Instant::now() + Duration::from_secs(1));
+        }
         let geo = self
             .geometry(corner)
             .with_list(self.rows.len(), self.list_size, self.list_top);
@@ -2403,16 +2422,17 @@ impl Runtime {
             self.next_frame = None;
             return;
         }
+        // Asleep, or long done: he lies still, and costs nothing, until something happens. Only
+        // what his label says of the time goes on.
+        if self.cells.iter().all(|c| rests(c, now)) {
+            let says_time = labels == Labels::Always || self.hover.is_some();
+            self.next_frame = says_time.then(|| Instant::now() + REST_LABEL);
+            return;
+        }
         // Agents (coming, building, celebrating, going) move at the full rate.
-        let listed = if self.geo.as_ref().is_some_and(|g| g.list > 0) {
-            &self.rows[..]
-        } else {
-            &[]
-        };
         let fastest = self
             .cells
             .iter()
-            .chain(listed)
             .map(|c| {
                 if c.minis.is_empty() {
                     Art::fps(c.state, fps)
@@ -2461,7 +2481,7 @@ mod tests {
     #[test]
     fn the_governor_keeps_the_thread_under_its_budget() {
         for want in [5, 10, 15, 30, 60] {
-            for frame_us in [50, 150, 300, 450] {
+            for frame_us in [50, 150, 300, 400] {
                 let mut g = Governor::new();
                 window(&mut g, 20, 20 * frame_us);
                 assert!(
@@ -2488,14 +2508,25 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_is_a_ten_thousandth_of_the_machine() {
+        for cores in [8, 12, 16] {
+            assert!(budget_for(cores) < cores as f64 * 0.0001 * 1.01, "{cores}");
+        }
+        // Never so little that he can't move, never more than 0.15 % of a core.
+        assert_eq!(budget_for(1), 0.0008);
+        assert_eq!(budget_for(128), 0.0015);
+    }
+
+    #[test]
     fn a_busy_daemon_leaves_the_overlay_less() {
         let mut g = Governor::new();
+        g.app = 0.0015;
         assert_eq!(g.budget(), BUDGET);
         // The rest at 0.08 % for a while: the two together stay at the app's budget.
         for _ in 0..200 {
             g.rest(Duration::from_micros(1600), BUDGET_WINDOW);
         }
-        assert!((g.budget() + g.others - APP_BUDGET).abs() < 1e-6);
+        assert!((g.budget() + g.others - g.app).abs() < 1e-6);
         // Very busy: he keeps a little.
         for _ in 0..200 {
             g.rest(Duration::from_millis(200), BUDGET_WINDOW);
@@ -2503,8 +2534,9 @@ mod tests {
         assert_eq!(g.budget(), BUDGET_LEAST);
         // One short burst moves the average only a little.
         let mut g = Governor::new();
+        g.app = 0.0015;
         g.rest(Duration::from_millis(10), BUDGET_WINDOW);
-        assert!(g.budget() > 0.0012);
+        assert!(g.budget() > 0.0011);
     }
 
     #[test]
@@ -2585,6 +2617,7 @@ mod tests {
         rt.codex = codex::Server::at(dir.join("codex.sock"));
         let _ = rt.codex.poll(Instant::now());
         rt.codex_look = None;
+        rt.trim_at = None;
         // Held still and moving again with no window (no session since start): no frame is due,
         // so the loop may sleep (a 0 wait here spun the thread at 100 %).
         rt.command(Cmd::Quiet {
