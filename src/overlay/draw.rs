@@ -143,20 +143,21 @@ enum Moment {
 #[derive(Default)]
 pub struct Composer {
     back: Option<Pixmap>,
-    over: Option<Over>,
+    /// Per picture drawn (as `slots`).
+    over: Vec<Option<Over>>,
     key: u64,
     /// The pictures drawn: where, and which of their frames.
     slots: Vec<(Rect, u64, Option<Painted>)>,
 }
 
-/// What lies over the pictures that move: only that part of it, and where it is.
+/// What lies over a picture that moves (a badge, his ✕): that part of it, and where it is.
 struct Over {
     pix: Pixmap,
     at: Rect,
 }
 
 impl Over {
-    /// The part of `whole` over `at`.
+    /// The part of `whole` over `at` (None: nothing is there).
     fn part(whole: &Pixmap, at: Rect) -> Option<Over> {
         let at = clip(at, whole.width(), whole.height())?;
         let mut pix = Pixmap::new(at.2 as u32, at.3 as u32)?;
@@ -165,7 +166,8 @@ impl Over {
             let i = (at.1 as usize + k) * from + at.0 as usize * 4;
             row.copy_from_slice(&whole.data()[i..i + to]);
         }
-        Some(Over { pix, at })
+        let empty = pix.data().iter().all(|b| *b == 0);
+        (!empty).then_some(Over { pix, at })
     }
 
     /// Puts what of it lies within `r` on the frame.
@@ -1030,6 +1032,8 @@ const AHEAD_FRAMES: usize = 6;
 
 /// For how many frames composed they are kept after the last one taken from them.
 const AHEAD_KEPT: u64 = 8;
+/// A loop not on screen for so many frames (a minute or more) is let go.
+const LOOP_KEPT: u64 = 400;
 
 /// What a picture's place on the frame holds: that frame of that loop, whole.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1222,8 +1226,10 @@ impl Art {
         now: i64,
     ) -> Option<Rect> {
         self.drawn += 1;
-        // Frames drawn ahead for pictures no longer on screen are let go.
+        // Frames drawn ahead for pictures no longer on screen are let go, and later their loops.
         let drawn = self.drawn;
+        self.cache.retain(|_, l| l.used + LOOP_KEPT >= drawn);
+        self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
         self.ahead.retain(|_, a| a.used + AHEAD_KEPT >= drawn);
         self.ahead_bytes = self
             .ahead
@@ -1250,7 +1256,7 @@ impl Art {
                 }
                 _ => Pixmap::new(bw, bh)?,
             };
-            comp.over = None;
+            comp.over.clear();
             if geo.list > 0 {
                 self.paint_under(&mut back.as_mut(), scale, geo, hover);
             }
@@ -1272,8 +1278,10 @@ impl Art {
             ) {
                 blend_rect(&mut back, &o, (0, 0, bw as i32, bh as i32));
                 // (The list's rows hold still.)
-                let moving = jobs.iter().skip(geo.list.min(rows.len())).map(|j| j.rect);
-                comp.over = moving.reduce(union).and_then(|r| Over::part(&o, r));
+                let still = geo.list.min(rows.len());
+                let over =
+                    |(k, j): (usize, &Job)| (k >= still).then(|| Over::part(&o, j.rect)).flatten();
+                comp.over = jobs.iter().enumerate().map(over).collect();
             }
             comp.back = Some(back);
             comp.key = key;
@@ -1295,11 +1303,10 @@ impl Art {
             let Some(r) = clip(j.rect, bw, bh) else {
                 continue;
             };
+            let over = comp.over.get(k).and_then(Option::as_ref);
             // Nothing lies under him (the list's rows hold still): only what changed since the
             // frame his place holds is put in.
-            if let Some((c, p)) =
-                self.advance(back, comp.over.as_ref(), j, fps, now, comp.slots[k].2)
-            {
+            if let Some((c, p)) = self.advance(back, over, j, fps, now, comp.slots[k].2) {
                 comp.slots[k].2 = Some(p);
                 if let Some(c) = c {
                     dirty = Some(dirty.map_or(c, |d| union(d, c)));
@@ -1311,7 +1318,7 @@ impl Art {
                 clear_rect(back, r);
             }
             comp.slots[k].2 = self.draw_job(&mut back.as_mut(), j, fps, now, true);
-            if let Some(o) = &comp.over {
+            if let Some(o) = over {
                 o.put(back, r);
             }
             dirty = Some(dirty.map_or(r, |d| union(d, r)));
@@ -1374,7 +1381,8 @@ impl Art {
             v.push(Job {
                 rect: if pet.is_some() { pet_rect(rect) } else { rect },
                 role: Role::Session(c.state),
-                since: c.since,
+                // (Once he has moved long enough he holds the moment it ended.)
+                since: super::moves_for(c.state).map_or(c.since, |ms| c.since.max(now - ms)),
                 alpha: 1.0,
                 grow: None,
                 pet,
@@ -2455,6 +2463,66 @@ mod tests {
             background: false,
             failed: false,
         }
+    }
+
+    #[test]
+    fn a_stack_shows_what_the_screen_has_room_for() {
+        let stack = |n: u32| -> Vec<Cell> {
+            (1..=n)
+                .map(|pid| Cell {
+                    pid,
+                    ..cell(State::Idle)
+                })
+                .collect()
+        };
+        // Most wanted first: 7, then the others.
+        let ranked: Vec<u32> = std::iter::once(7)
+            .chain((1..=20).filter(|p| *p != 7))
+            .collect();
+        let mut v = stack(20);
+        let hidden = crate::overlay::fit_stack(&mut v, &ranked, 136, 1271);
+        assert_eq!((v.len(), hidden), (8, 12));
+        // Their order on screen stays, and the most wanted is there.
+        assert_eq!(
+            v.iter().map(|c| c.pid).collect::<Vec<_>>(),
+            (1..=8).collect::<Vec<_>>()
+        );
+        let mut v = stack(3);
+        assert_eq!(crate::overlay::fit_stack(&mut v, &ranked, 136, 1271), 0);
+        // A screen too small for even one still shows one: the most wanted.
+        let mut v = stack(20);
+        crate::overlay::fit_stack(&mut v, &ranked, 136, 50);
+        assert_eq!(v.iter().map(|c| c.pid).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn a_clawd_who_moved_long_enough_holds_still() {
+        let mut art = Art::new(&Pictures::default());
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
+        let mut comp = Composer::default();
+        let mut draws = |state, t| {
+            art.compose(
+                &mut comp,
+                g.size(),
+                1.0,
+                &g,
+                &[cell(state)],
+                &[],
+                None,
+                Labels::Never,
+                15,
+                t,
+            )
+        };
+        assert!(draws(State::Idle, 5_000).is_some());
+        assert!((1..9).any(|k| draws(State::Idle, 5_000 + k * 200).is_some()));
+        draws(State::Idle, 25_000);
+        for k in 1..9 {
+            assert!(draws(State::Idle, 25_000 + k * 700).is_none());
+        }
+        // At work he never does.
+        draws(State::Working, 900_000);
+        assert!((1..9).any(|k| draws(State::Working, 900_000 + k * 200).is_some()));
     }
 
     fn agent(id: &str, since: i64, end: Option<(End, i64)>) -> Agent {

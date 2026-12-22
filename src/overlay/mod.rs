@@ -83,9 +83,13 @@ pub const MIN_FPS: u32 = 10;
 /// would cost more, not less (further apart than BATCH_MAX, the compositor's answer to each
 /// frame wakes the thread on its own).
 const FLOOR_FPS: f64 = 3.0;
+/// With so many of them moving that even those frames cost twice the budget, he moves this
+/// seldom at the least.
+const LEAST_FPS: f64 = 0.5;
 const _: () = assert!(1000.0 / FLOOR_FPS < BATCH_MAX.as_millis() as f64);
 /// How often the governor looks at what the thread used.
 const BUDGET_WINDOW: Duration = Duration::from_secs(2);
+const SLOW_WINDOW: Duration = Duration::from_secs(12);
 /// A turn's end is looked at again this long after, for the usage limit's note.
 const LIMIT_RECHECK: Duration = Duration::from_millis(600);
 /// Clawd's height limits and the change per wheel notch, in pixels.
@@ -537,7 +541,9 @@ impl Governor {
     fn tick(&mut self) {
         let now = Instant::now();
         let wall = now.saturating_duration_since(self.since);
-        if wall < BUDGET_WINDOW {
+        // (Few frames a second: a longer window, for enough of them to tell.)
+        if wall < BUDGET_WINDOW || (self.frames < 4 && self.rate < FLOOR_FPS && wall < SLOW_WINDOW)
+        {
             return;
         }
         let (cpu, process) = (crate::util::thread_cpu(), crate::util::process_cpu());
@@ -568,7 +574,12 @@ impl Governor {
         // else): the rate stays.
         if self.frames >= 4 {
             let per_frame = used.as_secs_f64() / self.frames as f64;
-            let affords = (self.budget() / per_frame.max(1e-9)).max(FLOOR_FPS);
+            let affords = self.budget() / per_frame.max(1e-9);
+            let affords = if affords >= FLOOR_FPS / 2.0 {
+                affords.max(FLOOR_FPS)
+            } else {
+                affords.max(LEAST_FPS)
+            };
             // Slower at once; faster only when clearly cheaper, so the rate does not wander.
             if affords < self.rate || affords > self.rate * 1.15 {
                 self.rate = affords;
@@ -583,14 +594,37 @@ impl Governor {
     }
 }
 
-/// Whether a Clawd has moved long enough for what he shows.
+/// How long a Clawd moves for what he shows, before he lies still (None: for as long as it lasts).
+fn moves_for(state: State) -> Option<i64> {
+    match state {
+        State::Idle => Some(REST_IDLE_MS),
+        State::Done => Some(REST_DONE_MS),
+        _ => None,
+    }
+}
+
+/// Whether nothing of a cell moves any more.
 fn rests(c: &Cell, now: i64) -> bool {
-    let after = match c.state {
-        State::Idle => REST_IDLE_MS,
-        State::Done => REST_DONE_MS,
-        _ => return false,
+    c.minis.is_empty() && moves_for(c.state).is_some_and(|ms| now - c.since >= ms)
+}
+
+/// Leaves of a stack what a screen `height` high has room for (the least wanted go first: the
+/// last in `ranked`). How many it left out.
+fn fit_stack(cells: &mut Vec<Cell>, ranked: &[u32], size: u32, height: i32) -> usize {
+    let all = cells.len();
+    let tall = |cells: &[Cell]| {
+        let minis: Vec<usize> = cells.iter().map(|c| c.minis.len()).collect();
+        Geometry::new(size, &minis, Labels::Never, false, false)
+            .size()
+            .1 as f32
     };
-    c.minis.is_empty() && now - c.since >= after
+    for pid in ranked.iter().rev() {
+        if cells.len() <= 1 || tall(cells) <= height as f32 * 0.92 {
+            break;
+        }
+        cells.retain(|c| c.pid != *pid);
+    }
+    all - cells.len()
 }
 
 fn now_ms() -> i64 {
@@ -2048,13 +2082,22 @@ impl Runtime {
     }
 
     /// The cells to show now.
-    fn cells(&self) -> Vec<Cell> {
+    fn cells(&self, height: i32) -> Vec<Cell> {
         if self.settings.stacked {
-            self.order
+            let mut v: Vec<Cell> = self
+                .order
                 .iter()
                 .filter_map(|p| self.table.sessions.get(p))
                 .map(|s| self.cell(s, 1, 0))
-                .collect()
+                .collect();
+            // More than the screen has room for: those that want you least stay out, and the
+            // last one shown says how many there are.
+            let ranked: Vec<u32> = self.table.ranked().iter().map(|s| s.pid).collect();
+            let hidden = fit_stack(&mut v, &ranked, self.settings.size, height);
+            if let Some(last) = v.last_mut() {
+                last.count += hidden;
+            }
+            v
         } else {
             let wanting = self
                 .table
@@ -2151,12 +2194,12 @@ impl Runtime {
 
     /// Sizes and places the surface for the current cells.
     fn layout(&mut self) {
-        self.cells = self.cells();
+        let height = self.win.as_ref().map_or(1080, |w| w.output_size().1);
+        self.cells = self.cells(height);
         if !self.want_shown() || self.cells.is_empty() || self.win.is_none() {
             return;
         }
         let corner = self.saved.place.corner;
-        let height = self.win.as_ref().map_or(1080, |w| w.output_size().1);
         let listed = !self.rows.is_empty();
         self.rows = self.list_rows(height);
         if listed == self.rows.is_empty() {
@@ -2453,6 +2496,7 @@ impl Runtime {
         let fastest = self
             .cells
             .iter()
+            .filter(|c| !rests(c, now))
             .map(|c| {
                 if c.minis.is_empty() {
                     Art::fps(c.state, fps)
@@ -2541,9 +2585,12 @@ mod tests {
         let mut g = Governor::new();
         // Far more than the budget: every frame costs 100 ms.
         window(&mut g, 20, 2_000_000);
-        assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / FLOOR_FPS));
+        assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / LEAST_FPS));
         // Few frames in a window say nothing about what one costs.
         window(&mut g, 2, 0);
+        assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / LEAST_FPS));
+        // Dear, but not that dear: the floor holds.
+        window(&mut g, 20, 20 * 600);
         assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / FLOOR_FPS));
         // Cheap again: back to the setting at once.
         window(&mut g, 20, 20 * 40);
