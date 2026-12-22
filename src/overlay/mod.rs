@@ -29,6 +29,7 @@ pub mod pictures;
 pub mod sessions;
 pub mod window;
 
+use crate::sources::terminal::procfs;
 use draw::{Art, Cell, Composer, Geometry, Labels, Part};
 use serde::{Deserialize, Serialize};
 use sessions::{Record, Remembered, Session, State, Table};
@@ -60,7 +61,7 @@ const LIST_LINGER: Duration = Duration::from_millis(350);
 const POINTER_BATCH: Duration = Duration::from_millis(30);
 /// What the whole app may use, as a share of one core: what the rest of the process uses plus
 /// the overlay's thread aim at this, and beyond it frames are drawn further apart. It is
-/// 0.01 % of the machine's processors together, less a tenth for what a window can overshoot;
+/// 0.01 % of the machine's processors together, less a fifth for what a window can overshoot;
 /// never so little on a small machine that he can't move, nor more than 0.15 % of one core.
 fn app_budget() -> f64 {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -69,12 +70,14 @@ fn app_budget() -> f64 {
 }
 
 fn budget_for(cores: usize) -> f64 {
-    (cores as f64 * 0.0001 * 0.9).clamp(0.0008, 0.0015)
+    (cores as f64 * 0.0001 * 0.8).clamp(0.0008, 0.0015)
 }
 /// The most the overlay's thread takes of that, however quiet the rest is.
 const BUDGET: f64 = 0.0012;
 /// What it keeps while the rest is busy (a report being made, say), so Clawd never stops.
-const BUDGET_LEAST: f64 = 0.0006;
+const BUDGET_LEAST: f64 = 0.0004;
+/// What went over the budget is saved again over this long.
+const OWED_OVER: Duration = Duration::from_secs(40);
 /// How far back the rest's use is averaged (its work comes in bursts).
 const OTHERS_OVER: Duration = Duration::from_secs(30);
 /// The slowest a picture's animation runs (or the frame rate in the settings, if that is lower).
@@ -83,7 +86,7 @@ pub const MIN_FPS: u32 = 10;
 /// would cost more, not less (further apart than BATCH_MAX, the compositor's answer to each
 /// frame wakes the thread on its own).
 const FLOOR_FPS: f64 = 3.0;
-/// With so many of them moving that even those frames cost a third more than the budget, he
+/// With so many of them moving that even those frames cost a sixth more than the budget, he
 /// moves this seldom at the least.
 const LEAST_FPS: f64 = 0.5;
 const _: () = assert!(1000.0 / FLOOR_FPS < BATCH_MAX.as_millis() as f64);
@@ -360,6 +363,12 @@ const SETTLED: Duration = Duration::from_secs(25);
 
 /// How often memory is given back while the list is open.
 const LIST_TRIM: Duration = Duration::from_secs(4);
+/// ... when more than this is in use.
+const ROOM_FROM: u64 = 17 << 20;
+
+/// While frames are drawn: how often the memory in use is looked at, and from how much on some
+/// is given back.
+const RSS_LOOK: Duration = Duration::from_secs(3);
 
 /// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
 /// 10 s, 1 min, and 5 min from the fourth on.
@@ -433,7 +442,7 @@ struct Runtime {
     settings: Settings,
     saved: Saved,
     /// What the sessions showed when the overlay last ran, until each is read again.
-    was: HashMap<String, Remembered>,
+    was: HashMap<(u32, String), Remembered>,
     table: Table,
     agents: agents::Watcher,
     order: Vec<u32>,
@@ -452,6 +461,8 @@ struct Runtime {
     hover: Option<(f64, f64)>,
     drag: Option<(f64, f64)>,
     looking: Option<u32>,
+    /// The process in front as the tracker said it (it may only be attached to that session).
+    looking_at: Option<u32>,
     /// The Claude processes the tracker last listed (see Cmd::Running).
     running: Vec<(u32, bool, String)>,
     seen_at: HashMap<u32, Instant>,
@@ -471,6 +482,8 @@ struct Runtime {
     /// The order of the open list: it doesn't change under the pointer. And its first row on
     /// screen (the wheel scrolls it), its rows in all and how many of them want you.
     list_order: Vec<u32>,
+    /// Sessions that ended while it is open, as they were.
+    list_gone: HashMap<u32, Cell>,
     list_top: usize,
     list_size: (usize, usize),
     /// The frame on screen, redrawn only where pictures move.
@@ -496,10 +509,20 @@ struct Runtime {
     app_threads: HashMap<String, codex::Thread>,
     /// When to look for a new Codex terminal, and when that was last done.
     codex_look: Option<Instant>,
+    /// Codex's server went away: until when its sessions wait for it.
+    codex_left: Option<Instant>,
     codex_scanned: Option<Instant>,
     /// When memory no longer needed is given back.
     trim_at: Option<Instant>,
+    /// When the memory in use was last looked at.
+    rss_looked: Instant,
+    /// Nothing on screen moves.
+    resting: bool,
+    /// The screen's scale, as of the last frame.
+    scale: f32,
     gov: Governor,
+    /// What the button went down on, and its session: what a click opens.
+    pressed: Option<(Part, Option<u32>)>,
     /// When pointer events were last handled (the next burst waits POINTER_BATCH).
     pointer_seen: Option<Instant>,
     out: UnboundedSender<Out>,
@@ -519,6 +542,8 @@ struct Governor {
     process: Duration,
     /// The share of a core the rest of the process has been using.
     others: f64,
+    /// CPU seconds the app is over its budget.
+    over: f64,
     /// Frames drawn since `since`.
     frames: u32,
     /// The most frames a second the budget affords.
@@ -533,6 +558,7 @@ impl Governor {
             cpu: crate::util::thread_cpu(),
             process: crate::util::process_cpu(),
             others: 0.0,
+            over: 0.0,
             frames: 0,
             rate: f64::MAX,
         }
@@ -550,6 +576,11 @@ impl Governor {
         let used = cpu.saturating_sub(self.cpu);
         let rest = process.saturating_sub(self.process).saturating_sub(used);
         self.rest(rest, wall);
+        self.owe(used + rest, wall);
+        if wall > OWED_OVER && self.frames < 4 {
+            // After a rest: not at the pace of whatever was before it.
+            self.rate = self.rate.max(FLOOR_FPS);
+        }
         self.judge(used);
         self.since = now;
         self.cpu = cpu;
@@ -563,9 +594,16 @@ impl Governor {
         self.others += (share - self.others) * weight;
     }
 
+    /// Keeps what the whole app used beyond its budget, to be saved again over OWED_OVER.
+    fn owe(&mut self, used: Duration, wall: Duration) {
+        let over = used.as_secs_f64() - self.app * wall.as_secs_f64();
+        self.over = (self.over + over).clamp(0.0, self.app * OWED_OVER.as_secs_f64());
+    }
+
     /// The share of a core this thread may use now.
     fn budget(&self) -> f64 {
-        (self.app - self.others).clamp(BUDGET_LEAST, BUDGET)
+        let owed = self.over / OWED_OVER.as_secs_f64();
+        (self.app - self.others - owed).clamp(BUDGET_LEAST, BUDGET)
     }
 
     /// Sets the rate from what the last window cost (`used` of CPU).
@@ -575,7 +613,7 @@ impl Governor {
         if self.frames >= 4 {
             let per_frame = used.as_secs_f64() / self.frames as f64;
             let affords = self.budget() / per_frame.max(1e-9);
-            let affords = if affords >= FLOOR_FPS * 0.75 {
+            let affords = if affords >= FLOOR_FPS * 0.85 {
                 affords.max(FLOOR_FPS)
             } else {
                 affords.max(LEAST_FPS)
@@ -608,18 +646,22 @@ fn rests(c: &Cell, now: i64) -> bool {
     c.minis.is_empty() && moves_for(c.state).is_some_and(|ms| now - c.since >= ms)
 }
 
-/// Leaves of a stack what a screen `height` high has room for (the least wanted go first: the
-/// last in `ranked`). How many it left out.
-fn fit_stack(cells: &mut Vec<Cell>, ranked: &[u32], size: u32, height: i32) -> usize {
+/// A stack is drawn in no more pixels than this: each takes 12 bytes (the frame, and the two
+/// copies the compositor reads in turn).
+const STACK_PX: f32 = 480_000.0;
+
+/// Leaves of a stack what a screen `height` high, and STACK_PX, have room for (the least wanted
+/// go first: the last in `ranked`). How many it left out.
+fn fit_stack(cells: &mut Vec<Cell>, ranked: &[u32], size: u32, height: i32, scale: f32) -> usize {
     let all = cells.len();
-    let tall = |cells: &[Cell]| {
+    let fits = |cells: &[Cell]| {
         let minis: Vec<usize> = cells.iter().map(|c| c.minis.len()).collect();
-        Geometry::new(size, &minis, Labels::Never, false, false)
-            .size()
-            .1 as f32
+        let (w, h) = Geometry::new(size, &minis, Labels::Never, false, false).size();
+        let px = w as f32 * h as f32 * scale * scale;
+        h as f32 <= height as f32 * 0.92 && px <= STACK_PX
     };
     for pid in ranked.iter().rev() {
-        if cells.len() <= 1 || tall(cells) <= height as f32 * 0.92 {
+        if cells.len() <= 1 || fits(cells) {
             break;
         }
         cells.retain(|c| c.pid != *pid);
@@ -684,6 +726,16 @@ pub fn only_shows(pid: u32) -> bool {
     shows_others(&args)
 }
 
+/// Claude Code's background job a terminal shows ("claude attach <id>"): only its id is taken.
+pub fn attached_job(pid: u32) -> Option<String> {
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut args = args.split(|b| *b == 0);
+    let program = args.next()?.rsplit(|b| *b == b'/').next()?;
+    (program == b"claude" && args.next()? == b"attach").then_some(())?;
+    let id = args.find(|a| !a.starts_with(b"-"))?;
+    Some(String::from_utf8_lossy(id).into_owned())
+}
+
 fn shows_others(args: &[u8]) -> bool {
     let mut args = args.split(|b| *b == 0);
     let program = args.next().unwrap_or_default();
@@ -727,9 +779,7 @@ fn interactive_codex(pid: u32) -> bool {
 }
 
 /// Codex's terminals: the outermost process of each.
-fn codex_terminals() -> Vec<u32> {
-    use crate::sources::terminal::procfs;
-    let procs = procfs::own_processes();
+fn codex_terminals(procs: &[procfs::Stat]) -> Vec<u32> {
     let is = |s: &procfs::Stat| s.comm.starts_with("codex") && s.tty_nr != 0;
     procs
         .iter()
@@ -739,11 +789,20 @@ fn codex_terminals() -> Vec<u32> {
         .collect()
 }
 
+/// The Codex a process runs: itself, or the program it started (npm's Codex is a node that
+/// starts it, and the locks and logs are the program's).
+pub fn codex_itself(pid: u32) -> u32 {
+    let codex = |p: u32| procfs::stat(p).is_some_and(|s| s.comm.starts_with("codex"));
+    if procfs::stat(pid).is_none_or(|s| !matches!(s.comm.as_str(), "node" | "MainThread" | "bun")) {
+        return pid;
+    }
+    (procfs::started(pid).into_iter().find(|p| codex(*p))).unwrap_or(pid)
+}
+
 /// The Codex servers programs run for themselves (the ChatGPT app), not the shared one: they
 /// listen to nobody else. Arguments are only looked at.
-fn codex_private_servers() -> Vec<u32> {
-    use crate::sources::terminal::procfs;
-    procfs::own_processes()
+fn codex_private_servers(procs: &[procfs::Stat]) -> Vec<u32> {
+    procs
         .iter()
         .filter(|s| s.comm.starts_with("codex") && s.tty_nr == 0)
         .filter(|s| {
@@ -760,11 +819,7 @@ fn codex_private_servers() -> Vec<u32> {
 /// What tells which conversation a Codex terminal shows: where and when it started, when you last
 /// typed into it, and whether it goes on with an earlier one (its arguments are only looked at).
 fn codex_tui(pid: u32, busy: bool, now: i64) -> Option<pairs::Tui> {
-    use crate::sources::terminal::procfs;
     let s = procfs::stat(pid)?;
-    // SAFETY: reads a system constant.
-    let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
-    let age = procfs::uptime_secs()? - s.start as f64 / tck;
     let input = procfs::pts_path(s.tty_nr)
         .and_then(|p| std::fs::metadata(p).ok()?.accessed().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -775,9 +830,10 @@ fn codex_tui(pid: u32, busy: bool, now: i64) -> Option<pairs::Tui> {
         cwd: procfs::cwd(pid)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        start: now - (age * 1000.0) as i64,
+        start: procfs::start_ms(pid, now)?,
         input,
-        resumes: args.iter().any(|a| matches!(a.as_str(), "resume" | "fork")),
+        // (A fork begins a conversation of its own.)
+        resumes: args.iter().any(|a| a == "resume"),
         wants: args
             .iter()
             .skip_while(|a| *a != "resume")
@@ -906,7 +962,7 @@ impl Runtime {
             self.chatgpt_front,
         );
         let (looking, running, codex, input) = (
-            self.looking,
+            self.looking_at,
             self.running.clone(),
             self.codex_procs.clone(),
             self.input,
@@ -950,6 +1006,7 @@ impl Runtime {
             hover: None,
             drag: None,
             looking: None,
+            looking_at: None,
             running: vec![],
             seen_at: HashMap::new(),
             input: None,
@@ -960,6 +1017,8 @@ impl Runtime {
             rows: vec![],
             list_close_at: None,
             list_order: vec![],
+            list_gone: HashMap::new(),
+            pressed: None,
             list_top: 0,
             list_size: (0, 0),
             comp: Composer::default(),
@@ -975,8 +1034,12 @@ impl Runtime {
             codex_apps: vec![],
             app_threads: HashMap::new(),
             codex_look: Some(Instant::now()),
+            codex_left: None,
             codex_scanned: None,
             trim_at: Some(Instant::now() + SETTLED),
+            rss_looked: Instant::now(),
+            resting: false,
+            scale: 1.0,
             gov: Governor::new(),
             pointer_seen: None,
             out,
@@ -987,7 +1050,7 @@ impl Runtime {
             .saved
             .sessions
             .iter()
-            .map(|r| (r.session.clone(), r.clone()))
+            .map(|r| ((r.pid, r.session.clone()), r.clone()))
             .collect();
         rt.status.hidden = rt.saved.hidden;
         for d in session_dirs() {
@@ -1063,7 +1126,7 @@ impl Runtime {
                 && self.codex.poll(Instant::now());
             if codex_news && self.codex.just_left() && !self.codex.connected() {
                 // Its sessions wait a moment for it to come back.
-                self.codex_look = Some(Instant::now() + codex::LEFT);
+                self.codex_left = Some(Instant::now() + codex::LEFT);
             }
             // Codex's lock folder and its terminals' own logs.
             if ready(5) {
@@ -1076,6 +1139,10 @@ impl Runtime {
             if self.logs.look_at().is_some_and(|t| t <= Instant::now()) {
                 codex_news |= self.logs.due();
             }
+            if self.codex_left.is_some_and(|t| t <= Instant::now()) {
+                self.codex_left = None;
+                self.codex_look = Some(Instant::now());
+            }
             if self.codex_look.is_some_and(|t| t <= Instant::now()) {
                 self.codex_look = None;
                 self.find_codex();
@@ -1087,12 +1154,21 @@ impl Runtime {
                 self.sync_codex();
             }
             if self.trim_at.is_some_and(|t| t <= Instant::now()) {
-                if let Some(a) = &mut self.art {
-                    a.let_go();
+                if self.resting
+                    && let (Some(w), Some(a)) = (&mut self.win, &mut self.art)
+                {
+                    // He lies still: neither the next buffers nor the loops played are needed.
+                    w.drop_free_buffers();
+                    a.trim();
                 }
-                crate::util::trim_memory();
+                if self.rows.is_empty() {
+                    self.trim();
+                } else {
+                    crate::util::make_room(ROOM_FROM);
+                }
                 // Again now and then while the list is open: it is when the most is in use.
-                self.trim_at = (!self.rows.is_empty()).then(|| Instant::now() + LIST_TRIM);
+                self.trim_at =
+                    (!self.rows.is_empty() && !self.frozen).then(|| Instant::now() + LIST_TRIM);
             }
             if ready(6) {
                 for p in self.ends.ended() {
@@ -1176,6 +1252,7 @@ impl Runtime {
             self.read_after(now),
             self.codex.retry_at(),
             self.codex_look,
+            self.codex_left,
             self.trim_at,
             self.logs.look_at(),
             self.list_close_at,
@@ -1226,6 +1303,11 @@ impl Runtime {
         }
         if self.table.limits_over(now) {
             self.dirty = true;
+            // Conversations without a terminal aren't shown asleep.
+            let all: Vec<u32> = self.table.sessions.keys().copied().collect();
+            for pid in all {
+                self.drop_seen_app(pid);
+            }
         }
     }
 
@@ -1273,6 +1355,7 @@ impl Runtime {
                         self.hover = None;
                         self.drag = None;
                         self.comp.clear();
+                        self.no_list();
                     }
                     self.dirty = true;
                 }
@@ -1296,6 +1379,8 @@ impl Runtime {
                 self.dirty = true;
             }
             Cmd::Looking(pid) => {
+                self.looking_at = pid;
+                let pid = pid.map(|p| self.shown_by(codex_itself(p)));
                 self.table.focus = pid;
                 if pid != self.looking {
                     self.looking = pid;
@@ -1316,6 +1401,9 @@ impl Runtime {
             Cmd::Quiet { freeze, hide } => {
                 if freeze != self.frozen {
                     self.frozen = freeze;
+                    if !freeze && !self.rows.is_empty() {
+                        self.trim_at = Some(Instant::now() + LIST_TRIM);
+                    }
                     // Moving again: from now on, if Clawd is shown to move.
                     if !freeze && self.status.shown {
                         self.next_frame = Some(Instant::now());
@@ -1369,12 +1457,19 @@ impl Runtime {
             Cmd::Codex(list) => {
                 // One it hasn't seen yet (its looks are seconds apart) stays while it runs.
                 let mut list = list;
+                for l in &mut list {
+                    l.0 = codex_itself(l.0);
+                }
                 for (pid, busy) in &self.codex_procs {
-                    if !list.iter().any(|(p, _)| p == pid) && interactive_codex(*pid) {
+                    if !list.iter().any(|(p, _)| p == pid)
+                        && codex_itself(*pid) == *pid
+                        && interactive_codex(*pid)
+                    {
                         list.push((*pid, *busy));
                     }
                 }
                 list.sort_unstable();
+                list.dedup_by_key(|l| l.0);
                 let same = list
                     .iter()
                     .map(|l| l.0)
@@ -1530,7 +1625,14 @@ impl Runtime {
                 .unwrap_or(true)
         });
         // The first look after a restart: what it showed then (a "done" stays done).
-        if let Some(was) = self.was.remove(&r.session_id) {
+        // (Not of an earlier process: a conversation resumed later begins idle.)
+        // (Older versions didn't keep the process.)
+        let was = (self.was.remove(&(r.pid, r.session_id.clone())))
+            .or_else(|| self.was.remove(&(0, r.session_id.clone())));
+        if let Some(was) = was
+            && a.created
+            && r.started_at.is_none_or(|t| t <= was.since)
+        {
             a.changed |= self.table.resume(r.pid, &was);
         }
         if self.table.sessions.contains_key(&r.pid)
@@ -1553,6 +1655,13 @@ impl Runtime {
         if a.created {
             self.ended.remove(&r.pid);
             self.track(r.pid);
+            // The terminal in front may be attached to it.
+            if let Some(p) = self.looking_at
+                && self.shown_by(p) == r.pid
+            {
+                self.looking = Some(r.pid);
+                self.table.focus = self.looking;
+            }
         }
         if a.changed {
             self.dirty = true;
@@ -1645,6 +1754,16 @@ impl Runtime {
             .collect();
         for pid in due {
             self.seen_at.remove(&pid);
+            // The clock was set back: it finished now, then.
+            let t = now_ms();
+            if let Some(s) = self.table.sessions.get_mut(&pid)
+                && s.since > t
+            {
+                s.since = t;
+                self.dirty = true;
+                self.seen_at.insert(pid, now + SEEN_DONE);
+                continue;
+            }
             // Seen: its tab (or app) still in front, and you used the computer after it finished
             // (a tab in front is no proof: you may have turned away just before). If you didn't,
             // it stays done until you are back with it in front (see Cmd::Input).
@@ -1677,7 +1796,8 @@ impl Runtime {
     /// tracker's next look at the processes.
     fn find_codex(&mut self) {
         self.codex_scanned = Some(Instant::now());
-        let found = codex_terminals();
+        let procs = procfs::own_processes();
+        let found = codex_terminals(&procs);
         self.codex_procs.retain(|(p, _)| found.contains(p));
         for p in found {
             if !self.codex_procs.iter().any(|(q, _)| *q == p) {
@@ -1685,7 +1805,7 @@ impl Runtime {
             }
         }
         self.codex_procs.sort_unstable();
-        self.codex_apps = codex_private_servers();
+        self.codex_apps = codex_private_servers(&procs);
         for pid in self.codex_apps.clone() {
             self.watch_end(pid);
         }
@@ -1747,7 +1867,9 @@ impl Runtime {
             .codex
             .threads
             .iter()
-            .filter(|(_, t)| !t.app && t.parent.is_none())
+            .filter(|(_, t)| t.parent.is_none())
+            // (One of the app's too, when a terminal was told to go on with it.)
+            .filter(|(id, t)| !t.app || tuis.iter().any(|x| x.wants.as_ref() == Some(*id)))
             .map(|(id, t)| pairs::Talk {
                 id: id.clone(),
                 cwd: t.cwd.clone(),
@@ -1918,7 +2040,7 @@ impl Runtime {
             .threads
             .iter()
             .chain(&self.app_threads)
-            .filter(|(id, t)| t.parent.is_none() && (t.app || self.pairs.holder(id).is_none()))
+            .filter(|(id, t)| t.parent.is_none() && self.pairs.holder(id).is_none())
             .map(|(id, t)| (app_key(id), id.clone(), t.clone()))
             .collect();
         let gone: Vec<u32> = self
@@ -1937,7 +2059,13 @@ impl Runtime {
         }
         for (key, id, t) in open {
             let shown = self.table.sessions.contains_key(&key);
-            if !shown && !t.status.at_work() {
+            // One that finished unseen before a restart, or during it, is still to be seen.
+            let was = (self.was.remove(&(key, id.clone()))).filter(|w| {
+                !shown
+                    && !t.status.at_work()
+                    && matches!(w.state, State::Done | State::Working | State::Waiting)
+            });
+            if !shown && !t.status.at_work() && was.is_none() {
                 continue;
             }
             let status = self.codex_status(&id, &t);
@@ -1947,6 +2075,9 @@ impl Runtime {
                 s.background = !t.app;
                 s.job = id.clone();
                 s.session_id = id.clone();
+            }
+            if let Some(was) = &was {
+                self.dirty |= self.table.resume(key, was);
             }
             if a.created {
                 self.ended.remove(&key);
@@ -1977,6 +2108,16 @@ impl Runtime {
                 self.end(key);
             }
         }
+    }
+
+    /// The session a terminal's program shows: its own, or the background one it is attached to.
+    fn shown_by(&self, pid: u32) -> u32 {
+        let Some(job) = attached_job(pid).filter(|j| !j.is_empty()) else {
+            return pid;
+        };
+        (self.table.sessions.values())
+            .find(|s| s.background && (s.job == job || s.session_id == job))
+            .map_or(pid, |s| s.pid)
     }
 
     /// Whether you are looking at a session: its terminal tab is in front, or (a session of an
@@ -2045,6 +2186,7 @@ impl Runtime {
                 self.hover = None;
                 self.drag = None;
                 self.comp.clear();
+                self.no_list();
                 if let Some(a) = &mut self.art {
                     a.trim();
                 }
@@ -2070,6 +2212,15 @@ impl Runtime {
         }
     }
 
+    /// The list went with the surface: what it took is given back.
+    fn no_list(&mut self) {
+        if !self.rows.is_empty() {
+            self.rows.clear();
+            self.list_close_at = None;
+            self.trim_at = Some(Instant::now() + Duration::from_millis(400));
+        }
+    }
+
     fn window_failed(&mut self, e: String) {
         if self.status.error.as_deref() != Some(e.as_str()) {
             tracing::warn!("claude overlay: {e}");
@@ -2082,6 +2233,7 @@ impl Runtime {
         self.hover = None;
         self.drag = None;
         self.comp.clear();
+        self.no_list();
         self.retry_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
     }
@@ -2089,6 +2241,10 @@ impl Runtime {
     /// Keeps what each session shows for the next start (written only when it changed).
     fn remember(&mut self) {
         let mut now = self.table.remembered();
+        // Those of an app that isn't back yet since the last start wait for it (a week at most).
+        let old = now_ms() - 7 * 86_400_000;
+        let waits = |w: &&sessions::Remembered| w.pid >= 1 << 31 && w.since > old;
+        now.extend(self.was.values().filter(waits).cloned());
         now.sort_by(|a, b| a.session.cmp(&b.session));
         if now != self.saved.sessions {
             self.saved.sessions = now;
@@ -2108,7 +2264,7 @@ impl Runtime {
             // More than the screen has room for: those that want you least stay out, and the
             // last one shown says how many there are.
             let ranked: Vec<u32> = self.table.ranked().iter().map(|s| s.pid).collect();
-            let hidden = fit_stack(&mut v, &ranked, self.settings.size, height);
+            let hidden = fit_stack(&mut v, &ranked, self.settings.size, height, self.scale);
             if let Some(last) = v.last_mut() {
                 last.count += hidden;
             }
@@ -2144,27 +2300,59 @@ impl Runtime {
             app: s.desktop,
             background: s.background,
             failed: s.failed,
+            gone: false,
         }
     }
 
     /// The list of sessions on hover: with one Clawd for several sessions, while the pointer is
     /// on him or the list (and a moment after it leaves), every session, most wanted first as of
-    /// when it opened (new ones come last: no row moves away from under a click). The part of it
+    /// when it opened (no row moves away from under a click). The part of it
     /// that fits on a screen `height` high.
     fn list_rows(&mut self, height: i32) -> Vec<Cell> {
         let open = self.drag.is_none()
             && (self.hover.is_some() || self.list_close_at.is_some_and(|t| Instant::now() < t));
-        if self.settings.stacked || !open || self.table.sessions.len() < 2 {
+        if !open || !self.lists() || !self.on_opener() {
             self.list_order.clear();
+            self.list_gone.clear();
             self.list_top = 0;
             self.list_size = (0, 0);
             return vec![];
         }
-        self.list_order
-            .retain(|p| self.table.sessions.contains_key(p));
+        let fits = draw::list_fits(height, self.saved.place.y);
+        // No row moves while it is open: one that ended stays, as ended...
+        for k in (0..self.list_order.len()).rev() {
+            let p = self.list_order[k];
+            if self.table.sessions.contains_key(&p) {
+                self.list_gone.remove(&p);
+            } else if self.list_gone.contains_key(&p) {
+            } else if let Some(c) = self.rows.iter().find(|c| c.pid == p) {
+                let gone = Cell {
+                    state: State::Idle,
+                    need: None,
+                    gone: true,
+                    ..c.clone()
+                };
+                self.list_gone.insert(p, gone);
+            } else {
+                self.list_order.remove(k);
+                if k < self.list_top {
+                    self.list_top -= 1;
+                }
+            }
+        }
+        // ...and new ones come at the end that grows (away from Clawd's corner).
+        let up = !self.list_order.is_empty() && self.saved.place.corner.bottom();
         let ranked: Vec<u32> = self.table.ranked().iter().map(|s| s.pid).collect();
         for p in ranked {
-            if !self.list_order.contains(&p) {
+            if self.list_order.contains(&p) {
+                continue;
+            }
+            if up {
+                if self.list_order.len() >= fits {
+                    self.list_top += 1;
+                }
+                self.list_order.insert(0, p);
+            } else {
                 self.list_order.push(p);
             }
         }
@@ -2174,8 +2362,7 @@ impl Runtime {
             .values()
             .filter(|s| matches!(s.state, State::Waiting | State::Done))
             .count();
-        self.list_size = (self.list_order.len(), wanting);
-        let fits = draw::list_fits(height);
+        self.list_size = (self.table.sessions.len(), wanting);
         self.list_top = self
             .list_top
             .min(self.list_order.len().saturating_sub(fits));
@@ -2183,9 +2370,37 @@ impl Runtime {
             .iter()
             .skip(self.list_top)
             .take(fits)
-            .filter_map(|p| self.table.sessions.get(p))
-            .map(|s| self.cell(s, 1, 0))
+            .filter_map(|p| match self.table.sessions.get(p) {
+                Some(s) => Some(self.cell(s, 1, 0)),
+                None => self.list_gone.get(p).cloned(),
+            })
             .collect()
+    }
+
+    /// Whether hovering opens the list: with one Clawd for several sessions, or (on the one in
+    /// the corner) a stack that has no room for them all, or for their labels.
+    fn lists(&self) -> bool {
+        let n = self.table.sessions.len();
+        // (Once open, until the pointer leaves it.)
+        !self.rows.is_empty()
+            || n > 1
+                && (!self.settings.stacked
+                    || self.cells.len() < n
+                    || (self.settings.labels != Labels::Never && !self.label_room()))
+    }
+
+    /// Whether the labels fit beside a stack (see STACK_PX).
+    fn label_room(&self) -> bool {
+        let minis: Vec<usize> = self.cells.iter().map(|c| c.minis.len()).collect();
+        let geo = Geometry::new(self.settings.size, &minis, Labels::Always, false, false);
+        let (w, h) = geo.size();
+        minis.len() < 2 || w as f32 * h as f32 * self.scale * self.scale <= STACK_PX
+    }
+
+    /// Whether the pointer is where the list opens (once open: anywhere on it or on Clawd).
+    fn on_opener(&self) -> bool {
+        let at = self.hover.and_then(|(x, y)| self.geo.as_ref()?.hit(x, y));
+        !self.settings.stacked || !self.rows.is_empty() || at.is_some_and(|(i, _)| i == 0)
     }
 
     /// The layout of the current cells hung from `corner`: no label area while Clawd is
@@ -2195,6 +2410,7 @@ impl Runtime {
         let labels = match self.settings.labels {
             _ if self.drag.is_some() => Labels::Never,
             Labels::Hover if !hovering => Labels::Never,
+            l if l != Labels::Never && !self.label_room() => Labels::Never,
             l => l,
         };
         let minis: Vec<usize> = self.cells.iter().map(|c| c.minis.len()).collect();
@@ -2223,8 +2439,23 @@ impl Runtime {
         let corner = self.saved.place.corner;
         let listed = !self.rows.is_empty();
         self.rows = self.list_rows(height);
+        // (Where he hangs is as the whole stack does: he doesn't move when it goes.)
+        let whole = if self.settings.stacked {
+            self.geometry(corner).size().1 as i32
+        } else {
+            0
+        };
+        if self.settings.stacked && !self.rows.is_empty() {
+            // The list takes the stack's place: the first, in the corner, stays for all of them.
+            self.cells.truncate(1);
+            (self.cells[0].count, self.cells[0].wanting) = self.list_size;
+        }
         if listed == self.rows.is_empty() {
-            // The list took a few megabytes to draw, and more once it is off the screen.
+            // The list takes a few megabytes to draw, and more once it is off the screen: room is
+            // made before, and what it left is given back after.
+            if !listed {
+                self.trim();
+            }
             self.trim_at = Some(Instant::now() + Duration::from_millis(400));
         }
         let geo = self
@@ -2260,7 +2491,7 @@ impl Runtime {
                 // Stay on screen when the screen got smaller or the overlay bigger.
                 let mut p = self.saved.place;
                 p.x = p.x.clamp(0, (out.0 - size.0).max(0));
-                p.y = p.y.clamp(0, (out.1 - size.1).max(0));
+                p.y = p.y.clamp(0, (out.1 - size.1.max(whole)).max(0));
                 p
             }
         };
@@ -2315,39 +2546,50 @@ impl Runtime {
                     } else if was && !self.rows.is_empty() {
                         self.list_close_at = Some(Instant::now() + LIST_LINGER);
                     }
-                    let listed = !self.settings.stacked && self.table.sessions.len() > 1;
+                    let listed = self.lists();
                     if was != at.is_some() && (self.settings.labels == Labels::Hover || listed) {
                         self.dirty = true; // the label area (or the list) comes or goes
+                    }
+                    // Of a stack, the list opens on the one in the corner.
+                    let on = |h: Option<(usize, Part)>| h.is_some_and(|h| h.0 == 0);
+                    if listed
+                        && self.settings.stacked
+                        && self.rows.is_empty()
+                        && on(before) != on(after)
+                    {
+                        self.dirty = true;
                     }
                     // Only a new part under the pointer (a row lit, the ×) draws a frame.
                     if before != after {
                         self.next_frame = Some(Instant::now());
                     }
                 }
-                UiEvent::Click(x, y) => {
-                    let Some((i, part)) = self.geo.as_ref().and_then(|g| g.hit(x, y)) else {
-                        continue;
-                    };
-                    // A click on Clawd or on one of his agents brings the session forward.
-                    if let Part::Row(k) = part {
-                        // A session in the list: its tab comes forward.
-                        if let Some(pid) = self.rows.get(k).map(|c| c.pid) {
-                            self.open(pid);
-                        }
-                        continue;
-                    }
-                    if part == Part::List {
-                        continue;
-                    }
-                    if part == Part::Close {
+                UiEvent::Press(x, y) => {
+                    let hit = self.geo.as_ref().and_then(|g| g.hit(x, y));
+                    self.pressed = hit.map(|(i, part)| {
+                        let cell = match part {
+                            Part::Row(k) => self.rows.get(k).filter(|c| !c.gone),
+                            _ => self.cells.get(i),
+                        };
+                        (part, cell.map(|c| c.pid))
+                    });
+                }
+                // What was there when the button went down, whatever came since.
+                UiEvent::Click(..) => match self.pressed.take() {
+                    None | Some((Part::List, _)) => {}
+                    Some((Part::Close, _)) => {
                         self.saved.hidden = true;
                         self.status.hidden = true;
                         store_saved(&self.saved);
                         self.dirty = true;
-                    } else if let Some(pid) = self.cells.get(i).map(|c| c.pid) {
-                        self.open(pid);
                     }
-                }
+                    // Clawd, one of his agents or a row of the list: the session comes forward.
+                    Some((_, pid)) => {
+                        if let Some(pid) = pid {
+                            self.open(pid);
+                        }
+                    }
+                },
                 UiEvent::DragStart => {
                     let (Some(w), Some(geo), Some(place)) =
                         (&self.win, &self.geo, self.shown_place)
@@ -2405,6 +2647,7 @@ impl Runtime {
                     }
                     self.dirty = true;
                 }
+                UiEvent::Screen => self.dirty = true,
                 UiEvent::Closed => {
                     self.geo = None;
                     self.hover = None;
@@ -2420,7 +2663,7 @@ impl Runtime {
                         .is_some_and(|(_, p)| matches!(p, Part::List | Part::Row(_))) =>
                 {
                     // Over the list: its rows, when they don't all fit.
-                    let last = self.list_size.0.saturating_sub(self.rows.len());
+                    let last = self.list_order.len().saturating_sub(self.rows.len());
                     let top = self
                         .list_top
                         .saturating_add_signed(notches as isize)
@@ -2443,6 +2686,15 @@ impl Runtime {
         }
     }
 
+    /// Gives back the memory of what isn't on screen.
+    fn trim(&mut self) {
+        if let Some(a) = &mut self.art {
+            a.let_go();
+        }
+        crate::util::trim_memory();
+        self.rss_looked = Instant::now();
+    }
+
     fn frame(&mut self) {
         let Some(at) = self.next_frame else { return };
         // Nothing to draw into: no frame is due until Clawd shows again (ensure_window asks).
@@ -2461,6 +2713,11 @@ impl Runtime {
         let Some((bw, bh, scale)) = w.canvas() else {
             return;
         };
+        if scale != self.scale {
+            // How many Clawds are shown depends on it.
+            self.scale = scale;
+            self.dirty |= self.settings.stacked;
+        }
         let pictures = &self.settings.pictures;
         let pet = &self.settings.codex_pet;
         let art = self.art.get_or_insert_with(|| {
@@ -2490,7 +2747,7 @@ impl Runtime {
             fps,
             now,
         );
-        let shown = match dirty {
+        let shown = match dirty.or_else(|| w.owed()) {
             Some(d) => w.present(self.comp.bytes(), (bw, bh), d),
             None => {
                 w.commit_place();
@@ -2501,18 +2758,38 @@ impl Runtime {
             self.window_failed(format!("{e:#}"));
             return;
         }
+        let owed = w.owed().is_some();
+        if self.rss_looked.elapsed() > RSS_LOOK {
+            self.rss_looked = Instant::now();
+            crate::util::keep_small();
+        }
+        if owed {
+            // The compositor still held every buffer: again in a moment.
+            self.next_frame = Some(Instant::now() + Duration::from_millis(100));
+            return;
+        }
         // Held still (screen locked, you away) or carried: no more frames until that ends.
         if self.frozen || self.drag.is_some() {
             self.next_frame = None;
             return;
         }
+        // His pet is being unpacked: looked for again soon.
+        if self.art.as_ref().is_some_and(Art::unpacking) {
+            self.next_frame = Some(Instant::now() + Duration::from_millis(100));
+            return;
+        }
         // Asleep, or long done: he lies still, and costs nothing, until something happens. Only
         // what his label says of the time goes on.
         if self.cells.iter().all(|c| rests(c, now)) {
+            if !self.resting {
+                self.resting = true;
+                self.trim_at = Some(Instant::now() + Duration::from_millis(400));
+            }
             let says_time = labels == Labels::Always || self.hover.is_some();
             self.next_frame = says_time.then(|| Instant::now() + REST_LABEL);
             return;
         }
+        self.resting = false;
         // Agents (coming, building, celebrating, going) move at the full rate.
         let fastest = self
             .cells
@@ -2611,7 +2888,7 @@ mod tests {
         window(&mut g, 2, 0);
         assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / LEAST_FPS));
         // Dear, but not that dear: the floor holds.
-        window(&mut g, 20, 20 * 500);
+        window(&mut g, 20, 20 * 450);
         assert_eq!(g.wait(15), Duration::from_secs_f64(1.0 / FLOOR_FPS));
         // Cheap again: back to the setting at once.
         window(&mut g, 20, 20 * 40);
@@ -2626,6 +2903,34 @@ mod tests {
         // Never so little that he can't move, never more than 0.15 % of a core.
         assert_eq!(budget_for(1), 0.0008);
         assert_eq!(budget_for(128), 0.0015);
+    }
+
+    #[test]
+    fn what_went_over_the_budget_is_saved_again() {
+        let mut g = Governor::new();
+        g.app = 0.0013;
+        let free = g.budget();
+        // A burst of 30 ms, then nothing for a while.
+        g.owe(Duration::from_millis(30), BUDGET_WINDOW);
+        assert!(g.budget() < free);
+        for _ in 0..30 {
+            g.owe(Duration::ZERO, BUDGET_WINDOW);
+        }
+        assert_eq!(g.budget(), free);
+        // However much it was, no more than so long's worth is owed.
+        g.owe(Duration::from_secs(60), BUDGET_WINDOW);
+        assert_eq!(g.budget(), BUDGET_LEAST);
+        for _ in 0..20 {
+            g.owe(Duration::ZERO, BUDGET_WINDOW);
+        }
+        assert_eq!(g.budget(), free);
+    }
+
+    #[test]
+    fn a_codex_that_npm_started_is_its_own_program() {
+        let me = std::process::id();
+        assert_eq!(codex_itself(me), me, "not a node: itself");
+        assert_eq!(codex_itself(u32::MAX - 1), u32::MAX - 1, "gone: as it was");
     }
 
     #[test]
@@ -2860,6 +3165,77 @@ mod tests {
         );
         std::fs::write(&path, text).unwrap();
         rt.read_file(&path, true);
+    }
+
+    #[test]
+    fn no_row_of_the_open_list_moves_from_under_the_pointer() {
+        let dir = std::env::temp_dir().join(format!("at-overlay-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        SCRATCH.with(|s| *s.borrow_mut() = Some(dir.clone()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let mut rt = Runtime::new(settings, tx);
+        let mut kids: Vec<std::process::Child> = (0..6)
+            .map(|_| std::process::Command::new("sleep").arg("60").spawn())
+            .map(Result::unwrap)
+            .collect();
+        let ids: Vec<u32> = kids.iter().map(|k| k.id()).collect();
+        let pids = |rt: &Runtime| rt.rows.iter().map(|c| c.pid).collect::<Vec<_>>();
+        let show = |rt: &mut Runtime| rt.rows = rt.list_rows(1000);
+        for corner in [window::Corner::TopRight, window::Corner::BottomRight] {
+            rt.saved.place = Place {
+                corner,
+                ..Place::default()
+            };
+            for p in &ids[..4] {
+                write_status(&mut rt, &dir, *p, "busy");
+            }
+            rt.hover = Some((1.0, 1.0));
+            show(&mut rt);
+            let first = pids(&rt);
+            assert_eq!(first.len(), 4);
+            // One starts and one ends: the others are where they were, counted from the corner.
+            write_status(&mut rt, &dir, ids[4], "busy");
+            rt.end(first[1]);
+            show(&mut rt);
+            let now = pids(&rt);
+            assert_eq!(now.len(), 5);
+            if corner.bottom() {
+                assert_eq!((now[0], &now[1..]), (ids[4], &first[..]));
+            } else {
+                assert_eq!((now[4], &now[..4]), (ids[4], &first[..]));
+            }
+            let gone: Vec<u32> = (rt.rows.iter()).filter(|c| c.gone).map(|c| c.pid).collect();
+            assert_eq!(gone, [first[1]], "it says it ended");
+            assert_eq!(rt.list_size.0, 4, "and isn't counted");
+            // Few fit: scrolled, one that starts still moves none on screen.
+            let few = |rt: &mut Runtime| rt.rows = rt.list_rows(150);
+            rt.list_top = 1;
+            few(&mut rt);
+            let seen = pids(&rt);
+            write_status(&mut rt, &dir, ids[5], "busy");
+            few(&mut rt);
+            assert_eq!(pids(&rt), seen);
+            // Closed and opened again: only what there is.
+            rt.hover = None;
+            show(&mut rt);
+            assert!(rt.rows.is_empty());
+            rt.hover = Some((1.0, 1.0));
+            show(&mut rt);
+            assert_eq!(rt.rows.len(), 5);
+            assert!(rt.rows.iter().all(|c| !c.gone));
+            rt.hover = None;
+            show(&mut rt);
+            for p in &ids {
+                rt.end(*p);
+            }
+        }
+        for k in &mut kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

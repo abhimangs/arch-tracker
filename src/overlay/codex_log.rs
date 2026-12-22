@@ -356,6 +356,12 @@ impl Logs {
                 Some(p) => {
                     l.wd = self.add(&p, libc::IN_MODIFY).unwrap_or(-1);
                     l.read(&p, now);
+                    // Written before this process started: a turn it was in died with the last.
+                    let started = crate::sources::terminal::procfs::start_ms(pid, now);
+                    if started.is_some_and(|s| l.grew < s) {
+                        l.told.working = false;
+                        l.told.call = None;
+                    }
                     l.path = Some(p);
                 }
                 None => {
@@ -445,17 +451,23 @@ impl Logs {
             }
             self.drop_dirs();
         }
-        for l in self.own.values_mut().flat_map(|o| &mut o.logs) {
-            if grew.contains(&l.wd)
-                && let Some(p) = l.path.clone()
-            {
-                let was = l.told.clone();
-                l.read(&p, now);
-                if l.told != was {
-                    l.check();
-                    heard.changed = true;
-                }
+        // Told of only what others can see: a tool call that starts or ends is no news.
+        let seen = |l: &Log| (l.status(), l.limit(), l.told.working, l.told.named);
+        for o in self.own.values_mut() {
+            if !o.logs.iter().any(|l| grew.contains(&l.wd)) {
+                continue;
             }
+            let shown = o.main().map(|l| l.wd);
+            for l in o.logs.iter_mut().filter(|l| grew.contains(&l.wd)) {
+                let Some(p) = l.path.clone() else { continue };
+                let was = (seen(l), l.told.call.clone());
+                l.read(&p, now);
+                if l.told.call != was.1 || seen(l) != was.0 {
+                    l.check();
+                }
+                heard.changed |= seen(l) != was.0;
+            }
+            heard.changed |= o.main().map(|l| l.wd) != shown;
         }
         heard
     }
@@ -490,7 +502,16 @@ impl Logs {
     /// What a session that runs itself does.
     pub fn status(&self, pid: u32) -> Option<Status> {
         let o = self.own.get(&pid)?;
-        Some(o.main().map_or(Status::Idle, Log::status))
+        let status = o.main().map_or(Status::Idle, Log::status);
+        if status != Status::Working {
+            return Some(status);
+        }
+        // Its subagent asks you while it waits for it.
+        let asks = (o.logs.iter())
+            .filter(|l| l.told.parent.is_some())
+            .map(Log::status)
+            .find(|s| matches!(s, Status::Approval | Status::Answer));
+        Some(asks.unwrap_or(status))
     }
 
     /// When the usage limit a session's turn stopped on resets (Some(None): not known).
@@ -550,22 +571,14 @@ impl Own {
     }
 }
 
-/// The processes a process started.
-fn kids(pid: u32) -> Vec<u32> {
-    let mut v = vec![];
-    for t in std::fs::read_dir(format!("/proc/{pid}/task"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
-            v.extend(s.split_whitespace().filter_map(|p| p.parse::<u32>().ok()));
-        }
-    }
-    v
-}
-
 impl Log {
+    /// Keeps the start of a line that goes on in the next piece read: what it is comes first, and
+    /// a line can hold megabytes (a picture, a long output).
+    fn keep(&mut self, part: &[u8]) {
+        let room = LINE_MAX.saturating_sub(self.rest.len());
+        self.rest.extend_from_slice(&part[..part.len().min(room)]);
+    }
+
     fn status(&self) -> Status {
         match &self.told {
             t if !t.working && t.failed => Status::Error,
@@ -606,7 +619,7 @@ impl Log {
         let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
         let ago = (super::now_ms() - at) as f64 / 1000.0 + 1.0;
         let since = ((up - ago).max(0.0) * tck) as u64;
-        !kids(pid)
+        !crate::sources::terminal::procfs::started(pid)
             .into_iter()
             .filter_map(procfs::stat)
             .any(|s| s.start >= since && s.comm != "systemd-inhibit")
@@ -654,12 +667,12 @@ impl Log {
                 if self.rest.is_empty() {
                     self.told.line(&buf[at..at + e], now);
                 } else {
-                    self.rest.extend_from_slice(&buf[at..at + e]);
+                    self.keep(&buf[at..at + e]);
                     self.told.line(&std::mem::take(&mut self.rest), now);
                 }
                 at += e + 1;
             }
-            self.rest.extend_from_slice(&buf[at..n]);
+            self.keep(&buf[at..n]);
         }
         // So long a turn that its start is further back: it is still going.
         if self.path.is_none() && len > TAIL && !self.told.turns {
@@ -667,6 +680,9 @@ impl Log {
         }
     }
 }
+
+/// The most of one line that is kept.
+const LINE_MAX: usize = 1 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -835,6 +851,28 @@ mod tests {
         assert_eq!(t[sub].parent.as_deref(), Some("p"));
         assert_eq!(t[sub].status, Status::Working);
         assert!(!t[ID].app && t[ID].status == Status::Idle);
+        // Its subagent asks you: so does the session while it waits for it, not once it ended.
+        let more = |p: &std::path::Path, l: String| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            f.write_all((l + "\n").as_bytes()).unwrap();
+        };
+        let ask = item("function_call", r#","name":"request_user_input""#);
+        let sub_log = day2.join(format!("rollout-x-{sub}.jsonl"));
+        more(&sub_log, ask);
+        logs.events(5);
+        assert_eq!(logs.status(me), Some(Status::Idle));
+        more(&log, ev("task_started"));
+        logs.events(6);
+        assert_eq!(logs.status(me), Some(Status::Answer));
+        // A line of megabytes is told by its start, and only that is kept.
+        let big = "x".repeat(3 * LINE_MAX);
+        more(
+            &sub_log,
+            item("function_call_output", &format!(r#","output":"{big}""#)),
+        );
+        logs.events(7);
+        assert_eq!(logs.status(me), Some(Status::Working));
+        assert!(logs.own[&me].logs.iter().all(|l| l.rest.capacity() == 0));
         logs.forget(me);
         assert_eq!(logs.status(me), None);
         let _ = std::fs::remove_dir_all(&home);

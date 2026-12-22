@@ -78,6 +78,9 @@ enum Cmd {
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
+    /// Unpacks a Codex pet's sheet into the cache folder (the daemon runs this).
+    #[command(hide = true)]
+    UnpackPet { name: String, height: u32 },
     /// Read-only dashboard for a database, without tracking (e.g. a copied tracker.db).
     Serve {
         /// Database to show (default: your own tracker.db).
@@ -224,6 +227,7 @@ fn real_main() -> Result<()> {
         }
         Cmd::Today { date, json } => today::run(date, json),
         Cmd::Setup => setup::run(),
+        Cmd::UnpackPet { name, height } => overlay::pets::unpack(&name, height),
         Cmd::Demo { db, days } => demo::run(&db, days.clamp(1, 60)),
         Cmd::Open { page } => {
             let route = page.unwrap_or_else(|| "today".into());

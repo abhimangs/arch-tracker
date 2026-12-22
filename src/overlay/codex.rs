@@ -600,7 +600,10 @@ impl Server {
                 if let Some(at) = full {
                     let mut changed = false;
                     for t in self.threads.values_mut() {
-                        if t.status == Status::Error && t.limit.is_none() {
+                        // (One told by the numbers of before this answer is set right; one over stays so.)
+                        let now = super::now_ms();
+                        let open = t.limit.is_none_or(|l| l.is_none_or(|u| u > now));
+                        if t.status == Status::Error && t.limit != Some(Some(at)) && open {
                             t.limit = Some(Some(at));
                             changed = true;
                         }
@@ -688,7 +691,7 @@ impl Server {
         }
     }
 
-    /// When the plan's limits reset: the soonest window that is used up, else the soonest.
+    /// When the plan's limits reset: the last window that is used up, else the soonest.
     /// Returns that of a used up one.
     fn rate_limits(&mut self, r: &serde_json::Value) -> Option<i64> {
         let windows: Vec<&serde_json::Value> = ["primary", "secondary"]
@@ -700,7 +703,7 @@ impl Server {
             .iter()
             .filter(|w| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0))
             .filter_map(|w| ms(&w["resetsAt"]))
-            .min();
+            .max();
         let any = windows.iter().filter_map(|w| ms(&w["resetsAt"])).min();
         if let Some(at) = full.or(any) {
             self.resets = Some(at);

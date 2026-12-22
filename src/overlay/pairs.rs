@@ -9,6 +9,8 @@ use std::collections::HashMap;
 /// How long before a conversation opens its process may have started (the server starts first
 /// when it isn't running yet).
 const START_MS: i64 = 20_000;
+/// A conversation this soon after a process started is most likely its own.
+const NEAR_MS: i64 = 8_000;
 /// The clocks compared (a process's start, a conversation's id) agree to within this.
 const SLACK_MS: i64 = 2_000;
 /// What opens a conversation or starts a turn was typed at most this long before (the kernel
@@ -111,9 +113,16 @@ impl Pairs {
                 let new = tuis
                     .iter()
                     .filter(|t| !self.of.contains_key(&t.pid) && !t.resumes)
-                    .filter_map(|t| Some((started_it(t, id)?, t.pid)))
-                    .min();
-                if let Some((_, pid)) = new {
+                    .filter_map(|t| {
+                        started_it(t, id).map(|d| (t.cwd != talk.cwd, d > NEAR_MS, t.start, t.pid))
+                    })
+                    .min()
+                    .map(|(.., pid)| pid);
+                // Or it was started to open this one.
+                let named = (tuis.iter())
+                    .find(|t| !self.of.contains_key(&t.pid) && t.wants.as_ref() == Some(id))
+                    .map(|t| t.pid);
+                if let Some(pid) = named.or(new) {
                     self.give(pid, id);
                     continue;
                 }
@@ -132,6 +141,10 @@ impl Pairs {
             let Some(last) = last.filter(|t| t.input >= at - TYPED_MS) else {
                 continue;
             };
+            // Open in several terminals, this one too.
+            if self.of.get(&last.pid) == Some(id) {
+                continue;
+            }
             let held = holder.and_then(|h| tuis.iter().find(|t| t.pid == h));
             if held.is_none_or(|h| h.input + TIE_MS < last.input) {
                 self.give(last.pid, id);
@@ -150,24 +163,23 @@ impl Pairs {
             .filter(|t| !self.of.contains_key(&t.pid))
             .collect();
         left.sort_by_key(|t| (t.start, t.pid));
-        // Begun by that very process.
-        left.retain(|t| {
-            if t.resumes {
-                return true;
-            }
-            let near = talks
-                .iter()
-                .filter(|k| self.holder(&k.id).is_none())
-                .filter_map(|k| Some((started_it(t, &k.id)?, &k.id)))
-                .min();
-            match near {
-                Some((_, id)) => {
-                    self.of.insert(t.pid, id.clone());
-                    false
+        // Begun by that very process: in its own folder first, soon after it started first.
+        for (other, far) in [(false, false), (false, true), (true, false), (true, true)] {
+            left.retain(|t| {
+                if t.resumes {
+                    return true;
                 }
-                None => true,
-            }
-        });
+                let near = talks
+                    .iter()
+                    .filter(|k| (k.cwd != t.cwd) == other && self.holder(&k.id).is_none())
+                    .filter_map(|k| Some((started_it(t, &k.id)?, &k.id)))
+                    .filter(|(d, _)| (*d > NEAR_MS) == far)
+                    .min();
+                let Some((_, id)) = near else { return true };
+                self.of.insert(t.pid, id.clone());
+                false
+            });
+        }
         // The one it was told to open.
         left.retain(|t| match &t.wants {
             Some(id) if talks.iter().any(|k| k.id == *id) => {
@@ -355,5 +367,132 @@ mod tests {
         p.settle(&[tui(10, T, T)], &[talk(&a, false)], T + 3000);
         p.settle(&[], &[talk(&a, false)], T + 4000);
         assert_eq!(p.holder(&a), None);
+    }
+
+    fn at(mut t: Tui, d: &str) -> Tui {
+        t.cwd = d.into();
+        t
+    }
+    fn tk(mut t: Talk, d: &str) -> Talk {
+        t.cwd = d.into();
+        t
+    }
+    #[test]
+    fn terminals_started_together_in_two_folders_keep_their_own() {
+        let (p, q) = (id(T + 5000, 1), id(T + 5500, 2));
+        let tuis = [
+            at(tui(10, T, T), "/a"),
+            at(tui(20, T + 3000, T + 3000), "/b"),
+        ];
+        let talks = [tk(talk(&p, false), "/a"), tk(talk(&q, false), "/b")];
+        let mut s = Pairs::default();
+        s.heard(
+            &[
+                Event::Opened(p.clone(), T + 5010),
+                Event::Opened(q.clone(), T + 5510),
+            ],
+            &tuis,
+            &talks,
+        );
+        s.settle(&tuis, &talks, T + 6000);
+        assert_eq!((s.get(10), s.get(20)), (Some(&p), Some(&q)));
+    }
+    #[test]
+    fn of_two_started_together_the_first_gets_the_first() {
+        let (p, q) = (id(T + 5000, 1), id(T + 5500, 2));
+        let tuis = [tui(10, T, T), tui(20, T + 3000, T + 3000)];
+        let talks = [talk(&p, false), talk(&q, false)];
+        let mut s = Pairs::default();
+        s.heard(
+            &[
+                Event::Opened(p.clone(), T + 5010),
+                Event::Opened(q.clone(), T + 5510),
+            ],
+            &tuis,
+            &talks,
+        );
+        assert_eq!((s.get(10), s.get(20)), (Some(&p), Some(&q)));
+    }
+    #[test]
+    fn typing_in_one_terminal_takes_nothing_from_another_on_the_same_conversation() {
+        let x = id(T + 300, 1);
+        let old = id(T - 9_000_000, 9);
+        let a = tui(10, T, T);
+        let mut b = tui(20, T + 100_000, T + 100_000);
+        b.resumes = true;
+        b.wants = Some(x.clone());
+        let mut talks = vec![talk(&x, false), talk(&old, false)];
+        let mut s = Pairs::default();
+        s.settle(std::slice::from_ref(&a), &talks, T + 1000);
+        s.settle(&[a.clone(), b.clone()], &talks, T + 101_000);
+        assert_eq!((s.get(10), s.get(20)), (Some(&x), Some(&x)));
+        b.input = T + 200_000;
+        talks[0].at_work = true;
+        {
+            s.heard(
+                &[Event::Began(x.clone(), T + 201_000)],
+                &[a.clone(), b.clone()],
+                &talks,
+            );
+        }
+        s.settle(&[a.clone(), b.clone()], &talks, T + 201_000);
+        assert_eq!((s.get(10), s.get(20)), (Some(&x), Some(&x)));
+    }
+    #[test]
+    fn a_resumed_conversation_goes_to_the_terminal_that_named_it() {
+        let a = id(T + 300, 1);
+        let x = id(T - 9_000_000, 9);
+        let mut ta = at(tui(10, T, T), "/a");
+        let mut b = at(tui(20, T + 100_000, T + 100_000), "/b");
+        b.resumes = true;
+        b.wants = Some(x.clone());
+        let mut s = Pairs::default();
+        s.settle(&[ta.clone()], &[tk(talk(&a, false), "/a")], T + 1000);
+        ta.input = T + 90_000;
+        let talks = [tk(talk(&a, false), "/a"), tk(talk(&x, false), "/a")];
+        s.heard(
+            &[Event::Opened(x.clone(), T + 101_000)],
+            &[ta.clone(), b.clone()],
+            &talks,
+        );
+        s.settle(&[ta, b], &talks, T + 101_000);
+        assert_eq!((s.get(10), s.get(20)), (Some(&a), Some(&x)));
+    }
+    #[test]
+    fn a_terminal_without_a_conversation_yet_takes_nobody_elses() {
+        // One waits at a prompt; the next one starts and begins at once.
+        let q = id(T + 10_500, 2);
+        let tuis = [tui(10, T, T), tui(20, T + 10_000, T + 10_000)];
+        let mut p = Pairs::default();
+        p.heard(
+            &[Event::Opened(q.clone(), T + 10_510)],
+            &tuis,
+            &[talk(&q, false)],
+        );
+        assert_eq!((p.get(10), p.get(20)), (None, Some(&q)));
+        // After a restart of the daemon, with the first gone on to a conversation begun later.
+        let n = id(T + 900_000, 3);
+        let tuis = [
+            at(tui(10, T, T), "/a"),
+            at(tui(20, T + 10_000, T + 10_000), "/b"),
+        ];
+        let talks = [tk(talk(&q, false), "/b"), tk(talk(&n, false), "/a")];
+        let mut p = Pairs::default();
+        p.settle(&tuis, &talks, T + 1_000_000);
+        assert_eq!((p.get(10), p.get(20)), (Some(&n), Some(&q)));
+    }
+
+    #[test]
+    fn a_fork_is_its_terminals_own() {
+        let old = id(T - 9_000_000, 9);
+        let f = id(T + 60_500, 2);
+        let mut a = tui(10, T, T);
+        a.resumes = true;
+        let mut b = tui(20, T + 60_000, T + 60_000);
+        b.resumes = false;
+        let talks = [talk(&old, false), talk(&f, false)];
+        let mut s = Pairs::default();
+        s.settle(&[a, b], &talks, T + 900_000);
+        assert_eq!((s.get(10), s.get(20)), (Some(&old), Some(&f)));
     }
 }

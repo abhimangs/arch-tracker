@@ -69,9 +69,11 @@ pub const LIST_MAX: usize = 14;
 /// The moment of its picture a row's small Clawd shows.
 const ROW_POSE_MS: i64 = 1400;
 
-/// How many rows of the list fit on a screen `height` high (the rest scroll).
-pub fn list_fits(height: i32) -> usize {
-    let room = (height as f32 * 0.8) as i32 - (LIST_HEAD + 2 * LIST_PAD) as i32;
+/// How many rows of the list fit on a screen `height` high with Clawd `off` from its edge (the
+/// rest scroll).
+pub fn list_fits(height: i32, off: i32) -> usize {
+    let room = (height as f32 * 0.8) as i32;
+    let room = room.min(height - off) - (LIST_HEAD + 2 * LIST_PAD) as i32;
     ((room / LIST_ROW as i32).max(3) as usize).min(LIST_MAX)
 }
 
@@ -148,11 +150,78 @@ pub struct Composer {
     key: u64,
     /// The pictures drawn: where, and which of their frames.
     slots: Vec<(Rect, u64, Option<Painted>)>,
+    /// The list's row under the pointer: where it is on the frame, and what was there before it
+    /// was lit.
+    lit: Option<(usize, Rect, Vec<u8>)>,
+}
+
+impl Composer {
+    /// Lights the list's row `k` (at `at`, inside the frame) in place of the one lit before,
+    /// without drawing anything again. Returns what changed.
+    fn light(&mut self, row: Option<(usize, Rect)>, scale: f32) -> Option<Rect> {
+        if row.map(|r| r.0) == self.lit.as_ref().map(|l| l.0) {
+            return None;
+        }
+        let back = self.back.as_mut()?;
+        let (bw, bh) = (back.width(), back.height());
+        let line = |r: Rect, y: i32| {
+            let i = ((r.1 + y) as usize * bw as usize + r.0 as usize) * 4;
+            i..i + r.2 as usize * 4
+        };
+        let mut dirty = None;
+        if let Some((_, r, was)) = self.lit.take() {
+            for (y, px) in was.chunks_exact(r.2 as usize * 4).enumerate() {
+                back.data_mut()[line(r, y as i32)].copy_from_slice(px);
+            }
+            dirty = Some(r);
+        }
+        if let Some((k, at)) = row
+            && let Some(r) = clip(at, bw, bh)
+            && let Some(mut shape) = Pixmap::new(r.2 as u32, r.3 as u32)
+        {
+            let (w, h) = (r.2 as f32, r.3 as f32);
+            let c = [255; 4];
+            pill(
+                &mut shape.as_mut(),
+                0.0,
+                0.0,
+                w,
+                h,
+                8.0 * scale,
+                c,
+                c,
+                scale,
+            );
+            let mut was = Vec::with_capacity(r.2 as usize * r.3 as usize * 4);
+            for y in 0..r.3 {
+                let px = &mut back.data_mut()[line(r, y)];
+                was.extend_from_slice(px);
+                let from = y as usize * r.2 as usize * 4;
+                for (p, m) in px
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(shape.data()[from..].as_chunks::<4>().0)
+                {
+                    // Lighter where the panel shows, the less the lighter it is already (words).
+                    let top = p[0].max(p[1]).max(p[2]) as u32;
+                    let add = 21 * (255 - top) * m[3] as u32 / (255 * 255);
+                    for v in &mut p[..3] {
+                        *v = (*v as u32 + add).min(255) as u8;
+                    }
+                    p[3] = (p[3] as u32 + (255 - p[3] as u32) * m[3] as u32 / 255) as u8;
+                }
+            }
+            self.lit = Some((k, r, was));
+            dirty = Some(dirty.map_or(r, |d| union(d, r)));
+        }
+        dirty
+    }
 }
 
 /// What lies over a picture that moves (a badge, his ✕): that part of it, and where it is.
 struct Over {
-    pix: Pixmap,
+    pix: super::pets::Packed,
     at: Rect,
 }
 
@@ -167,15 +236,18 @@ impl Over {
             row.copy_from_slice(&whole.data()[i..i + to]);
         }
         let empty = pix.data().iter().all(|b| *b == 0);
-        (!empty).then_some(Over { pix, at })
+        (!empty).then(|| Over {
+            pix: super::pets::Packed::of(&pix),
+            at,
+        })
     }
 
     /// Puts what of it lies within `r` on the frame.
     fn put(&self, back: &mut Pixmap, r: Rect) {
         let (x, y) = (self.at.0, self.at.1);
         let r = (r.0 - x, r.1 - y, r.2, r.3);
-        if let Some(r) = clip(r, self.pix.width(), self.pix.height()) {
-            blend_at(back, &self.pix, (x, y), r);
+        if let Some(r) = clip(r, self.at.2 as u32, self.at.3 as u32) {
+            self.pix.draw_part(&mut back.as_mut(), (x, y), r);
         }
     }
 }
@@ -232,6 +304,7 @@ fn agents_at_work(c: &Cell) -> usize {
 /// Whether a cell shows its label (the list of sessions takes its place).
 fn shows_label(geo: &Geometry, labels: Labels, part: Option<Part>) -> bool {
     geo.list == 0
+        && geo.label_w > 0
         && (labels == Labels::Always
             || (labels == Labels::Hover && matches!(part, Some(Part::Clawd | Part::Close))))
 }
@@ -276,33 +349,6 @@ fn clear_rect(dst: &mut Pixmap, r: Rect) {
     }
 }
 
-/// Puts `r` of `src` over `dst` (premultiplied, the same size).
-fn blend_rect(dst: &mut Pixmap, src: &Pixmap, r: Rect) {
-    let stride = dst.width() as usize * 4;
-    let (x, y, w, h) = (r.0 as usize, r.1 as usize, r.2 as usize, r.3 as usize);
-    let (s, d) = (src.data(), dst.data_mut());
-    for row in y..y + h {
-        let at = row * stride + x * 4;
-        for (dp, sp) in d[at..at + w * 4]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(s[at..at + w * 4].as_chunks::<4>().0)
-        {
-            match sp[3] {
-                0 => {}
-                255 => *dp = *sp,
-                a => {
-                    let k = 255 - a as u32;
-                    for c in 0..4 {
-                        dp[c] = (sp[c] as u32 + (dp[c] as u32 * k + 127) / 255).min(255) as u8;
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// What one cell shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
@@ -331,6 +377,8 @@ pub struct Cell {
     pub background: bool,
     /// Its turn stopped on an error (Codex).
     pub failed: bool,
+    /// It ended while the list is open: its row stays, so the others don't move.
+    pub gone: bool,
 }
 
 /// Whose session it is.
@@ -655,6 +703,7 @@ pub fn label(c: &Cell, now: i64) -> String {
 /// What a session is doing: "working 4m", "needs your permission".
 pub fn what(c: &Cell, now: i64) -> String {
     let what = match (c.state, c.need) {
+        _ if c.gone => "ended".to_string(),
         (State::Idle, _) => "idle".to_string(),
         (State::Limit, _) => match c.limit_until {
             Some(u) => format!("usage limit · resets in {}", ago(u - now)),
@@ -690,7 +739,8 @@ pub fn agent_label(a: &Agent, now: i64) -> String {
 fn ago(ms: i64) -> String {
     let s = (ms / 1000).max(0);
     if s < 60 {
-        format!("{s}s")
+        // (In steps: each change draws the words anew.)
+        format!("{}s", s / 5 * 5)
     } else if s < 3600 {
         format!("{}m", s / 60)
     } else {
@@ -728,12 +778,12 @@ pub struct Art {
     sprite: Option<Pixmap>,
     font: Option<Option<Font>>,
     /// The Codex pet to play (its folder name; empty: none), as loaded, and the load that
-    /// failed (not tried again until something changes).
+    /// failed last (not tried again for a while).
     pet_name: String,
     pet: Option<Pet>,
-    pet_failed: Option<(String, Vec<u32>)>,
-    /// Clawd's height, when the pet was last him there, and the frame composed then.
-    pet_main: Option<(u32, u64)>,
+    pet_failed: Option<std::time::Instant>,
+    /// What the pet plays now, and how high.
+    pet_wants: Vec<(Mood, u32)>,
 }
 
 /// What the cached loops and the frames drawn ahead may hold in all (a loop: its frames' changes
@@ -1032,6 +1082,12 @@ struct Ahead {
 /// How many frames a live picture draws in one go.
 const AHEAD_FRAMES: usize = 6;
 
+/// A pet that can't be played is tried again this long after.
+const PET_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Before a big frame is drawn whole, memory is given back if this much is in use.
+const ROOM_FROM: u64 = 11 << 20;
+
 /// For how many frames composed they are kept after the last one taken from them.
 const AHEAD_KEPT: u64 = 8;
 /// A loop not on screen for so many frames (a minute or more) is let go.
@@ -1069,7 +1125,7 @@ impl Art {
             pet_name: String::new(),
             pet: None,
             pet_failed: None,
-            pet_main: None,
+            pet_wants: vec![],
         }
     }
 
@@ -1083,52 +1139,61 @@ impl Art {
         }
     }
 
-    /// Whether the pet can play at these heights: loaded (once) when first needed.
-    fn ready_pet(&mut self, heights: &[u32]) -> bool {
+    /// Whether there is a pet for the Codex sessions on screen, with what they play loaded: their
+    /// moods, at Clawd's size and the list's (each for itself).
+    fn pet_ok(
+        &mut self,
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        rows: &[Cell],
+    ) -> (bool, bool) {
+        const NONE: (bool, bool) = (false, false);
+        self.pet_wants.clear();
         if self.pet_name.is_empty() {
-            return false;
+            return NONE;
         }
-        if self
-            .pet
-            .as_ref()
-            .is_some_and(|p| heights.iter().all(|h| p.has(*h)))
-        {
-            return true;
+        let main = (geo.cell.1 as f32 * scale).round() as u32;
+        let small = ((LIST_ROW as f32 - 4.0) * scale).round() as u32;
+        let shown = (cells.iter().take(geo.n()).map(|c| (c, main)))
+            .chain(rows.iter().take(geo.list).map(|c| (c, small)));
+        for (c, h) in shown.filter(|(c, _)| c.codex) {
+            let want = (mood_of(c.state, c.failed), h);
+            if !self.pet_wants.contains(&want) {
+                self.pet_wants.push(want);
+            }
         }
-        let key = (self.pet_name.clone(), heights.to_vec());
-        if self.pet_failed.as_ref() == Some(&key) {
-            return false;
+        if self.pet_wants.is_empty() {
+            // Nobody to unpack it for any more: that ends.
+            if self.unpacking() {
+                self.pet = None;
+            }
+            return NONE;
         }
-        match Pet::load(&self.pet_name, heights) {
-            Ok(p) => {
-                self.pet = Some(p);
-                true
+        if self.pet_failed.is_some_and(|t| t.elapsed() < PET_AGAIN) {
+            return NONE;
+        }
+        let pet = self.pet.get_or_insert_default();
+        match pet.want(&self.pet_name, &self.pet_wants) {
+            Ok(()) => {
+                let all = |h: u32| {
+                    let mut of = self.pet_wants.iter().filter(|w| w.1 == h);
+                    of.all(|(m, h)| pet.has(*m, *h))
+                };
+                (all(main), all(small))
             }
             Err(e) => {
                 tracing::warn!("codex pet {}: {e:#}", self.pet_name);
                 self.pet = None;
-                self.pet_failed = Some(key);
-                false
+                self.pet_failed = Some(std::time::Instant::now());
+                NONE
             }
         }
     }
 
-    /// The heights pets are shown at (Clawd's, the list's), when a Codex session is on screen.
-    fn pet_ok(&mut self, scale: f32, geo: &Geometry, cells: &[Cell], rows: &[Cell]) -> bool {
-        let shown = cells.iter().take(geo.n()).any(|c| c.codex)
-            || rows.iter().take(geo.list).any(|c| c.codex);
-        if !shown {
-            return false;
-        }
-        // The list's size takes next to nothing; Clawd's a few megabytes, so only once a Codex
-        // session is him.
-        let main = (geo.cell.1 as f32 * scale).round() as u32;
-        let mut heights = vec![((LIST_ROW as f32 - 4.0) * scale).round() as u32];
-        if cells.iter().take(geo.n()).any(|c| c.codex) {
-            self.pet_main = Some((main, self.drawn));
-            heights.push(main);
-        }
-        self.ready_pet(&heights)
+    /// Whether a pet is on its way (Clawd plays meanwhile).
+    pub fn unpacking(&self) -> bool {
+        self.pet.as_ref().is_some_and(Pet::unpacking)
     }
 
     /// Plays these pictures from now on.
@@ -1204,7 +1269,7 @@ impl Art {
         now: i64,
     ) {
         let pet = self.pet_ok(scale, geo, cells, rows);
-        self.paint_under(pm, scale, geo, hover);
+        self.paint_under(pm, scale, geo);
         for j in &self.jobs(scale, geo, cells, rows, pet, now) {
             self.draw_job(pm, j, fps, now, false);
         }
@@ -1216,6 +1281,55 @@ impl Art {
     /// the pictures changed. Returns what changed (None: nothing did).
     #[allow(clippy::too_many_arguments)]
     pub fn compose(
+        &mut self,
+        comp: &mut Composer,
+        (bw, bh): (u32, u32),
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        rows: &[Cell],
+        hover: Option<(usize, Part)>,
+        labels: Labels,
+        fps: u32,
+        now: i64,
+    ) -> Option<Rect> {
+        // The row under the pointer is lit on the frame as it is.
+        let row = match (hover, list_box(geo)) {
+            (Some((_, Part::Row(k))), Some((x, w))) if k < geo.list => {
+                let (_, y, _, h) = geo.row_rect(k);
+                let s = |v: f32| (v * scale).round() as i32;
+                let (l, t) = (s(x + 4.0), s(y as f32 + 1.0));
+                let (r, b) = (s(x + w - 4.0), s((y + h) as f32 - 1.0));
+                Some((k, (l, t, r - l, b - t)))
+            }
+            _ => None,
+        };
+        let hover = hover.map(|(i, p)| match p {
+            Part::Row(_) => (i, Part::List),
+            p => (i, p),
+        });
+        let drawn = self.compose_unlit(
+            comp,
+            (bw, bh),
+            scale,
+            geo,
+            cells,
+            rows,
+            hover,
+            labels,
+            fps,
+            now,
+        );
+        let lit = comp.light(row, scale);
+        match (drawn, lit) {
+            (Some(a), Some(b)) => Some(union(a, b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The same without the light on the row under the pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn compose_unlit(
         &mut self,
         comp: &mut Composer,
         (bw, bh): (u32, u32),
@@ -1250,8 +1364,16 @@ impl Art {
             || comp.key != key
             || jobs.iter().any(Job::passing)
             || comp.slots.len() != jobs.len()
-            || comp.slots.iter().zip(&jobs).any(|(s, j)| s.0 != j.rect);
+            || comp.slots.iter().zip(&jobs).any(|(s, j)| s.0 != j.rect)
+            // The list's rows lie on its panel: one that changes is drawn with it.
+            || (comp.slots.iter().zip(&ids))
+                .take(geo.list.min(rows.len()))
+                .any(|(s, id)| s.1 != *id);
         if whole {
+            // A big one (the list, a stack) takes as much again for a moment.
+            if bw * bh * 4 > 1 << 20 {
+                crate::util::make_room(ROOM_FROM);
+            }
             let mut back = match comp.back.take() {
                 Some(mut b) if (b.width(), b.height()) == (bw, bh) => {
                     b.fill(tiny_skia::Color::TRANSPARENT);
@@ -1260,16 +1382,12 @@ impl Art {
                 _ => Pixmap::new(bw, bh)?,
             };
             comp.over.clear();
-            if geo.list > 0 {
-                self.paint_under(&mut back.as_mut(), scale, geo, hover);
-            }
-            let painted: Vec<Option<Painted>> = jobs
-                .iter()
-                .map(|j| self.draw_job(&mut back.as_mut(), j, fps, now, false))
-                .collect();
-            let mut o = Pixmap::new(bw, bh)?;
+            comp.lit = None;
+            // What goes over the pictures is drawn first, on the empty frame, and kept packed
+            // (it is mostly empty): no second frame is needed.
+            let mut words = None;
             if self.paint_over(
-                &mut o.as_mut(),
+                &mut back.as_mut(),
                 scale,
                 geo,
                 cells,
@@ -1279,12 +1397,24 @@ impl Art {
                 pet,
                 now,
             ) {
-                blend_rect(&mut back, &o, (0, 0, bw as i32, bh as i32));
+                words = Some(super::pets::Packed::of(&back));
                 // (The list's rows hold still.)
                 let still = geo.list.min(rows.len());
-                let over =
-                    |(k, j): (usize, &Job)| (k >= still).then(|| Over::part(&o, j.rect)).flatten();
+                let over = |(k, j): (usize, &Job)| {
+                    (k >= still).then(|| Over::part(&back, j.rect)).flatten()
+                };
                 comp.over = jobs.iter().enumerate().map(over).collect();
+                back.fill(tiny_skia::Color::TRANSPARENT);
+            }
+            if geo.list > 0 {
+                self.paint_under(&mut back.as_mut(), scale, geo);
+            }
+            let painted: Vec<Option<Painted>> = jobs
+                .iter()
+                .map(|j| self.draw_job(&mut back.as_mut(), j, fps, now, false))
+                .collect();
+            if let Some(o) = words {
+                o.draw(&mut back.as_mut(), (0, 0));
             }
             comp.back = Some(back);
             comp.key = key;
@@ -1337,7 +1467,7 @@ impl Art {
         geo: &Geometry,
         cells: &[Cell],
         rows: &[Cell],
-        pet: bool,
+        pet: (bool, bool),
         now: i64,
     ) -> Vec<Job> {
         let s = |v: f32| v * scale;
@@ -1359,7 +1489,7 @@ impl Art {
                     s(sw).round() as i32,
                     s(sh).round() as i32,
                 );
-                let pet = (pet && c.codex).then(|| mood_of(c.state, c.failed));
+                let pet = (pet.1 && c.codex).then(|| mood_of(c.state, c.failed));
                 v.push(Job {
                     rect: if pet.is_some() { pet_rect(rect) } else { rect },
                     role: Role::Session(c.state),
@@ -1380,7 +1510,7 @@ impl Art {
                 s(cw as f32).round() as i32,
                 s(ch as f32).round() as i32,
             );
-            let pet = (pet && c.codex).then(|| mood_of(c.state, c.failed));
+            let pet = (pet.0 && c.codex).then(|| mood_of(c.state, c.failed));
             v.push(Job {
                 rect: if pet.is_some() { pet_rect(rect) } else { rect },
                 role: Role::Session(c.state),
@@ -1519,7 +1649,7 @@ impl Art {
         rows: &[Cell],
         hover: Option<(usize, Part)>,
         labels: Labels,
-        pet: bool,
+        pet: (bool, bool),
         now: i64,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -1544,7 +1674,8 @@ impl Art {
             if shows_label(geo, labels, part) {
                 label(c, now).hash(&mut h);
             }
-            if labels != Labels::Never
+            if geo.label_w > 0
+                && labels != Labels::Never
                 && let Some(Part::Agent(j)) = part
                 && let Some(a) = shown_agent(c, j)
             {
@@ -1557,14 +1688,8 @@ impl Art {
         h.finish()
     }
 
-    /// What lies under the pictures: the list's panel and the row under the pointer.
-    fn paint_under(
-        &mut self,
-        pm: &mut PixmapMut,
-        scale: f32,
-        geo: &Geometry,
-        hover: Option<(usize, Part)>,
-    ) {
+    /// What lies under the pictures: the list's panel.
+    fn paint_under(&mut self, pm: &mut PixmapMut, scale: f32, geo: &Geometry) {
         let Some((bx, bw)) = list_box(geo) else {
             return;
         };
@@ -1603,22 +1728,6 @@ impl Art {
                 scale,
             );
         }
-        if let Some((_, Part::Row(k))) = hover
-            && k < geo.list
-        {
-            let (_, ry, _, rh) = geo.row_rect(k);
-            pill(
-                pm,
-                s(bx + 4.0),
-                s(ry as f32 + 1.0),
-                s(bw - 8.0),
-                s(rh as f32 - 2.0),
-                s(8.0),
-                [32, 32, 32, 255],
-                [32, 32, 32, 255],
-                scale,
-            );
-        }
     }
 
     /// What goes over the pictures: the list's words, the badges, the ×, labels and "+n".
@@ -1633,7 +1742,7 @@ impl Art {
         rows: &[Cell],
         hover: Option<(usize, Part)>,
         labels: Labels,
-        pet: bool,
+        pet: (bool, bool),
         now: i64,
     ) -> bool {
         let mut any = false;
@@ -1644,7 +1753,7 @@ impl Art {
         for (i, c) in cells.iter().enumerate().take(geo.n()) {
             let (x, y, w, h) = geo.cell_rect(i);
             // A Codex session without a pet: Clawd, with Codex's mark at his foot.
-            if c.codex && !pet {
+            if c.codex && !pet.0 {
                 any = true;
                 self.codex_mark(pm, scale, (x, y, w, h));
             }
@@ -1672,7 +1781,8 @@ impl Art {
                 any = true;
                 self.label(pm, scale, geo, (x, y, w, h), &label(c, now));
             }
-            if labels != Labels::Never
+            if geo.label_w > 0
+                && labels != Labels::Never
                 && let Some(Part::Agent(j)) = part
                 && let Some(a) = shown_agent(c, j)
             {
@@ -2199,18 +2309,15 @@ impl Art {
         })
     }
 
-    /// Frees what is not on screen: the loops of pictures played before, and a pet's frames at
-    /// Clawd's size once no Codex session is him. They are made again when they are needed.
+    /// Frees what is not on screen: the loops of pictures played before, and the moods a pet
+    /// played. They are made again when they are needed.
     pub fn let_go(&mut self) {
         let drawn = self.drawn;
         self.cache.retain(|_, l| l.used + AHEAD_KEPT >= drawn);
         self.cache.shrink_to_fit();
         self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
-        if let (Some(p), Some((size, used))) = (&mut self.pet, self.pet_main)
-            && used + AHEAD_KEPT < drawn
-        {
-            p.drop_height(size);
-            self.pet_main = None;
+        if let Some(p) = &mut self.pet {
+            p.keep(&self.pet_wants);
         }
     }
 
@@ -2514,6 +2621,7 @@ mod tests {
             app: false,
             background: false,
             failed: false,
+            gone: false,
         }
     }
 
@@ -2532,18 +2640,21 @@ mod tests {
             .chain((1..=20).filter(|p| *p != 7))
             .collect();
         let mut v = stack(20);
-        let hidden = crate::overlay::fit_stack(&mut v, &ranked, 136, 1271);
-        assert_eq!((v.len(), hidden), (8, 12));
+        let hidden = crate::overlay::fit_stack(&mut v, &ranked, 136, 1271, 1.7);
+        assert_eq!((v.len(), hidden), (7, 13));
         // Their order on screen stays, and the most wanted is there.
         assert_eq!(
             v.iter().map(|c| c.pid).collect::<Vec<_>>(),
-            (1..=8).collect::<Vec<_>>()
+            (1..=7).collect::<Vec<_>>()
         );
         let mut v = stack(3);
-        assert_eq!(crate::overlay::fit_stack(&mut v, &ranked, 136, 1271), 0);
+        assert_eq!(
+            crate::overlay::fit_stack(&mut v, &ranked, 136, 1271, 1.7),
+            0
+        );
         // A screen too small for even one still shows one: the most wanted.
         let mut v = stack(20);
-        crate::overlay::fit_stack(&mut v, &ranked, 136, 50);
+        crate::overlay::fit_stack(&mut v, &ranked, 136, 50, 1.7);
         assert_eq!(v.iter().map(|c| c.pid).collect::<Vec<_>>(), [7]);
     }
 
@@ -2603,8 +2714,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sheet = dir.join("spritesheet.webp");
         std::fs::write(&sheet, &webp).unwrap();
-        let small = (LIST_ROW - 4) as f32;
-        let load = || Pet::from_sheet(&sheet, &[small as u32, 64]).unwrap();
+        let small = LIST_ROW - 4;
+        let load = || Pet::from_sheet(&sheet, &[small, 64]).unwrap();
         let (mut art, mut whole) = (
             Art::new(&Pictures::default()),
             Art::new(&Pictures::default()),
@@ -2826,7 +2937,7 @@ mod tests {
         );
         let (w, h) = g.size();
         let cells = std::slice::from_ref(&top);
-        let hover = Some((0, Part::Row(1)));
+        let hover = Some((0, Part::List));
         let mut comp = Composer::default();
         let first = art.compose(
             &mut comp,
@@ -2871,6 +2982,30 @@ mod tests {
                 t,
             );
             assert!(diff(comp.bytes(), p.data()) <= 3, "at {t}");
+        }
+        // The pointer over its rows lights one after the other, and leaves the frame as it was.
+        let was = comp.bytes().to_vec();
+        for part in [
+            Part::Row(1),
+            Part::Row(2),
+            Part::Row(2),
+            Part::Row(0),
+            Part::List,
+        ] {
+            let d = art.compose(
+                &mut comp,
+                (w, h),
+                1.0,
+                &g,
+                cells,
+                &rows,
+                Some((0, part)),
+                Labels::Hover,
+                15,
+                933,
+            );
+            assert!(d.is_none_or(|d| d.3 < 3 * LIST_ROW as i32), "{part:?}");
+            assert_eq!(comp.bytes() == was, part == Part::List, "{part:?}");
         }
     }
 
@@ -2973,9 +3108,11 @@ mod tests {
 
     #[test]
     fn a_long_list_shows_what_fits_and_how_many_there_are() {
-        assert_eq!(list_fits(2160), LIST_MAX);
-        assert!(list_fits(400) < LIST_MAX);
-        assert_eq!(list_fits(0), 3);
+        assert_eq!(list_fits(2160, 0), LIST_MAX);
+        assert!(list_fits(400, 0) < LIST_MAX);
+        // Clawd halfway down: what there is under him.
+        assert!(list_fits(540, 200) < list_fits(540, 0));
+        assert_eq!(list_fits(0, 0), 3);
         assert_eq!(list_head((12, 0)), "12 open");
         assert_eq!(list_head((20, 3)), "20 open · 3 want you");
         let mut c = cell(State::Working);
@@ -3131,7 +3268,7 @@ mod tests {
         c.count = 1;
         assert_eq!(label(&c, 5_000), "demo · working 5s · 1 agent");
         let mut a = agent("a", 1_000, None);
-        assert_eq!(agent_label(&a, 13_000), "Task a · working 12s");
+        assert_eq!(agent_label(&a, 13_000), "Task a · working 10s");
         a.what = " ".into();
         a.end = Some((End::Finished, 2));
         assert_eq!(agent_label(&a, 0), "general-purpose · done");

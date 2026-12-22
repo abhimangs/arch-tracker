@@ -163,7 +163,10 @@ impl Crew {
     pub fn prune(&mut self, now: i64) -> bool {
         let before = self.agents.len();
         self.agents
-            .retain(|_, a| a.gone_at().is_none_or(|t| t > now));
+            // (One that ended later than now did before the clock was set back.)
+            .retain(|_, a| {
+                a.end.is_none_or(|(_, at)| at <= now) && a.gone_at().is_none_or(|t| t > now)
+            });
         self.agents.len() != before
     }
 
@@ -484,6 +487,13 @@ impl Watcher {
             self.unwatch(wd);
         }
         self.drop_unused();
+        // The same conversation in another tab: its folder is still watched, for that one.
+        let other = (self.sessions.iter())
+            .find(|(_, o)| o.sid == t.sid && o.project == t.project)
+            .map(|(p, _)| *p);
+        if let (Some(other), Some(project)) = (other, &t.project) {
+            self.enter_session(other, &project.join(&t.sid), false, crate::util::now_ms());
+        }
         !t.crew.agents.is_empty()
     }
 
@@ -718,51 +728,54 @@ impl Watcher {
                         }
                     }
                 }
-                Role::Session(pid) => {
-                    if !gone && is_dir && name == "subagents" {
-                        changed |= self.enter_agents(pid, &dir.join(&name), 0, true, now);
+                Role::Session(of) => {
+                    for pid in self.sharing(of) {
+                        if !gone && is_dir && name == "subagents" {
+                            changed |= self.enter_agents(pid, &dir.join(&name), 0, true, now);
+                        }
                     }
                 }
-                Role::Agents(pid, depth) => {
-                    if is_dir {
-                        if !gone {
-                            changed |=
-                                self.enter_agents(pid, &dir.join(&name), depth + 1, true, now);
-                        }
-                    } else if name == JOURNAL {
-                        if !gone {
-                            changed |= self.read_journal_of(pid, &dir.join(&name), now);
-                        } else if let Some(t) = self.sessions.get_mut(&pid) {
-                            t.journals.remove(&dir.join(&name));
-                        }
-                    } else if let Some(id) = meta_id(&name) {
-                        // Deleted or moved away: it is over, unless a file is there again by now
-                        // (put back, or replaced: Claude Code's own rewrites rename a temporary
-                        // file onto the name, which reports MOVED_TO, not MOVED_FROM).
-                        let path = dir.join(&name);
-                        if gone && !path.is_file() {
-                            if let Some(t) = self.sessions.get_mut(&pid) {
-                                changed |= t.crew.removed(id, now);
+                Role::Agents(of, depth) => {
+                    for pid in self.sharing(of) {
+                        if is_dir {
+                            if !gone {
+                                changed |=
+                                    self.enter_agents(pid, &dir.join(&name), depth + 1, true, now);
                             }
-                        } else {
-                            changed |= self.read_agent(pid, &path, id, true, now);
+                        } else if name == JOURNAL {
+                            if !gone {
+                                changed |= self.read_journal_of(pid, &dir.join(&name), now);
+                            } else if let Some(t) = self.sessions.get_mut(&pid) {
+                                t.journals.remove(&dir.join(&name));
+                            }
+                        } else if let Some(id) = meta_id(&name) {
+                            // Deleted or moved away: it is over, unless a file is there again by now
+                            // (put back, or replaced: Claude Code's own rewrites rename a temporary
+                            // file onto the name, which reports MOVED_TO, not MOVED_FROM).
+                            let path = dir.join(&name);
+                            if gone && !path.is_file() {
+                                if let Some(t) = self.sessions.get_mut(&pid) {
+                                    changed |= t.crew.removed(id, now);
+                                }
+                            } else {
+                                changed |= self.read_agent(pid, &path, id, true, now);
+                            }
+                        } else if let Some(id) = transcript_id(&name)
+                            && !gone
+                            && self.sessions.get(&pid).is_some_and(|t| {
+                                t.crew.agents.get(id).is_some_and(|a| a.end.is_none())
+                            })
+                            && interrupted(&dir.join(&name))
+                            && let Some(t) = self.sessions.get_mut(&pid)
+                        {
+                            // A working agent's transcript was written: stopped without a word in
+                            // its file (see the top of this file).
+                            let stop = Meta {
+                                stopped_by_user: Some(true),
+                                ..Meta::default()
+                            };
+                            changed |= t.crew.apply(id, &stop, now, t.started, now, true);
                         }
-                    } else if let Some(id) = transcript_id(&name)
-                        && !gone
-                        && self
-                            .sessions
-                            .get(&pid)
-                            .is_some_and(|t| t.crew.agents.get(id).is_some_and(|a| a.end.is_none()))
-                        && interrupted(&dir.join(&name))
-                        && let Some(t) = self.sessions.get_mut(&pid)
-                    {
-                        // A working agent's transcript was written: stopped without a word in
-                        // its file (see the top of this file).
-                        let stop = Meta {
-                            stopped_by_user: Some(true),
-                            ..Meta::default()
-                        };
-                        changed |= t.crew.apply(id, &stop, now, t.started, now, true);
                     }
                 }
             }
@@ -770,19 +783,39 @@ impl Watcher {
         changed
     }
 
+    /// The sessions that share a session's folder, itself too: one conversation open in several
+    /// tabs has one folder, and its files don't say whose an agent is.
+    fn sharing(&self, pid: u32) -> Vec<u32> {
+        let Some(of) = self.sessions.get(&pid) else {
+            return vec![];
+        };
+        (self.sessions.iter())
+            .filter(|(p, t)| **p == pid || (t.sid == of.sid && t.project == of.project))
+            .map(|(p, _)| *p)
+            .collect()
+    }
+
     /// Events were lost (the queue overflowed): reads every agents folder again. Not as news: an
     /// agent that ended and left the screen before stays gone (one still on screen ends as
     /// usual).
     fn rescan(&mut self, now: i64) -> bool {
+        let mut changed = false;
+        // Folders made meanwhile are watched from now on.
+        let all: Vec<(u32, PathBuf)> = (self.sessions.iter())
+            .filter_map(|(p, t)| Some((*p, t.project.as_ref()?.join(&t.sid))))
+            .collect();
+        for (pid, dir) in all {
+            changed |= self.enter_session(pid, &dir, false, now);
+        }
         let dirs: Vec<(PathBuf, u32)> = self
             .watches
             .values()
             .filter_map(|(p, r)| match r {
-                Role::Agents(pid, _) => Some((p.clone(), *pid)),
+                Role::Agents(pid, _) => Some((p, *pid)),
                 _ => None,
             })
+            .flat_map(|(p, of)| self.sharing(of).into_iter().map(|pid| (p.clone(), pid)))
             .collect();
-        let mut changed = false;
         // Agents are read only from watched folders: one whose file is in none of its session's
         // (all read whole) went while the events were lost.
         let mut seen: HashMap<u32, Option<HashSet<String>>> = HashMap::new();
@@ -1229,6 +1262,25 @@ mod tests {
         assert_eq!(w.working(), 0);
         // The session ends: its folders are no longer watched.
         assert!(w.forget(7));
+        assert!(w.watched().is_empty(), "{:?}", w.watched());
+
+        // One conversation open in two tabs: both show its agents, and the one that stays goes
+        // on when the other is closed.
+        w.track(&rec(7, sid, cwd), root.clone(), false, 20);
+        w.track(&rec(8, sid, cwd), root.clone(), false, 20);
+        put("b1", r#"{"agentType":"general-purpose"}"#);
+        settle();
+        assert!(w.events(21));
+        for p in [7, 8] {
+            assert!(w.crew(p).unwrap().agents["b1"].end.is_none());
+        }
+        w.forget(7);
+        put("b1", r#"{"agentType":"general-purpose","finished":true}"#);
+        settle();
+        assert!(w.events(22));
+        let b1 = &w.crew(8).unwrap().agents["b1"];
+        assert_eq!(b1.end, Some((End::Finished, 22)));
+        w.forget(8);
         assert!(w.watched().is_empty(), "{:?}", w.watched());
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
+/// The tallest a pet is unpacked, in pixels.
+const HEIGHT_MAX: u32 = 1024;
 /// A frame's size in the sheet as Codex draws it (the sheet may be scaled as a whole).
 const FRAME: (u32, u32) = (192, 208);
 /// A sheet bigger than this isn't read.
@@ -297,14 +299,32 @@ fn difference(a: &Pixmap, b: &Pixmap) -> Rect {
 }
 
 /// A pet's frames at the heights shown (Clawd's, the list's).
+#[derive(Default)]
 pub struct Pet {
-    frames: HashMap<(Mood, u32, u32), Packed>,
-    /// What differs between a frame and the one before it in its loop.
-    changes: HashMap<(Mood, u32, u32), Rect>,
+    moods: HashMap<(Mood, u32), Frames>,
+    /// The process that unpacks its sheet now, and until when it may.
+    job: Option<(std::process::Child, std::time::Instant)>,
+    /// The heights it was unpacked for (each once: a sheet that can't be isn't tried forever).
+    tried: std::collections::HashSet<u32>,
+    /// Which version of the sheet the moods are of.
+    stamp: Option<(u64, u64)>,
 }
+
+impl Drop for Pet {
+    fn drop(&mut self) {
+        if let Some((mut child, _)) = self.job.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A mood's frames, each with what differs between it and the one before it in the loop.
+type Frames = Vec<(Packed, Rect)>;
 
 /// A frame without its empty pixels (about half of one): the rest, premultiplied RGBA, in runs
 /// along its rows.
+#[derive(Clone)]
 pub struct Packed {
     w: u32,
     /// Where each run starts (y * w + x) and how many pixels it has.
@@ -315,7 +335,7 @@ pub struct Packed {
 }
 
 impl Packed {
-    fn of(p: &Pixmap) -> Packed {
+    pub fn of(p: &Pixmap) -> Packed {
         let w = p.width();
         let (mut runs, mut px): (Vec<(u32, u32)>, Vec<[u8; 4]>) = (vec![], vec![]);
         for (i, c) in p.data().as_chunks::<4>().0.iter().enumerate() {
@@ -331,9 +351,13 @@ impl Packed {
         }
         runs.shrink_to_fit();
         px.shrink_to_fit();
-        let mut rows = Vec::with_capacity(p.height() as usize);
+        Packed::new(w, p.height(), runs, px)
+    }
+
+    fn new(w: u32, h: u32, runs: Vec<(u32, u32)>, px: Vec<[u8; 4]>) -> Packed {
+        let mut rows = Vec::with_capacity(h as usize);
         let (mut run, mut first) = (0usize, 0u32);
-        for y in 0..p.height() {
+        for y in 0..h {
             rows.push((run as u32, first));
             while let Some((at, n)) = runs.get(run)
                 && at / w == y
@@ -387,62 +411,148 @@ impl Packed {
     }
 }
 
+/// A pet's whole sheet, as pixels, and the size of one frame on it.
+struct Sheet {
+    w: u32,
+    px: Vec<u8>,
+    frame: (u32, u32),
+}
+
+impl Sheet {
+    fn read(path: &Path) -> Result<Sheet> {
+        let (w, h, px) = decode(&std::fs::read(path)?)?;
+        let (_, frame) = layout(w, h).context("not a pet's sprite sheet")?;
+        Ok(Sheet { w, px, frame })
+    }
+
+    /// A mood's frames, scaled to this height.
+    fn frames(&self, mood: Mood, height: u32) -> Result<Frames> {
+        let (fw, fh) = self.frame;
+        let height = height.max(8);
+        let width = ((height as f32) * fw as f32 / fh as f32).round().max(1.0) as u32;
+        let mut drawn: Vec<Pixmap> = vec![];
+        for k in 0..mood.frames() {
+            let mut src = Pixmap::new(fw, fh).context("frame")?;
+            let (x0, y0) = (k * fw, mood.row() * fh);
+            let stride = self.w as usize * 4;
+            for row in 0..fh as usize {
+                let at = (y0 as usize + row) * stride + x0 as usize * 4;
+                let to = row * fw as usize * 4;
+                src.data_mut()[to..to + fw as usize * 4]
+                    .copy_from_slice(&self.px[at..at + fw as usize * 4]);
+            }
+            let mut out = Pixmap::new(width, height).context("frame")?;
+            let paint = PixmapPaint {
+                quality: FilterQuality::Bicubic,
+                ..Default::default()
+            };
+            let t = Transform::from_scale(width as f32 / fw as f32, height as f32 / fh as f32);
+            out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
+            drawn.push(out);
+        }
+        let frames = drawn.iter().enumerate().map(|(k, p)| {
+            let before = &drawn[(k + drawn.len() - 1) % drawn.len()];
+            (Packed::of(p), difference(before, p))
+        });
+        Ok(frames.collect())
+    }
+}
+
 impl Pet {
     /// Reads a pet and scales the frames the overlay plays to each height.
+    #[cfg(test)]
     pub fn load(name: &str, heights: &[u32]) -> Result<Pet> {
         let path = sheet_path(name).context("no such pet, or its sheet is neither WebP nor PNG")?;
         Pet::from_sheet(&path, heights)
     }
 
+    #[cfg(test)]
     pub(super) fn from_sheet(path: &Path, heights: &[u32]) -> Result<Pet> {
-        let bytes = std::fs::read(path)?;
-        let (w, h, px) = decode(&bytes)?;
-        let (_, (fw, fh)) = layout(w, h).context("not a pet's sprite sheet")?;
-        let (mut frames, mut changes) = (HashMap::new(), HashMap::new());
+        let sheet = Sheet::read(path)?;
+        let mut pet = Pet::default();
         for &height in heights {
-            let height = height.max(8);
-            let width = ((height as f32) * fw as f32 / fh as f32).round().max(1.0) as u32;
             for mood in Mood::ALL {
-                let mut drawn: Vec<Pixmap> = vec![];
-                for k in 0..mood.frames() {
-                    let mut src = Pixmap::new(fw, fh).context("frame")?;
-                    let (x0, y0) = (k * fw, mood.row() * fh);
-                    let stride = w as usize * 4;
-                    for row in 0..fh as usize {
-                        let at = (y0 as usize + row) * stride + x0 as usize * 4;
-                        let to = row * fw as usize * 4;
-                        src.data_mut()[to..to + fw as usize * 4]
-                            .copy_from_slice(&px[at..at + fw as usize * 4]);
-                    }
-                    let mut out = Pixmap::new(width, height).context("frame")?;
-                    let paint = PixmapPaint {
-                        quality: FilterQuality::Bicubic,
-                        ..Default::default()
-                    };
-                    let t =
-                        Transform::from_scale(width as f32 / fw as f32, height as f32 / fh as f32);
-                    out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
-                    frames.insert((mood, k, height), Packed::of(&out));
-                    drawn.push(out);
-                }
-                for (k, p) in drawn.iter().enumerate() {
-                    let before = &drawn[(k + drawn.len() - 1) % drawn.len()];
-                    changes.insert((mood, k as u32, height), difference(before, p));
-                }
+                let frames = sheet.frames(mood, height)?;
+                pet.moods.insert((mood, height.max(8)), frames);
             }
         }
-        Ok(Pet { frames, changes })
+        Ok(pet)
     }
 
-    /// Forgets the frames of this height.
-    pub fn drop_height(&mut self, height: u32) {
-        self.frames.retain(|(_, _, h), _| *h != height);
-        self.frames.shrink_to_fit();
-        self.changes.retain(|(_, _, h), _| *h != height);
+    /// Has these moods at these heights to play, or on their way (see has). Reading a whole sheet takes some 20 MB
+    /// for a moment, so a process of its own does it, once per pet and height, and leaves the
+    /// frames in the cache folder: here only the moods on screen are read from there.
+    pub fn want(&mut self, name: &str, wants: &[(Mood, u32)]) -> Result<()> {
+        if let Some((child, until)) = &mut self.job {
+            match child.try_wait()? {
+                Some(s) => {
+                    self.job = None;
+                    if !s.success() {
+                        bail!("could not unpack the pet's sheet");
+                    }
+                }
+                None if std::time::Instant::now() > *until => {
+                    bail!("unpacking the pet's sheet took too long")
+                }
+                None => {}
+            }
+        }
+        let wants: Vec<(Mood, u32)> = wants.iter().map(|(m, h)| (*m, (*h).max(8))).collect();
+        // (A size left behind may have to be unpacked again: its file makes room for newer ones.)
+        self.tried.retain(|h| wants.iter().any(|w| w.1 == *h));
+        if wants.iter().any(|w| w.1 > HEIGHT_MAX) {
+            bail!("too big for a pet");
+        }
+        let mut missing: Vec<(Mood, u32)> = (wants.iter().copied())
+            .filter(|k| !self.moods.contains_key(k))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let sheet =
+            sheet_path(name).context("no such pet, or its sheet is neither WebP nor PNG")?;
+        let stamp = stamp_of(&sheet)?;
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            // Another version of the sheet: no two of its moods from different ones.
+            self.tried.clear();
+            self.moods.clear();
+            missing = wants;
+        }
+        for (mood, height) in missing {
+            if let Some(f) = read_mood(&cache_file(name, height), stamp, mood, height) {
+                self.moods.insert((mood, height), f);
+                self.tried.remove(&height);
+                continue;
+            }
+            if self.job.is_none() {
+                if !self.tried.insert(height) {
+                    bail!("its unpacked frames can't be read");
+                }
+                self.job = Some((
+                    unpack_apart(name, height)?,
+                    std::time::Instant::now() + UNPACK_MAX,
+                ));
+            }
+        }
+        Ok(())
     }
 
-    pub fn has(&self, height: u32) -> bool {
-        self.frames.contains_key(&(Mood::Idle, 0, height.max(8)))
+    /// Whether a mood is there to play at this height.
+    pub fn has(&self, mood: Mood, height: u32) -> bool {
+        self.moods.contains_key(&(mood, height.max(8)))
+    }
+
+    /// Whether its sheet is being unpacked.
+    pub fn unpacking(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Forgets every mood but these.
+    pub fn keep(&mut self, wants: &[(Mood, u32)]) {
+        self.moods
+            .retain(|(m, h), _| wants.iter().any(|(wm, wh)| (wm, &(*wh).max(8)) == (m, h)));
+        self.moods.shrink_to_fit();
     }
 
     /// Where a mood's frame `to` differs from its frame `from` (through those between).
@@ -451,16 +561,203 @@ impl Pet {
         let steps = (to + n - from) % n;
         (1..=steps)
             .map(|s| {
-                self.changes
-                    .get(&(mood, (from + s) % n, height.max(8)))
-                    .copied()
+                let f = self.moods.get(&(mood, height.max(8)))?;
+                Some(f.get(((from + s) % n) as usize)?.1)
             })
             .try_fold((0, 0, 0, 0), |all, r| Some(joined(all, r?)))
     }
 
     pub fn frame(&self, mood: Mood, k: u32, height: u32) -> Option<&Packed> {
-        self.frames.get(&(mood, k, height.max(8)))
+        Some(&self.moods.get(&(mood, height.max(8)))?.get(k as usize)?.0)
     }
+}
+
+const CACHE_MAGIC: &[u8; 8] = b"ATPETS1\n";
+/// So many unpacked pets (one file per pet and height, a few megabytes) are kept.
+const CACHE_FILES: usize = 6;
+/// The process that unpacks a pet has this long.
+const UNPACK_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The cache folder, or, when that can't be written to, one that lasts as long as the session.
+fn cache_dir() -> PathBuf {
+    let dir = crate::util::xdg("XDG_CACHE_HOME", ".cache").join("arch-tracker/pets");
+    let open = |d: &Path| {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(p) = std::ffi::CString::new(d.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: a path that ends in a zero byte, only looked at.
+        unsafe { libc::access(p.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    };
+    if open(&dir) || (std::fs::create_dir_all(&dir).is_ok() && open(&dir)) {
+        return dir;
+    }
+    crate::util::runtime_dir().join("arch-tracker-pets")
+}
+
+fn cache_file(name: &str, height: u32) -> PathBuf {
+    cache_dir().join(format!("{name}-{height}.frames"))
+}
+
+/// Which version of a sheet a cache file was made from: its size and time.
+fn stamp_of(sheet: &Path) -> Result<(u64, u64)> {
+    let m = sheet.metadata()?;
+    let t = m.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+    Ok((m.len(), t.as_nanos() as u64))
+}
+
+/// What the process that unpacks a pet does: its frames at this height, into the cache folder.
+pub fn unpack(name: &str, height: u32) -> Result<()> {
+    let height = height.clamp(8, HEIGHT_MAX);
+    let sheet = sheet_path(name).context("no such pet, or its sheet is neither WebP nor PNG")?;
+    let stamp = stamp_of(&sheet)?;
+    let sheet = Sheet::read(&sheet)?;
+    std::fs::create_dir_all(cache_dir())?;
+    let frames = |mood| sheet.frames(mood, height);
+    write_moods(&cache_file(name, height), stamp, frames)?;
+    // The ones made last stay.
+    let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(cache_dir())?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "frames"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    all.sort_by(|a, b| b.cmp(a));
+    for (_, old) in all.into_iter().skip(CACHE_FILES) {
+        let _ = std::fs::remove_file(old);
+    }
+    // What one that was stopped halfway left.
+    for e in std::fs::read_dir(cache_dir())?.flatten() {
+        let part = (e.path().extension()).is_some_and(|x| x.to_string_lossy().starts_with("part"));
+        let old = (e.metadata().ok())
+            .and_then(|m| m.modified().ok()?.elapsed().ok())
+            .is_some_and(|t| t > UNPACK_MAX * 6);
+        if part && old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// Starts `unpack` in a process of its own (this program, also when it was replaced meanwhile).
+fn unpack_apart(name: &str, height: u32) -> Result<std::process::Child> {
+    let null = std::process::Stdio::null;
+    Ok(std::process::Command::new("/proc/self/exe")
+        .args(["unpack-pet", name, &height.to_string()])
+        .stdin(null())
+        .stdout(null())
+        // (What it stops on is for the journal.)
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?)
+}
+
+/// The file: magic, the sheet's stamp, where each mood starts and how long it is, then per frame
+/// its size, what changed in it, its runs and its pixels.
+/// One mood at a time: all of them at once are tens of megabytes when he is shown large.
+fn write_moods(
+    file: &Path,
+    stamp: (u64, u64),
+    frames: impl Fn(Mood) -> Result<Frames>,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let part = file.with_extension(format!("part{}", std::process::id()));
+    let put = || -> Result<()> {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&part)?);
+        let mut at = HEAD + Mood::ALL.len() * 8;
+        let mut index: Vec<u8> = vec![];
+        f.write_all(CACHE_MAGIC)?;
+        f.write_all(&stamp.0.to_le_bytes())?;
+        f.write_all(&stamp.1.to_le_bytes())?;
+        f.write_all(&vec![0; at - HEAD])?;
+        for mood in Mood::ALL {
+            let from = at;
+            for (p, r) in frames(mood)? {
+                let head = [p.w, p.rows.len() as u32];
+                let rect = [r.0, r.1, r.2, r.3].map(|v| v as u32);
+                let counts = [p.runs.len() as u32, p.px.len() as u32];
+                for v in head.iter().chain(&rect).chain(&counts) {
+                    f.write_all(&v.to_le_bytes())?;
+                }
+                for (a, n) in &p.runs {
+                    f.write_all(&a.to_le_bytes())?;
+                    f.write_all(&n.to_le_bytes())?;
+                }
+                f.write_all(p.px.as_flattened())?;
+                at += 32 + p.runs.len() * 8 + p.px.len() * 4;
+            }
+            index.extend((from as u32).to_le_bytes());
+            index.extend(((at - from) as u32).to_le_bytes());
+        }
+        f.seek(SeekFrom::Start(HEAD as u64))?;
+        f.write_all(&index)?;
+        f.flush()?;
+        Ok(std::fs::rename(&part, file)?)
+    };
+    let done = put();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+/// The bytes before the index: magic and stamp.
+const HEAD: usize = 24;
+
+/// Reads one mood (None: no such file, one of another version of the sheet, or a broken one).
+fn read_mood(file: &Path, stamp: (u64, u64), mood: Mood, height: u32) -> Option<Frames> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(file).ok()?;
+    let mut head = [0u8; HEAD + Mood::ALL.len() * 8];
+    f.read_exact(&mut head).ok()?;
+    let long = |i: usize| Some(u64::from_le_bytes(head[i..i + 8].try_into().ok()?));
+    if &head[..8] != CACHE_MAGIC || (long(8)?, long(16)?) != stamp {
+        return None;
+    }
+    let i = HEAD + Mood::ALL.iter().position(|m| *m == mood)? * 8;
+    let short = |i: usize| Some(u32::from_le_bytes(head[i..i + 4].try_into().ok()?));
+    let (at, len) = (short(i)? as u64, short(i + 4)? as u64);
+    if at + len > f.metadata().ok()?.len() {
+        return None;
+    }
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut r = std::io::BufReader::with_capacity(16 << 10, f).take(len);
+    let mut frames = Vec::with_capacity(mood.frames() as usize);
+    for _ in 0..mood.frames() {
+        let mut n = [0u8; 32];
+        r.read_exact(&mut n).ok()?;
+        let v = |i: usize| u32::from_le_bytes([n[i * 4], n[i * 4 + 1], n[i * 4 + 2], n[i * 4 + 3]]);
+        let (w, h, runs_n, px_n) = (v(0), v(1), v(6), v(7));
+        let area = w.checked_mul(h).filter(|a| (1..=4096 * 4096).contains(a))?;
+        // As high as asked for, and no more than the file still has.
+        let bytes = runs_n as u64 * 8 + px_n as u64 * 4;
+        if h != height || w > 4096 || runs_n > px_n || px_n > area || bytes > r.limit() {
+            return None;
+        }
+        let mut runs = vec![(0u32, 0u32); runs_n as usize];
+        let (mut end, mut sum) = (0u32, 0u32);
+        for run in &mut runs {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            let (a, n) = b.split_at(4);
+            *run = (
+                u32::from_le_bytes(a.try_into().ok()?),
+                u32::from_le_bytes(n.try_into().ok()?),
+            );
+            // In order, within one row each, as many pixels in all as there are.
+            if run.0 < end || run.1 == 0 || run.1 > w - run.0 % w || run.0 >= area {
+                return None;
+            }
+            end = run.0 + run.1;
+            sum += run.1;
+        }
+        if sum != px_n {
+            return None;
+        }
+        let mut px = vec![[0u8; 4]; px_n as usize];
+        r.read_exact(px.as_flattened_mut()).ok()?;
+        let rect = (v(2) as i32, v(3) as i32, v(4) as i32, v(5) as i32);
+        frames.push((Packed::new(w, h, runs, px), rect));
+    }
+    Some(frames)
 }
 
 #[cfg(test)]
@@ -551,8 +848,56 @@ mod tests {
         assert_eq!(pet.changed(Mood::Running, 5, 0, 64), Some((0, 0, 59, 64)));
         assert_eq!(pet.changed(Mood::Running, 3, 3, 64), Some((0, 0, 0, 0)));
         assert_eq!(pet.changed(Mood::Running, 1, 2, 65), None);
-        assert!(pet.has(26) && pet.frame(Mood::Waving, 3, 26).is_some());
+        assert!(pet.frame(Mood::Waving, 3, 26).is_some());
         assert!(pet.frame(Mood::Waving, 4, 26).is_none());
+    }
+
+    #[test]
+    fn unpacked_frames_come_back_as_they_were() {
+        let mut p = Pixmap::new(9, 8).unwrap();
+        let mut pet = Pet::default();
+        for mood in Mood::ALL {
+            let frames = (0..mood.frames()).map(|k| {
+                for (i, c) in p.data_mut().chunks_mut(4).enumerate() {
+                    let on = !(i + k as usize + mood.row() as usize).is_multiple_of(4);
+                    c.copy_from_slice(&if on { [k as u8, 7, 9, 200] } else { [0; 4] });
+                }
+                (Packed::of(&p), (k as i32, 1, 2, 3))
+            });
+            let frames = frames.collect();
+            pet.moods.insert((mood, 8), frames);
+        }
+        let file = std::env::temp_dir().join(format!("at-pets-{}.frames", std::process::id()));
+        write_moods(&file, (5, 6), |m| Ok(pet.moods[&(m, 8)].clone())).unwrap();
+        for mood in Mood::ALL {
+            let got = read_mood(&file, (5, 6), mood, 8).unwrap();
+            let want = &pet.moods[&(mood, 8)];
+            assert_eq!(got.len(), want.len());
+            for ((a, ra), (b, rb)) in got.iter().zip(want) {
+                assert_eq!((a.w, &a.runs, &a.px, ra), (b.w, &b.runs, &b.px, rb));
+                assert_eq!(a.rows, b.rows);
+            }
+        }
+        // Another height than it says, another version of the sheet, a file cut short, one with bytes changed.
+        assert!(read_mood(&file, (5, 6), Mood::Idle, 9).is_none());
+        assert!(read_mood(&file, (5, 7), Mood::Idle, 8).is_none());
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &whole[..whole.len() - 9]).unwrap();
+        assert!(read_mood(&file, (5, 6), Mood::Running, 8).is_none());
+        for i in (HEAD..whole.len()).step_by(3) {
+            let mut bad = whole.clone();
+            bad[i] ^= 0xff;
+            std::fs::write(&file, &bad).unwrap();
+            for mood in Mood::ALL {
+                // Refused or drawn: never a panic.
+                for (f, _) in read_mood(&file, (5, 6), mood, 8).unwrap_or_default() {
+                    f.draw(&mut Pixmap::new(12, 12).unwrap().as_mut(), (1, 1));
+                }
+            }
+        }
+        std::fs::remove_file(&file).ok();
+        pet.keep(&[(Mood::Idle, 3), (Mood::Running, 90)]);
+        assert_eq!(pet.moods.len(), 1);
     }
 
     #[test]
@@ -620,8 +965,7 @@ mod tests {
         let all = installed();
         assert!(!all.is_empty());
         for (name, _) in all {
-            let pet = Pet::load(&name, &[64]).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            assert!(pet.has(64), "{name}");
+            Pet::load(&name, &[64]).unwrap_or_else(|e| panic!("{name}: {e:#}"));
         }
     }
 

@@ -140,11 +140,15 @@ impl Place {
 pub enum UiEvent {
     /// The pointer is at (x, y) on the surface, or left it.
     Hover(Option<(f64, f64)>),
+    /// The left button went down at (x, y); a Click (or a drag) follows.
+    Press(f64, f64),
     Click(f64, f64),
     DragStart,
     /// The overlay should move by (dx, dy) logical px.
     DragBy(f64, f64),
     DragEnd,
+    /// The screen (or which one, or its scale) is another than before: placed and drawn anew.
+    Screen,
     /// The surface was closed by the compositor (output gone): make a new one.
     Closed,
     /// The wheel turned over the overlay: notches, negative = up.
@@ -448,6 +452,18 @@ impl Window {
         std::mem::take(&mut self.wl.events)
     }
 
+    /// What was drawn but not shown: every buffer was still held.
+    pub fn owed(&self) -> Option<Rect> {
+        self.wl.surf.as_ref()?.unshown.map(|(r, _)| r)
+    }
+
+    /// Lets go of the buffers the compositor isn't showing.
+    pub fn drop_free_buffers(&mut self) {
+        if let Some(s) = &mut self.wl.surf {
+            s.buffers.retain(|b| b.busy.load(Ordering::Acquire));
+        }
+    }
+
     /// The size of the output the overlay is on (or the first one), logical px.
     pub fn output_size(&self) -> (i32, i32) {
         let on = self.wl.surf.as_ref().and_then(|s| s.output.as_ref());
@@ -469,10 +485,14 @@ impl Window {
     pub fn show(&mut self, want: Option<((u32, u32), Place)>) {
         let Some((size, place)) = want else {
             self.wl.surf = None;
-            self.wl.press = None;
+            self.wl.left();
             return;
         };
         let wl = &mut self.wl;
+        if wl.surf.is_none() && wl.outputs.is_empty() {
+            // No screen to put it on: a new one asks again (UiEvent::Screen).
+            return;
+        }
         if wl.surf.is_none() {
             let surface = wl.compositor.create_surface(&wl.qh, ());
             let layer = wl.layer_shell.get_layer_surface(
@@ -732,8 +752,17 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Wl {
                 name,
                 interface,
                 version,
-            } if interface == "wl_output" => st.add_output(registry, name, version),
-            wl_registry::Event::GlobalRemove { name } => st.outputs.retain(|o| o.name != name),
+            } if interface == "wl_output" => {
+                st.add_output(registry, name, version);
+                st.events.push(UiEvent::Screen);
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                let had = st.outputs.len();
+                st.outputs.retain(|o| o.name != name);
+                if st.outputs.len() != had {
+                    st.events.push(UiEvent::Screen);
+                }
+            }
             _ => {}
         }
     }
@@ -883,9 +912,16 @@ impl Dispatch<wl_surface::WlSurface, ()> for Wl {
     ) {
         let Some(s) = &mut st.surf else { return };
         match ev {
-            wl_surface::Event::Enter { output } => s.output = Some(output),
+            wl_surface::Event::Enter { output } => {
+                if s.output.replace(output.clone()) != Some(output) {
+                    st.events.push(UiEvent::Screen);
+                }
+            }
             wl_surface::Event::PreferredBufferScale { factor } if s.frac.is_none() => {
-                s.scale120 = (factor.max(1) as u32) * 120;
+                let scale = (factor.max(1) as u32) * 120;
+                if std::mem::replace(&mut s.scale120, scale) != scale {
+                    st.events.push(UiEvent::Screen);
+                }
             }
             _ => {}
         }
@@ -904,7 +940,10 @@ impl Dispatch<WpFractionalScaleV1, ()> for Wl {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev
             && let Some(s) = &mut st.surf
         {
-            s.scale120 = scale.max(30);
+            let scale = scale.max(30);
+            if std::mem::replace(&mut s.scale120, scale) != scale {
+                st.events.push(UiEvent::Screen);
+            }
         }
     }
 }
@@ -936,6 +975,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for Wl {
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 st.surf = None;
+                st.left();
                 st.events.push(UiEvent::Closed);
             }
             _ => {}
@@ -955,6 +995,7 @@ impl Dispatch<wl_output::WlOutput, ()> for Wl {
         let Some(out) = st.outputs.iter_mut().find(|x| &x.wl == o) else {
             return;
         };
+        let was = (out.mode, out.scale);
         match ev {
             wl_output::Event::Mode {
                 flags: WEnum::Value(f),
@@ -966,6 +1007,9 @@ impl Dispatch<wl_output::WlOutput, ()> for Wl {
             }
             wl_output::Event::Scale { factor } => out.scale = factor.max(1),
             _ => {}
+        }
+        if was != (out.mode, out.scale) {
+            st.events.push(UiEvent::Screen);
         }
     }
 }
@@ -981,8 +1025,9 @@ impl Dispatch<ZxdgOutputV1, wl_output::WlOutput> for Wl {
     ) {
         if let zxdg_output_v1::Event::LogicalSize { width, height } = ev
             && let Some(out) = st.outputs.iter_mut().find(|x| &x.wl == o)
+            && out.logical.replace((width, height)) != Some((width, height))
         {
-            out.logical = Some((width, height));
+            st.events.push(UiEvent::Screen);
         }
     }
 }
@@ -1023,6 +1068,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for Wl {
 }
 
 impl Wl {
+    /// The surface is gone: so is the pointer that was on it.
+    fn left(&mut self) {
+        self.press = None;
+        self.pointer_at = None;
+    }
+
     fn drag(&mut self, dx: f64, dy: f64) {
         let Some(p) = &mut self.press else { return };
         p.moved.0 += dx;
@@ -1109,6 +1160,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Wl {
                             motions: 0,
                             relative: false,
                         });
+                        st.events.push(UiEvent::Press(at.0, at.1));
                     }
                 }
                 wl_pointer::ButtonState::Released => {

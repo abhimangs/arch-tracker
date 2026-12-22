@@ -148,7 +148,10 @@ async fn run(
                     .lock()
                     .map(|s| s.claude_sessions.iter().filter(|c| c.live).map(|c| c.pid).collect())
                     .unwrap_or_default();
-                agents.retain(|a| !live.contains(&a.pid) && !crate::overlay::only_shows(a.pid));
+                agents.retain(|a| {
+                    let pid = crate::overlay::codex_itself(a.pid);
+                    !live.contains(&pid) && !crate::overlay::only_shows(pid)
+                });
                 // No other agent running: nothing to look at, and the next look a while later.
                 if agents.is_empty() {
                     agent_next = tokio::time::Instant::now() + AGENTS_IDLE_EVERY;
@@ -311,10 +314,22 @@ fn live_notes(
     let (sessions, looking) = shared
         .lock()
         .map(|s| {
-            let front = crate::agentwatch::Front {
-                pid: s.status["focus_pid"].as_u64().map(|p| p as u32),
-                claude: s.status["apps_front"][0] == true,
-                chatgpt: s.status["apps_front"][1] == true,
+            // Nothing is in front of you while you are away.
+            let away = s.status["locked"] == true
+                || s.status["suspended"] == true
+                || s.status["idle"]["input_idle"] == true;
+            let pid = s.status["focus_pid"]
+                .as_u64()
+                .map(|p| crate::overlay::codex_itself(p as u32));
+            let front = if away {
+                Default::default()
+            } else {
+                crate::agentwatch::Front {
+                    pid,
+                    job: pid.and_then(crate::overlay::attached_job),
+                    claude: s.status["apps_front"][0] == true,
+                    chatgpt: s.status["apps_front"][1] == true,
+                }
             };
             (s.claude_sessions.clone(), front)
         })
@@ -377,7 +392,10 @@ fn agent_status(shared: &SharedRef) -> (Vec<crate::agentwatch::Live>, Option<(St
     };
     let agents = serde_json::from_value(s.status["agents"].clone()).unwrap_or_default();
     let f = &s.status["focus"];
-    let focus = f["program"].as_str().filter(|p| !p.is_empty()).map(|p| {
+    // (Nobody is looking at what is in front of an empty chair.)
+    let away = s.status["idle"]["input_idle"] == true;
+    let program = f["program"].as_str().filter(|p| !p.is_empty() && !away);
+    let focus = program.map(|p| {
         (
             p.to_string(),
             f["project"].as_str().unwrap_or("").to_string(),

@@ -266,9 +266,11 @@ impl LiveWatch {
 }
 
 /// What is in front of you: the process in a terminal tab, the Claude app, or the ChatGPT app.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Front {
     pub pid: Option<u32>,
+    /// The background job that process shows.
+    pub job: Option<String>,
     pub claude: bool,
     pub chatgpt: bool,
 }
@@ -287,7 +289,12 @@ impl Front {
         match (s.desktop, s.codex) {
             (true, true) => self.chatgpt,
             (true, false) => self.claude,
-            _ => self.pid == Some(s.pid),
+            _ => {
+                self.pid == Some(s.pid)
+                    || s.background
+                        && (self.job.as_ref())
+                            .is_some_and(|j| !j.is_empty() && (*j == s.job || *j == s.session_id))
+            }
         }
     }
 }
@@ -509,9 +516,14 @@ pub fn claude_turn(text: &str) -> Option<Turn> {
 /// The rollout a Codex process is writing: one it holds open, else the newest one started in
 /// its folder today or yesterday.
 fn codex_rollout(pid: u32, cwd: &Path) -> Option<PathBuf> {
-    let table = procfs::ProcTable::read();
     let mut pids = vec![pid];
-    pids.extend(procfs::descendants(pid, &table.children));
+    let mut i = 0;
+    while let Some(p) = pids.get(i).copied() {
+        let new = procfs::started(p).into_iter();
+        let new: Vec<u32> = new.filter(|k| !pids.contains(k)).collect();
+        pids.extend(new);
+        i += 1;
+    }
     let sessions = crate::sources::codex::home().join("sessions");
     for p in pids {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{p}/fd")) else {

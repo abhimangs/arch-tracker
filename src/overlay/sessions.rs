@@ -201,6 +201,9 @@ pub struct Table {
 /// What a session showed when the overlay last ran, kept across restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Remembered {
+    /// Its process: one conversation can be open in two tabs.
+    #[serde(default)]
+    pub pid: u32,
     pub session: String,
     pub state: State,
     pub since: i64,
@@ -298,6 +301,8 @@ impl Table {
             ),
             // A turn that ends is done until you look at it. One that ends from a wait while
             // you look at it was turned down or stopped there (Esc): nothing left to see.
+            // Another conversation (/clear, /resume): what the last one ended on isn't its.
+            Some("idle") if other_talk => s.set(State::Idle, None, now),
             Some("idle") => match s.state {
                 State::Waiting if focused => s.set(State::Idle, None, now),
                 State::Working | State::Waiting => {
@@ -440,6 +445,16 @@ impl Table {
         let Some(s) = self.sessions.get_mut(&pid) else {
             return false;
         };
+        // The same prompt, or turn, as then: begun when it began (and told of already).
+        if s.session_id == was.session
+            && s.state == was.state
+            && matches!(s.state, State::Waiting | State::Working)
+            && s.status_at == Some(was.status_at)
+        {
+            s.since = was.since;
+            s.turn_since = s.turn_since.map(|t| t.min(was.since));
+            return true;
+        }
         if s.state != State::Idle || s.session_id != was.session {
             return false;
         }
@@ -462,6 +477,7 @@ impl Table {
             .values()
             .filter(|s| s.live && !s.session_id.is_empty())
             .map(|s| Remembered {
+                pid: s.pid,
                 session: s.session_id.clone(),
                 state: s.state,
                 since: s.since,
@@ -767,6 +783,7 @@ mod tests {
             ..rec(7, status, None)
         };
         let was = |state: State, status_at: i64| Remembered {
+            pid: 0,
             session: "s1".into(),
             state,
             since: 500,
@@ -785,6 +802,15 @@ mod tests {
         let mut t = fresh(&at("s1", "idle", 900));
         assert!(t.resume(7, &was(State::Working, 400)));
         assert_eq!((state(&t, 7).0, t.sessions[&7].since), (State::Done, 900));
+        // A prompt open then and now began when it began; another one is new.
+        let mut t = fresh(&at("s1", "waiting", 400));
+        assert!(t.resume(7, &was(State::Waiting, 400)));
+        assert_eq!(
+            (state(&t, 7).0, t.sessions[&7].since),
+            (State::Waiting, 500)
+        );
+        let mut t = fresh(&at("s1", "waiting", 900));
+        assert!(!t.resume(7, &was(State::Waiting, 400)));
         // Idle and seen, then a turn while away: done.
         let mut t = fresh(&at("s1", "idle", 900));
         assert!(t.resume(7, &was(State::Idle, 400)));
