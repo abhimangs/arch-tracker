@@ -252,6 +252,11 @@ pub async fn windows(wm: &Wm) -> Vec<Win> {
     got.unwrap_or_default()
 }
 
+/// A title without the marks before it.
+fn bare(title: &str) -> &str {
+    title.trim_start_matches(|c: char| !c.is_alphanumeric())
+}
+
 /// The window to bring forward for a process: one of the nearest of `pids` (a process, then its
 /// parents) that has a window, titled `caption` if one is. Of several, the one whose terminal has
 /// just switched tabs in it (it asks for attention, or has another title, since `before`); else
@@ -263,7 +268,8 @@ pub fn pick(wins: &[Win], before: &[Win], pids: &[u32], caption: Option<&str>) -
         let was = before.iter().find(|b| b.id == w.id);
         let call = match was {
             Some(b) if w.urgent && !b.urgent => 0,
-            Some(b) if w.title != b.title => 1,
+            // (Not only the turning mark of an agent at work, in another of its windows.)
+            Some(b) if bare(&w.title) != bare(&b.title) => 1,
             // Asking since before: a session that wants you, already in its window's front tab.
             Some(_) if w.urgent => 2,
             _ if w.focused => 3,

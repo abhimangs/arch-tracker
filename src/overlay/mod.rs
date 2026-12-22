@@ -227,6 +227,8 @@ pub enum Out {
         codex: bool,
         id: String,
         cwd: String,
+        /// The agents view that shows it, if known.
+        view: Option<u32>,
     },
     Sessions(Vec<Session>),
     Status(Status),
@@ -734,6 +736,68 @@ pub fn attached_job(pid: u32) -> Option<String> {
     (program == b"claude" && args.next()? == b"attach").then_some(())?;
     let id = args.find(|a| !a.starts_with(b"-"))?;
     Some(String::from_utf8_lossy(id).into_owned())
+}
+
+/// Whether Claude Code's agents view (what `claude` opens as, if so set) shows one of its sessions
+/// now: it then has a second connection to Claude Code's own server.
+pub fn view_shows_one(pid: u32) -> bool {
+    let mut own: Vec<u64> = vec![];
+    for f in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Ok(to) = std::fs::read_link(f.path())
+            && let Some(n) =
+                (to.to_str()).and_then(|t| t.strip_prefix("socket:[")?.strip_suffix(']'))
+            && let Ok(n) = n.parse()
+        {
+            own.push(n);
+        }
+    }
+    own.len() > 1
+        && std::fs::read_to_string("/proc/net/unix").is_ok_and(|t| connected(&t, &own) > 1)
+}
+
+fn is_claude(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.starts_with("claude"))
+}
+
+/// How many of these sockets are connected, by /proc/net/unix (state 03, then the inode).
+fn connected(table: &str, own: &[u64]) -> usize {
+    (table.lines())
+        .filter(|l| {
+            let mut f = l.split_ascii_whitespace().skip(5);
+            f.next() == Some("03")
+                && f.next()
+                    .and_then(|i| i.parse().ok())
+                    .is_some_and(|i| own.contains(&i))
+        })
+        .count()
+}
+
+/// The name of a background session of Claude Code's that some terminal shows now.
+pub fn watched_name(job: &str) -> Option<String> {
+    session_dirs()
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| file_pid(n).is_some())
+        })
+        .filter_map(|e| read_record(&e.path()))
+        .find(|r| r.job_id.as_deref() == Some(job) && record_alive(r))
+        .filter(|r| !r.unwatched)?
+        .name
+        .filter(|n| !n.is_empty())
+}
+
+/// Whether a Claude process is a session with a status of its own.
+pub fn has_record(pid: u32) -> bool {
+    session_dirs()
+        .iter()
+        .any(|d| d.join(format!("{pid}.json")).exists())
 }
 
 fn shows_others(args: &[u8]) -> bool {
@@ -1380,23 +1444,7 @@ impl Runtime {
             }
             Cmd::Looking(pid) => {
                 self.looking_at = pid;
-                let pid = pid.map(|p| self.shown_by(codex_itself(p)));
-                self.table.focus = pid;
-                if pid != self.looking {
-                    self.looking = pid;
-                    // A finished turn you come to (its tab comes to the front, or you are back at
-                    // the keyboard) shows as long as one that finishes in front of you, then
-                    // sleeps if you are still there. Not at once: coming back is when you look.
-                    if let Some(p) = pid
-                        && self
-                            .table
-                            .sessions
-                            .get(&p)
-                            .is_some_and(|s| s.state == State::Done)
-                    {
-                        self.seen_at.insert(p, Instant::now() + SEEN_DONE);
-                    }
-                }
+                self.look();
             }
             Cmd::Quiet { freeze, hide } => {
                 if freeze != self.frozen {
@@ -1617,6 +1665,7 @@ impl Runtime {
         let now = now_ms();
         // The stamp moved on while idle: a turn only if Claude answered since (else a quick
         // command of yours). A transcript that can't be read says nothing against it.
+        let was_watched = (self.table.sessions.get(&r.pid)).is_some_and(|s| s.watched);
         let agents = &self.agents;
         let mut a = self.table.apply_with(&r, now, |was| {
             agents
@@ -1649,7 +1698,11 @@ impl Runtime {
         }
         self.status.updates += 1;
         self.status.last_update_ms = now;
-        if live && let Some(at) = r.updated_at.or(r.status_updated_at) {
+        // (Opening or closing its view writes the file with the old time.)
+        if live
+            && was_watched == self.table.sessions.get(&r.pid).is_some_and(|s| s.watched)
+            && let Some(at) = r.updated_at.or(r.status_updated_at)
+        {
             self.status.delay_ms = (now - at).max(0);
         }
         if a.created {
@@ -1663,9 +1716,49 @@ impl Runtime {
                 self.table.focus = self.looking;
             }
         }
+        // The agents view in front may have opened it, or gone back to its list.
+        if let Some((background, watched)) =
+            (self.table.sessions.get(&r.pid)).map(|s| (s.background, s.watched))
+            && background
+        {
+            if live && watched && !was_watched {
+                self.opened_in_view(r.pid);
+            }
+            self.look();
+            a.changed |= watched != was_watched;
+        }
         if a.changed {
             self.dirty = true;
             self.finished(r.pid);
+        }
+    }
+
+    /// Which session you look at, by the terminal's program in front.
+    fn look(&mut self) {
+        let front = self.looking_at.map(codex_itself);
+        let pid = front.map(|p| self.shown_by(p));
+        // (Kept: when a second one is open somewhere, it can't be told any more.)
+        if let Some(s) = pid
+            .filter(|p| Some(*p) != front)
+            .and_then(|p| self.table.sessions.get_mut(&p))
+            && s.background
+            && s.view.is_none()
+        {
+            s.view = front;
+            self.dirty = true;
+        }
+        self.table.focus = pid;
+        if pid == self.looking {
+            return;
+        }
+        self.looking = pid;
+        // A finished turn you come to (its tab comes to the front, or you are back at the
+        // keyboard) shows as long as one that finishes in front of you, then sleeps if you are
+        // still there. Not at once: coming back is when you look.
+        if let Some(p) = pid
+            && (self.table.sessions.get(&p)).is_some_and(|s| s.state == State::Done)
+        {
+            self.seen_at.insert(p, Instant::now() + SEEN_DONE);
         }
     }
 
@@ -2113,11 +2206,49 @@ impl Runtime {
     /// The session a terminal's program shows: its own, or the background one it is attached to.
     fn shown_by(&self, pid: u32) -> u32 {
         let Some(job) = attached_job(pid).filter(|j| !j.is_empty()) else {
-            return pid;
+            return self.viewed_in(pid).unwrap_or(pid);
         };
         (self.table.sessions.values())
             .find(|s| s.background && (s.job == job || s.session_id == job))
             .map_or(pid, |s| s.pid)
+    }
+
+    /// The session that Claude Code's agents view shows: the one it was seen to open, else the only
+    /// one it can be.
+    fn viewed_in(&self, pid: u32) -> Option<u32> {
+        let open = || (self.table.sessions.values()).filter(|s| s.watched && !s.codex);
+        open().next()?;
+        let own = self.table.sessions.get(&pid);
+        if own.is_some_and(|s| s.live || s.codex) || !is_claude(pid) || !view_shows_one(pid) {
+            return None;
+        }
+        if let Some(s) = open().find(|s| s.view == Some(pid)) {
+            return Some(s.pid);
+        }
+        let mut free = open().filter(|s| s.view.is_none());
+        match (free.next(), free.next()) {
+            (Some(s), None) => Some(s.pid),
+            _ => None,
+        }
+    }
+
+    /// The agents view in front has just opened this session.
+    fn opened_in_view(&mut self, pid: u32) {
+        let Some(view) = self.looking_at else { return };
+        if self.table.sessions.get(&view).is_some_and(|s| s.live)
+            || !is_claude(view)
+            || attached_job(view).is_some()
+            || !view_shows_one(view)
+        {
+            return;
+        }
+        for s in self.table.sessions.values_mut() {
+            if s.pid == pid {
+                s.view = Some(view);
+            } else if s.view == Some(view) {
+                s.view = None;
+            }
+        }
     }
 
     /// Whether you are looking at a session: its terminal tab is in front, or (a session of an
@@ -2136,6 +2267,7 @@ impl Runtime {
                 codex: s.codex,
                 id: s.job.clone(),
                 cwd: s.cwd.clone(),
+                view: s.view,
             },
             Some(s) if s.desktop && !s.session_id.is_empty() => {
                 Out::OpenDesktop(s.session_id.clone())
@@ -2850,6 +2982,17 @@ mod tests {
         ] {
             assert!(!shows_others(&args(a)), "{a}");
         }
+    }
+
+    #[test]
+    fn only_connected_sockets_of_the_process_count() {
+        let t = "Num RefCount Protocol Flags Type St Inode Path
+0: 00000003 00000000 00000000 0001 03 11
+0: 00000003 00000000 00000000 0001 03 12 /run/x
+0: 00000002 00000000 00010000 0001 01 13 /run/y
+0: 00000003 00000000 00000000 0001 03 14";
+        assert_eq!(connected(t, &[11, 12, 13]), 2);
+        assert_eq!(connected(t, &[13, 99]), 0);
     }
 
     /// A window of `frames` frames that used `cpu_us` of CPU.

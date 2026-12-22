@@ -386,10 +386,17 @@ fn spawn_overlay(
                         }
                     });
                 }
-                Out::OpenBackground { codex, id, cwd } => {
+                Out::OpenBackground {
+                    codex,
+                    id,
+                    cwd,
+                    view,
+                } => {
                     let conn = conn.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = crate::focus::background(&conn, codex, &id, &cwd).await {
+                        if let Err(e) =
+                            crate::focus::background(&conn, codex, &id, &cwd, view).await
+                        {
                             tracing::warn!("could not open the background session: {e:#}");
                         }
                     });

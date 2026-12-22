@@ -82,6 +82,10 @@ pub struct Record {
     pub waiting_for: Option<String>,
     /// A background process kept ready for a session to come: nobody's yet.
     pub spare: bool,
+    /// A background session that no terminal shows right now.
+    pub unwatched: bool,
+    /// What Claude Code calls it: the title of a terminal that shows it. Only looked at.
+    pub name: Option<String>,
     /// When Claude Code last wrote the file (ms).
     pub updated_at: Option<i64>,
     /// When Claude Code wrote the status (ms).
@@ -114,6 +118,12 @@ pub struct Session {
     pub codex: bool,
     /// It runs without a terminal: a click opens it in one.
     pub background: bool,
+    /// One that a terminal shows right now (Claude Code's agents view, or `claude attach`).
+    #[serde(skip)]
+    pub watched: bool,
+    /// The agents view that shows it, once known.
+    #[serde(skip)]
+    pub view: Option<u32>,
     /// What opens a background session: Claude Code's job, or Codex's conversation.
     #[serde(skip)]
     pub job: String,
@@ -154,6 +164,8 @@ impl Session {
             desktop: false,
             codex: false,
             background: false,
+            watched: false,
+            view: None,
             job: String::new(),
             failed: false,
             session_id: String::new(),
@@ -254,6 +266,10 @@ impl Table {
         s.live = true;
         s.desktop = desktop;
         s.background = background;
+        s.watched = background && !r.unwatched;
+        if !s.watched {
+            s.view = None;
+        }
         if background {
             // The first part of its session's id, as Claude Code names its jobs.
             s.job = r

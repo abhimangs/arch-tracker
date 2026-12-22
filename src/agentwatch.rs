@@ -291,6 +291,7 @@ impl Front {
             (true, false) => self.claude,
             _ => {
                 self.pid == Some(s.pid)
+                    || (s.view.is_some() && s.view == self.pid)
                     || s.background
                         && (self.job.as_ref())
                             .is_some_and(|j| !j.is_empty() && (*j == s.job || *j == s.session_id))

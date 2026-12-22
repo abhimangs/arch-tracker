@@ -146,6 +146,13 @@ impl Pairs {
                 continue;
             }
             let held = holder.and_then(|h| tuis.iter().find(|t| t.pid == h));
+            // A queued message begins a turn long after it was typed: the one that began the
+            // conversation keeps it, whatever is typed elsewhere meanwhile.
+            if matches!(e, Event::Began(..))
+                && held.is_some_and(|h| started_it(h, id).is_some_and(|d| d <= NEAR_MS))
+            {
+                continue;
+            }
             if held.is_none_or(|h| h.input + TIE_MS < last.input) {
                 self.give(last.pid, id);
             }
@@ -437,6 +444,17 @@ mod tests {
         }
         s.settle(&[a.clone(), b.clone()], &talks, T + 201_000);
         assert_eq!((s.get(10), s.get(20)), (Some(&x), Some(&x)));
+    }
+    #[test]
+    fn a_queued_message_moves_no_conversation_to_the_terminal_typed_in_since() {
+        let (x, y) = (id(T + 300, 1), id(T + 50_300, 2));
+        let a = tui(10, T, T + 100_000);
+        let b = tui(20, T + 50_000, T + 200_000);
+        let talks = vec![talk(&x, false), talk(&y, false)];
+        let mut s = Pairs::default();
+        s.settle(&[a.clone(), b.clone()], &talks, T + 60_000);
+        s.heard(&[Event::Began(x.clone(), T + 201_000)], &[a, b], &talks);
+        assert_eq!((s.get(10), s.get(20)), (Some(&x), Some(&y)));
     }
     #[test]
     fn a_resumed_conversation_goes_to_the_terminal_that_named_it() {

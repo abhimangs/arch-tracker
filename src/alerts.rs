@@ -275,7 +275,7 @@ async fn run(
                             let mut f = bg.splitn(3, ':');
                             let codex = f.next() == Some("codex");
                             let (id, cwd) = (f.next().unwrap_or(""), f.next().unwrap_or(""));
-                            if let Err(e) = crate::focus::background(&conn, codex, id, cwd).await {
+                            if let Err(e) = crate::focus::background(&conn, codex, id, cwd, None).await {
                                 tracing::debug!("could not open the background session: {e:#}");
                                 crate::tray::open_dashboard(&conn, &web, "agent/all/1", token).await;
                             }

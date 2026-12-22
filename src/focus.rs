@@ -170,19 +170,32 @@ pub async fn chatgpt(conn: &Connection, thread: &str) -> Result<()> {
 /// Brings a session that runs in the background forward: the terminal it is already open in, else
 /// a new tab (or window) of a terminal that opens it. `id`: Codex's conversation, or Claude
 /// Code's job.
-pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> Result<()> {
+/// `view`: the agents view that was seen to open it.
+pub async fn background(
+    conn: &Connection,
+    codex: bool,
+    id: &str,
+    cwd: &str,
+    view: Option<u32>,
+) -> Result<()> {
     let mut last = LAST.lock().await;
     if just_opened(&last, id) {
         return Ok(());
     }
-    let done = background_now(conn, codex, id, cwd).await;
+    let done = background_now(conn, codex, id, cwd, view).await;
     if done.is_ok() {
         *last = Some((id.to_string(), std::time::Instant::now()));
     }
     done
 }
 
-async fn background_now(conn: &Connection, codex: bool, id: &str, cwd: &str) -> Result<()> {
+async fn background_now(
+    conn: &Connection,
+    codex: bool,
+    id: &str,
+    cwd: &str,
+    view: Option<u32>,
+) -> Result<()> {
     // It becomes an argument of a program: only what such ids are made of.
     if id.len() < 6
         || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -203,6 +216,13 @@ async fn background_now(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
     }) {
         return agent_now(conn, p.pid).await;
     }
+    // Opened inside Claude Code's agents view.
+    if !codex
+        && let Some(name) = crate::overlay::watched_name(id)
+        && let Some(p) = view_of(&table, &name, view).await
+    {
+        return agent_now(conn, p).await;
+    }
     let Some(program) = program(&table, tool) else {
         bail!("{tool} was not found");
     };
@@ -214,6 +234,96 @@ async fn background_now(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
         crate::util::home().to_string_lossy().into_owned()
     };
     open(conn, &table, &args, &dir).await
+}
+
+/// The agents view of Claude Code that shows the session of this name: by its tab's or pane's
+/// title, which is that name; else the only one whose title nobody tells (Ghostty).
+async fn view_of(table: &procfs::ProcTable, name: &str, seen: Option<u32>) -> Option<u32> {
+    let views: Vec<(u32, Vec<u32>)> = table
+        .iter()
+        .filter(|s| s.tty_nr != 0 && s.comm.starts_with("claude"))
+        .filter(|s| !crate::overlay::has_record(s.pid) && crate::overlay::view_shows_one(s.pid))
+        .filter(|s| crate::overlay::attached_job(s.pid).is_none() && !remote(table, s.pid))
+        .map(|s| (s.pid, to_terminal(table, ancestors(table, s.pid))))
+        .collect();
+    if views.is_empty() {
+        return None;
+    }
+    let mut titles: Vec<(u32, String)> = vec![];
+    for k in table.iter().filter(|s| s.comm == "kitty" && here(s.pid)) {
+        let Some(sock) = kitty::socket_for(k.pid as i64) else {
+            continue;
+        };
+        for o in kitty::ls(&sock).await.unwrap_or_default() {
+            for w in o.tabs.iter().flat_map(|t| &t.windows) {
+                let shown = views.iter().filter(|(_, chain)| w.holds(chain));
+                titles.extend(shown.map(|(p, _)| (*p, w.title.clone())));
+            }
+        }
+    }
+    let mut servers: Vec<Option<String>> = views
+        .iter()
+        .filter_map(|(p, _)| crate::overlay::env_of(*p, "TMUX"))
+        .map(|v| v.split(',').next().map(str::to_string))
+        .filter(|s| s.as_ref().is_some_and(|s| s.starts_with('/')))
+        .collect();
+    servers.sort();
+    servers.dedup();
+    for sock in servers.iter().flatten() {
+        let ask = [
+            "-S",
+            sock,
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_pid}\t#{pane_id}",
+        ];
+        let Some(out) = tmux(&ask).await else {
+            continue;
+        };
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((pid, pane)) = l.split_once('\t') else {
+                continue;
+            };
+            let Some((view, _)) =
+                (views.iter()).find(|(_, chain)| pid.parse().is_ok_and(|p| chain.contains(&p)))
+            else {
+                continue;
+            };
+            // Claude Code names no tab in tmux, but its prompt's frame says the session's name.
+            let screen = tmux(&["-S", sock, "capture-pane", "-p", "-t", pane]).await;
+            let shows = screen.is_some_and(|s| framed(&String::from_utf8_lossy(&s.stdout), name));
+            titles.push((*view, if shows { name } else { "" }.to_string()));
+        }
+    }
+    let pids: Vec<u32> = views.iter().map(|(p, _)| *p).collect();
+    titled(&pids, &titles, name, seen)
+}
+
+/// Whether Claude Code's prompt on this screen has the name in its frame ("───── name ─").
+fn framed(screen: &str, name: &str) -> bool {
+    screen.lines().any(|l| {
+        l.starts_with('─') && l.trim_matches(|c: char| c == '─' || c.is_whitespace()) == name
+    })
+}
+
+/// The view with this title (a mark may come before the name), else the only one without any.
+fn titled(views: &[u32], titles: &[(u32, String)], name: &str, seen: Option<u32>) -> Option<u32> {
+    let is = |t: &str| {
+        t.strip_suffix(name)
+            .is_some_and(|mark| !mark.contains(char::is_alphanumeric))
+    };
+    if let Some((p, _)) = titles.iter().find(|(_, t)| is(t)) {
+        return Some(*p);
+    }
+    let mut untold = (views.iter()).filter(|v| !titles.iter().any(|(p, _)| p == *v));
+    if let Some(p) = seen.filter(|p| untold.clone().any(|v| v == p)) {
+        return Some(p);
+    }
+    match (untold.next(), untold.next()) {
+        (Some(p), None) => Some(*p),
+        _ => None,
+    }
 }
 
 /// Runs a program in a new tab (or window) of a terminal that is open here, else in a new one.
@@ -234,6 +344,10 @@ async fn open(
     }
     kitties.sort_by_key(|(behind, k, _)| (*behind, k.pid));
     for (_, k, sock) in kitties {
+        // (An older wish for attention of another of its windows would pass for this one's.)
+        if let crate::sources::wm::Wm::Kwin = crate::sources::wm::detect() {
+            crate::sources::kwin::calm(conn, &[k.pid]).await;
+        }
         if let Ok(w) = kitty::launch_tab(&sock, args, dir).await {
             let _ = kitty::focus_window(&sock, w).await;
             // Its window's title, once it has one.
@@ -590,6 +704,29 @@ mod tests {
             comm: comm.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_session_in_the_agents_view_is_found_by_the_title() {
+        let t = |p, s: &str| (p, s.to_string());
+        let titles = [t(1, "1 awaiting input · claude agents"), t(2, "✳ fix-it")];
+        assert_eq!(titled(&[1, 2, 3], &titles, "fix-it", None), Some(2));
+        assert_eq!(
+            titled(&[1, 2, 3], &titles, "it", None),
+            Some(3),
+            "Ghostty's"
+        );
+        assert_eq!(titled(&[1, 2], &titles, "other", None), None);
+        assert_eq!(
+            titled(&[1, 2, 3, 4], &titles, "other", None),
+            None,
+            "either"
+        );
+        let four = titled(&[1, 2, 3, 4], &titles, "other", Some(4));
+        assert_eq!(four, Some(4), "seen to open it");
+        let screen = "● fix-it\n──────── fix-it ─\n❯ \n─────────";
+        assert!(framed(screen, "fix-it"));
+        assert!(!framed(screen, "it") && !framed("fix-it\n─────", "fix-it"));
     }
 
     #[test]

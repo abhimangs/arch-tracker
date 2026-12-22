@@ -1709,7 +1709,9 @@ impl Art {
             scale,
         );
         // Longer than fits: where in it you are.
-        let (all, top) = (geo.list_all.0, geo.list_top);
+        // (Rows of sessions that ended meanwhile are still there.)
+        let top = geo.list_top;
+        let all = geo.list_all.0.max(top + geo.list);
         if all > geo.list {
             let (_, ry, _, _) = geo.row_rect(0);
             let track = (geo.list as u32 * LIST_ROW) as f32;
