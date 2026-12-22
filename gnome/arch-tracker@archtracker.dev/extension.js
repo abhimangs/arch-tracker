@@ -25,6 +25,7 @@ const OWN_XML = `<node>
 
 const SETTLE_MS = 150;
 const KEEPALIVE_S = 60;
+const ASKED_US = 1500000;
 
 function windows() {
     const all = global.display.list_all_windows().filter(w => !w.is_override_redirect());
@@ -72,6 +73,9 @@ export default class ArchTracker extends Extension {
         const later = () => this._schedule();
         on(global.display, 'notify::focus-window', () => this._send());
         on(global.display, 'window-created', (_d, w) => { this._watch(w); later(); });
+        const asks = (_d, w) => { this._asked = {w, at: GLib.get_monotonic_time()}; };
+        on(global.display, 'window-demands-attention', asks);
+        on(global.display, 'window-marked-urgent', asks);
         on(global.display, 'restacked', later);
         on(global.display, 'in-fullscreen-changed', later);
         on(global.workspace_manager, 'active-workspace-changed', later);
@@ -101,6 +105,7 @@ export default class ArchTracker extends Extension {
         this._settle = this._keepalive = 0;
         this._dbus?.unexport();
         this._dbus = null;
+        this._asked = null;
         this._tracker = null;
     }
 
@@ -161,7 +166,11 @@ export default class ArchTracker extends Extension {
             const i = pids.indexOf(w.get_pid());
             if (i < 0 || w.get_window_type() !== Meta.WindowType.NORMAL)
                 continue;
-            const r = i * 2 + (caption && w.get_title() !== caption ? 1 : 0);
+            // Alike otherwise: the one that has just asked for attention (its terminal switched to
+            // the tab), else the one in front, which has no need to ask.
+            const asked = w === this._asked?.w && GLib.get_monotonic_time() - this._asked.at < ASKED_US;
+            const call = asked ? 0 : w.has_focus() ? 0.25 : 0.5;
+            const r = i * 2 + (caption && w.get_title() !== caption ? 1 : 0) + call;
             if (r < rank) {
                 best = w;
                 rank = r;

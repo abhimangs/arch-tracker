@@ -6,68 +6,132 @@ use crate::sources::terminal::{kitty, procfs, tmux};
 use anyhow::{Result, bail};
 use zbus::Connection;
 
+/// How many tmux inside one another are looked through.
+const TMUX_DEEP: usize = 4;
+
+/// The session opened last, and when. One at a time: a double click must not open two terminals
+/// (nothing says yet that the first is on its way).
+static LAST: tokio::sync::Mutex<Option<(String, std::time::Instant)>> =
+    tokio::sync::Mutex::const_new(None);
+const AGAIN: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn just_opened(last: &Option<(String, std::time::Instant)>, what: &str) -> bool {
+    last.as_ref()
+        .is_some_and(|(w, at)| w == what && at.elapsed() < AGAIN)
+}
+
+/// Brings the terminal an agent runs in forward.
 pub async fn agent(conn: &Connection, pid: u32) -> Result<()> {
+    let mut last = LAST.lock().await;
+    let what = pid.to_string();
+    if just_opened(&last, &what) {
+        return Ok(());
+    }
+    let done = agent_now(conn, pid).await;
+    *last = Some((what, std::time::Instant::now()));
+    done
+}
+
+async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
     let table = procfs::ProcTable::read();
-    let mut chain = ancestors(&table, pid);
+    // One terminal started from another (or from a tmux pane): the session is in the nearest.
+    let mut chain = to_terminal(&table, ancestors(&table, pid));
     if chain.is_empty() {
         bail!("process {pid} has ended");
     }
-    // In tmux: show its pane, then go on from the terminal attached to that session.
-    let in_tmux = chain
-        .iter()
-        .any(|p| table.get(*p).is_some_and(|s| s.comm.starts_with("tmux")));
-    if in_tmux && let Some((client, pane)) = tmux_select(&chain).await {
+    // In tmux: show its pane, then go on from the terminal attached to that session (or from the
+    // pane of another tmux it is attached in).
+    for _ in 0..TMUX_DEEP {
+        let is = |p: &u32| table.get(*p).is_some_and(|s| s.comm.starts_with("tmux"));
+        if !chain.iter().any(is) {
+            break;
+        }
+        // (The server it runs in may not be the usual one: tmux -L or -S.)
+        let sock = chain.iter().find_map(|p| {
+            crate::overlay::env_of(*p, "TMUX")
+                .and_then(|v| v.split(',').next().map(str::to_string))
+                .filter(|s| s.starts_with('/'))
+        });
+        let Some((client, pane)) = tmux_select(&table, sock.as_deref(), &chain).await else {
+            break;
+        };
         let Some(client) = client else {
-            // Detached: no terminal shows it. One that attaches to this very pane.
+            // Detached: no terminal here shows it. One that attaches to this very pane.
             let Some(tmux) = on_path("tmux") else {
                 bail!("tmux was not found");
             };
-            let args = [tmux, "attach-session".into(), "-t".into(), pane];
+            let mut args = vec![tmux];
+            args.extend(sock.into_iter().flat_map(|s| ["-S".to_string(), s]));
+            args.extend(["attach-session".into(), "-t".into(), pane]);
             return open(conn, &table, &args, &crate::util::home().to_string_lossy()).await;
         };
-        chain = ancestors(&table, client);
+        chain = to_terminal(&table, ancestors(&table, client));
     }
-    // One terminal started from another: the session is in the nearest.
-    chain = to_terminal(&table, chain);
+    // An older wish for attention (a bell) of another of its windows would pass for this one's.
+    let wm = crate::sources::wm::detect();
+    if let crate::sources::wm::Wm::Kwin = wm {
+        crate::sources::kwin::calm(conn, &chain).await;
+    }
+    let before = crate::sources::wm::windows(&wm).await;
     let mut caption = None;
     for p in &chain {
         if table.get(*p).is_none_or(|s| s.comm != "kitty") {
             continue;
         }
-        if let Some(sock) = kitty::socket_for(*p as i64)
+        // Its panes are told where it listens; else a socket named as usual.
+        let named = (chain.iter().filter(|q| *q != p))
+            .find_map(|q| crate::overlay::env_of(*q, "KITTY_LISTEN_ON"))
+            .and_then(|v| v.strip_prefix("unix:").map(std::path::PathBuf::from))
+            .filter(|s| s.is_absolute() && s.exists());
+        if let Some(sock) = named.or_else(|| kitty::socket_for(*p as i64))
             && let Ok(osws) = kitty::ls(&sock).await
-            && let Some(w) = osws
-                .iter()
-                .flat_map(|o| &o.tabs)
-                .flat_map(|t| &t.windows)
-                .find(|w| w.holds(&chain))
+            && let Some((front, w)) = osws.iter().find_map(|o| {
+                let mut panes = o.tabs.iter().flat_map(|t| &t.windows);
+                panes.find(|w| w.holds(&chain)).map(|w| (o.is_focused, w))
+            })
         {
             // The tab and pane; the window is raised below even if kitty refuses.
             if kitty::focus_window(&sock, w.id).await.is_ok() {
+                if front {
+                    // Its window already is in front: looking for it could only find another.
+                    return Ok(());
+                }
                 caption = Some(w.title.clone());
             }
         }
         break;
     }
     // Ghostty: its own action switches to the exact tab (and split).
+    let mut asked = !before.is_empty();
     if caption.is_none() {
         for p in &chain {
             if ghostty_present(conn, *p, &chain, &table).await.is_some() {
+                asked = true;
                 break;
             }
         }
     }
-    raise(conn, &chain, caption.as_deref()).await
+    if asked {
+        // What its window says of the switch takes a moment.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    raise(conn, &chain, caption.as_deref(), &before).await
 }
 
 /// Raises the window of one of these processes, the one with this title if it has several.
-async fn raise(conn: &Connection, chain: &[u32], caption: Option<&str>) -> Result<()> {
+/// (`before`: the windows as they were before its terminal was asked to switch tabs.)
+async fn raise(
+    conn: &Connection,
+    chain: &[u32],
+    caption: Option<&str>,
+    before: &[crate::sources::wm::Win],
+) -> Result<()> {
     use crate::sources::wm::Wm;
     match crate::sources::wm::detect() {
         Wm::Kwin => crate::sources::kwin::activate(conn, chain, caption).await,
-        Wm::Hyprland(dir) => crate::sources::hyprland::focus(&dir, chain, caption).await,
-        Wm::Sway(sock) => crate::sources::sway::focus(&sock, chain, caption).await,
-        Wm::Niri(sock) => crate::sources::niri::focus(&sock, chain, caption).await,
+        Wm::Hyprland(dir) => crate::sources::hyprland::focus(&dir, chain, caption, before).await,
+        Wm::Sway(sock) => crate::sources::sway::focus(&sock, chain, caption, before).await,
+        Wm::Niri(sock) => crate::sources::niri::focus(&sock, chain, caption, before).await,
         Wm::Gnome => crate::sources::gnome::activate(conn, chain, caption).await,
         Wm::Unsupported(name) => anyhow::bail!("windows can't be brought forward on {name}"),
     }
@@ -95,7 +159,7 @@ pub async fn chatgpt(conn: &Connection, thread: &str) -> Result<()> {
         let _ = child.wait().await;
     });
     if !windows.is_empty() {
-        raise(conn, &windows, None).await?;
+        raise(conn, &windows, None, &[]).await?;
     }
     Ok(())
 }
@@ -104,6 +168,16 @@ pub async fn chatgpt(conn: &Connection, thread: &str) -> Result<()> {
 /// a new tab (or window) of a terminal that opens it. `id`: Codex's conversation, or Claude
 /// Code's job.
 pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> Result<()> {
+    let mut last = LAST.lock().await;
+    if just_opened(&last, id) {
+        return Ok(());
+    }
+    let done = background_now(conn, codex, id, cwd).await;
+    *last = Some((id.to_string(), std::time::Instant::now()));
+    done
+}
+
+async fn background_now(conn: &Connection, codex: bool, id: &str, cwd: &str) -> Result<()> {
     // It becomes an argument of a program: only what such ids are made of.
     if id.len() < 6
         || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -114,12 +188,15 @@ pub async fn background(conn: &Connection, codex: bool, id: &str, cwd: &str) -> 
     let table = procfs::ProcTable::read();
     let tool = if codex { "codex" } else { "claude" };
     if let Some(p) = table.iter().find(|s| {
-        s.tty_nr != 0 && s.comm.starts_with(tool) && {
-            let args = procfs::cmdline(s.pid);
-            opens(&args, codex, id) && !args.iter().any(|a| a == "--")
-        }
+        s.tty_nr != 0
+            && s.comm.starts_with(tool)
+            && {
+                let args = procfs::cmdline(s.pid);
+                opens(&args, codex, id) && !args.iter().any(|a| a == "--")
+            }
+            && !remote(&table, s.pid)
     }) {
-        return agent(conn, p.pid).await;
+        return agent_now(conn, p.pid).await;
     }
     let Some(program) = program(&table, tool) else {
         bail!("{tool} was not found");
@@ -162,7 +239,7 @@ async fn open(
                     .find(|x| x.id == w)
                     .map(|x| x.title.clone())
             });
-            return raise(conn, &[k.pid], caption.as_deref()).await;
+            return raise(conn, &[k.pid], caption.as_deref(), &[]).await;
         }
     }
     for g in table
@@ -195,6 +272,24 @@ async fn open(
     ];
     for (t, pre) in terminals {
         let Some(t) = on_path(t) else { continue };
+        if !std::path::Path::new("/run/systemd/system").exists() {
+            let started = tokio::process::Command::new(t)
+                .args(pre)
+                .args(args)
+                .current_dir(dir)
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if let Ok(mut child) = started {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                return Ok(());
+            }
+            continue;
+        }
         let ok = tokio::process::Command::new("systemd-run")
             .args(["--user", "--collect", "--quiet"])
             .arg(format!("--working-directory={dir}"))
@@ -341,6 +436,12 @@ async fn connections_of(conn: &Connection, pid: u32) -> Vec<String> {
     found
 }
 
+/// Whether a process was started from another computer (its terminal is there).
+fn remote(table: &procfs::ProcTable, pid: u32) -> bool {
+    let far = |s: &procfs::Stat| s.comm.starts_with("sshd") || s.comm.starts_with("mosh-server");
+    (ancestors(table, pid).iter()).any(|p| table.get(*p).is_some_and(far))
+}
+
 /// A process and its parents, nearest first.
 fn ancestors(table: &procfs::ProcTable, pid: u32) -> Vec<u32> {
     let mut out = vec![];
@@ -353,12 +454,46 @@ fn ancestors(table: &procfs::ProcTable, pid: u32) -> Vec<u32> {
     out
 }
 
-/// The chain up to its nearest terminal, when it has one that is asked for its tabs.
+/// Terminal programs, by the start of their name.
+const TERMINALS: [&str; 26] = [
+    "kitty",
+    "ghostty",
+    "foot",
+    "konsole",
+    "yakuake",
+    "alacritty",
+    "wezterm-gui",
+    "xterm",
+    "urxvt",
+    "rio",
+    "tilix",
+    "gnome-terminal-",
+    "ptyxis",
+    "kgx",
+    "terminator",
+    "xfce4-terminal",
+    "cosmic-term",
+    "qterminal",
+    "lxterminal",
+    "mate-terminal",
+    "guake",
+    "tilda",
+    "terminology",
+    "contour",
+    "blackbox",
+    "warp-terminal",
+];
+
+/// The chain up to its nearest terminal, when it has one.
 fn to_terminal(table: &procfs::ProcTable, mut chain: Vec<u32>) -> Vec<u32> {
     let is = |p: &u32| {
         table
             .get(*p)
-            .is_some_and(|s| s.comm == "kitty" || s.comm.starts_with("ghostty"))
+            // (Ptyxis runs its shells under a helper, which has no window.)
+            .is_some_and(|s| {
+                let known = TERMINALS.iter().any(|t| s.comm.starts_with(t)) || s.comm == "st";
+                known && s.comm != "ptyxis-agent"
+            })
     };
     if let Some(i) = chain.iter().position(is) {
         chain.truncate(i + 1);
@@ -368,7 +503,13 @@ fn to_terminal(table: &procfs::ProcTable, mut chain: Vec<u32>) -> Vec<u32> {
 
 /// Selects the tmux pane one of `chain` runs in: the pid of a client showing its session (none
 /// while it is detached), and the pane's id.
-async fn tmux_select(chain: &[u32]) -> Option<(Option<u32>, String)> {
+async fn tmux_select(
+    table: &procfs::ProcTable,
+    sock: Option<&str>,
+    chain: &[u32],
+) -> Option<(Option<u32>, String)> {
+    let server: Vec<&str> = sock.into_iter().flat_map(|s| ["-S", s]).collect();
+    let tmux = async |args: &[&str]| tmux(&[&server, args].concat()).await;
     let out = tmux(&[
         "list-panes",
         "-a",
@@ -377,42 +518,60 @@ async fn tmux_select(chain: &[u32]) -> Option<(Option<u32>, String)> {
     ])
     .await?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let (session, window, pane) = text.lines().find_map(|l| {
+    // A window can be in several sessions (tmux new -t): one line each.
+    let mut found = text.lines().filter_map(|l| {
         let mut f = l.split('\t');
         let pid: u32 = f.next()?.parse().ok()?;
-        chain.contains(&pid).then(|| {
-            Some((
-                f.next()?.to_string(),
-                f.next()?.to_string(),
-                f.next()?.to_string(),
-            ))
-        })?
-    })?;
-    tmux(&["select-window", "-t", &window]).await?;
-    tmux(&["select-pane", "-t", &pane]).await?;
-    // Attached from several terminals: the one used last.
+        chain.contains(&pid).then_some(())?;
+        Some((f.next()?, f.next()?, f.next()?))
+    });
+    let first = found.next();
+    // Attached from several terminals: the one that shows it, else the one used last.
     let out = tmux(&[
         "list-clients",
         "-F",
-        "#{client_pid}\t#{session_id}\t#{client_activity}",
+        "#{client_pid}\t#{session_id}\t#{client_activity}\t#{window_id}",
     ])
     .await?;
-    let client = client_of(&String::from_utf8_lossy(&out.stdout), &session);
-    Some((client, pane))
+    // (Not one attached from afar: its terminal is on another computer.)
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pid_of = |l: &str| l.split('\t').next().and_then(|p| p.parse::<u32>().ok());
+    let here: Vec<&str> = (text.lines())
+        .filter(|l| pid_of(l).is_some_and(|p| !remote(table, p) && !chain.contains(&p)))
+        .collect();
+    let here = here.join("\n");
+    let Some(first) = first else {
+        // In a popup: no pane, but on the terminal used last.
+        let all: Vec<&str> = here.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+        let (pid, _) = client_of(&here, &all, "")?;
+        return Some((Some(pid), String::new()));
+    };
+    let (window, pane) = (first.1, first.2);
+    let sessions: Vec<&str> = std::iter::once(first.0)
+        .chain(found.filter(|f| f.2 == pane).map(|f| f.0))
+        .collect();
+    let client = client_of(&here, &sessions, window);
+    let session = client.as_ref().map_or(first.0, |(_, s)| s.as_str());
+    tmux(&["select-window", "-t", &format!("{session}:{window}")]).await?;
+    tmux(&["select-pane", "-t", pane]).await?;
+    Some((client.map(|(pid, _)| pid), pane.to_string()))
 }
 
-/// The pid of the client of `session` used last, from list-clients lines (pid, session, activity).
-fn client_of(text: &str, session: &str) -> Option<u32> {
+/// The client of one of these sessions, and its session, from list-clients lines (pid, session,
+/// activity, window): one that shows this window already (another may be typed in), else the one
+/// used last.
+fn client_of(text: &str, sessions: &[&str], window: &str) -> Option<(u32, String)> {
     text.lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
             let pid: u32 = f.next()?.parse().ok()?;
-            (f.next()? == session).then_some(())?;
+            let session = f.next().filter(|s| sessions.contains(s))?;
             let activity: u64 = f.next().and_then(|a| a.parse().ok()).unwrap_or(0);
-            Some((activity, pid))
+            let shows = f.next() == Some(window);
+            Some((shows, activity, pid, session.to_string()))
         })
         .max()
-        .map(|(_, pid)| pid)
+        .map(|(_, _, pid, session)| (pid, session))
 }
 
 #[cfg(test)]
@@ -431,9 +590,21 @@ mod tests {
     #[test]
     fn the_tmux_client_used_last_is_raised() {
         let text = "100\t$1\t1700000000\n200\t$1\t1700000500\n300\t$2\t1800000000\n";
-        assert_eq!(client_of(text, "$1"), Some(200));
-        assert_eq!(client_of(text, "$2"), Some(300));
-        assert_eq!(client_of(text, "$3"), None);
+        assert_eq!(client_of(text, &["$1"], "@1"), Some((200, "$1".into())));
+        assert_eq!(client_of(text, &["$2"], "@1"), Some((300, "$2".into())));
+        assert_eq!(client_of(text, &["$3"], "@1"), None);
+        // One that already shows it: not the one you type in.
+        let text = "12\t$1\t100\t@1\n13\t$2\t200\t@2\n";
+        assert_eq!(
+            client_of(text, &["$1", "$2"], "@1"),
+            Some((12, "$1".into()))
+        );
+        let text = "100\t$1\t1700000000\n200\t$1\t1700000500\n300\t$2\t1800000000\n";
+        // The same window in two sessions, one of them shown nowhere.
+        assert_eq!(
+            client_of(text, &["$3", "$1"], "@1"),
+            Some((200, "$1".into()))
+        );
     }
 
     #[test]
@@ -467,8 +638,16 @@ mod tests {
             stat(950, 903, "claude"),
         ]);
         assert_eq!(to_terminal(&t, ancestors(&t, 950)), vec![950, 903, 902]);
-        // Another terminal: its whole chain, its window is found by pid.
-        let t = procfs::ProcTable::from_procs(vec![stat(5, 1, "foot"), stat(6, 5, "codex")]);
+        // Another terminal started from a kitty tab: not that tab.
+        let t = procfs::ProcTable::from_procs(vec![
+            stat(3, 1, "kitty"),
+            stat(4, 3, "zsh"),
+            stat(5, 4, "foot"),
+            stat(6, 5, "codex"),
+        ]);
+        assert_eq!(to_terminal(&t, ancestors(&t, 6)), vec![6, 5]);
+        // One not known: its whole chain, its window is found by pid.
+        let t = procfs::ProcTable::from_procs(vec![stat(5, 1, "newterm"), stat(6, 5, "codex")]);
         assert_eq!(to_terminal(&t, ancestors(&t, 6)), vec![6, 5]);
     }
 }

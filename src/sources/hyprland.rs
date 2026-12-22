@@ -268,16 +268,28 @@ pub fn build(clients: &[Client], monitors: &[Monitor], active: &str) -> Snapshot
     }
 }
 
-/// Brings forward the window of the nearest of `pids` (see wm::pick).
-pub async fn focus(dir: &Path, pids: &[u32], caption: Option<&str>) -> Result<()> {
+/// The windows, for wm::pick.
+pub async fn windows(dir: &Path) -> Result<Vec<super::wm::Win>> {
     let clients: Vec<Client> = serde_json::from_slice(&request(dir, "j/clients").await?)?;
-    let Some(address) = super::wm::pick(
-        clients
-            .iter()
-            .map(|c| (c.address.as_str(), c.pid, c.title.as_str())),
-        pids,
-        caption,
-    ) else {
+    let win = |c: Client| super::wm::Win {
+        id: c.address,
+        pid: c.pid,
+        title: c.title,
+        // (It says so only as it happens.)
+        urgent: false,
+        focused: c.focus_history_id == 0,
+    };
+    Ok(clients.into_iter().map(win).collect())
+}
+
+/// Brings forward the window of the nearest of `pids` (see wm::pick).
+pub async fn focus(
+    dir: &Path,
+    pids: &[u32],
+    caption: Option<&str>,
+    before: &[super::wm::Win],
+) -> Result<()> {
+    let Some(address) = super::wm::pick(&windows(dir).await?, before, pids, caption) else {
         bail!("no Hyprland window for the agent");
     };
     if !is_address(&address) {
@@ -457,7 +469,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(matches!(next, Some(Event::Kwin(_))));
-        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        focus(&dir, &[950, 900], Some("claude"), &[]).await.unwrap();
         assert!(
             seen.lock()
                 .unwrap()
@@ -515,7 +527,7 @@ pub(crate) mod tests {
     async fn focus_falls_back_to_the_hyprlang_dispatch_before_0_57() {
         let dir = std::env::temp_dir().join(format!("at-hypr-old-{}", std::process::id()));
         let seen = fake_request_socket(&dir, false).await;
-        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        focus(&dir, &[950, 900], Some("claude"), &[]).await.unwrap();
         let asked = seen.lock().unwrap().clone();
         assert_eq!(
             asked,
@@ -534,7 +546,7 @@ pub(crate) mod tests {
         assert!(!dispatch_ok(b"invalid dispatcher"));
         let dir = std::env::temp_dir().join(format!("at-hypr-empty-{}", std::process::id()));
         let seen = fake_request_socket_with(&dir, true, "").await;
-        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        focus(&dir, &[950, 900], Some("claude"), &[]).await.unwrap();
         // No hyprlang dispatch follows a Lua one that worked.
         assert_eq!(seen.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -544,7 +556,7 @@ pub(crate) mod tests {
     async fn focus_stops_at_the_lua_dispatch_when_it_works() {
         let dir = std::env::temp_dir().join(format!("at-hypr-lua-{}", std::process::id()));
         let seen = fake_request_socket(&dir, true).await;
-        focus(&dir, &[950, 900], Some("claude")).await.unwrap();
+        focus(&dir, &[950, 900], Some("claude"), &[]).await.unwrap();
         assert_eq!(seen.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

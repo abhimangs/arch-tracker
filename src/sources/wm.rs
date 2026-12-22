@@ -229,21 +229,52 @@ pub fn retry_wait(wait: Duration, held_for: Duration) -> Duration {
     }
 }
 
+/// A window, as far as choosing one to bring forward goes.
+#[derive(Debug, Clone, Default)]
+pub struct Win {
+    pub id: String,
+    pub pid: i64,
+    pub title: String,
+    /// It asks for attention.
+    pub urgent: bool,
+    /// It has the keyboard.
+    pub focused: bool,
+}
+
+/// The windows there are, on the desktops where the choice is made here (Sway, niri, Hyprland).
+pub async fn windows(wm: &Wm) -> Vec<Win> {
+    let got = match wm {
+        Wm::Hyprland(dir) => super::hyprland::windows(dir).await,
+        Wm::Sway(sock) => super::sway::windows(sock).await,
+        Wm::Niri(sock) => super::niri::windows(sock).await,
+        _ => return vec![],
+    };
+    got.unwrap_or_default()
+}
+
 /// The window to bring forward for a process: one of the nearest of `pids` (a process, then its
-/// parents) that has a window, titled `caption` if one is. Windows are (id, pid, title).
-pub fn pick<'a>(
-    wins: impl IntoIterator<Item = (&'a str, i64, &'a str)>,
-    pids: &[u32],
-    caption: Option<&str>,
-) -> Option<String> {
-    wins.into_iter()
-        .filter_map(|(id, pid, title)| {
-            let i = pids.iter().position(|p| *p as i64 == pid)?;
-            let off = caption.is_some_and(|c| c != title);
-            Some((i * 2 + off as usize, id))
-        })
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, id)| id.to_string())
+/// parents) that has a window, titled `caption` if one is. Of several, the one whose terminal has
+/// just switched tabs in it (it asks for attention, or has another title, since `before`); else
+/// the one in front.
+pub fn pick(wins: &[Win], before: &[Win], pids: &[u32], caption: Option<&str>) -> Option<String> {
+    let rank = |w: &Win| {
+        let i = pids.iter().position(|p| *p as i64 == w.pid)?;
+        let other = caption.is_some_and(|c| c != w.title);
+        let was = before.iter().find(|b| b.id == w.id);
+        let call = match was {
+            Some(b) if w.urgent && !b.urgent => 0,
+            Some(b) if w.title != b.title => 1,
+            // Asking since before: a session that wants you, already in its window's front tab.
+            Some(_) if w.urgent => 2,
+            _ if w.focused => 3,
+            _ => 4,
+        };
+        Some((i, other, call))
+    };
+    (wins.iter())
+        .filter_map(|w| Some((rank(w)?, w)))
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, w)| w.id.clone())
 }
 
 #[cfg(test)]
@@ -353,13 +384,39 @@ mod tests {
 
     #[test]
     fn the_nearest_process_with_a_window_wins_and_the_title_breaks_ties() {
-        let wins = [("a", 900, "zsh"), ("b", 900, "claude"), ("c", 1, "desktop")];
-        assert_eq!(
-            pick(wins, &[950, 901, 900], Some("claude")).as_deref(),
-            Some("b")
-        );
-        assert_eq!(pick(wins, &[950, 901, 900], None).as_deref(), Some("a"));
-        assert_eq!(pick(wins, &[42], None), None);
+        let win = |id: &str, pid, title: &str| Win {
+            id: id.into(),
+            pid,
+            title: title.into(),
+            ..Win::default()
+        };
+        let mut wins = vec![
+            win("a", 900, "zsh"),
+            win("b", 900, "claude"),
+            win("c", 1, "desktop"),
+        ];
+        let chain = [950, 901, 900];
+        let best = |wins: &[Win], before: &[Win], caption| pick(wins, before, &chain, caption);
+        assert_eq!(best(&wins, &[], Some("claude")).as_deref(), Some("b"));
+        assert_eq!(best(&wins, &[], None).as_deref(), Some("a"));
+        assert_eq!(pick(&wins, &[], &[42], None), None);
+        // Nothing changed: the one that asked before (a bell), else the one in front.
+        wins[1].focused = true;
+        let before = wins.clone();
+        assert_eq!(best(&wins, &before, None).as_deref(), Some("b"));
+        wins[0].urgent = true;
+        let before = wins.clone();
+        assert_eq!(best(&wins, &before, None).as_deref(), Some("a"));
+        // Its terminal switched tabs in the one behind: it asks, or says so in its title.
+        wins[0].urgent = false;
+        wins[1].urgent = true;
+        wins[1].focused = false;
+        wins[0].focused = true;
+        let before = vec![wins[0].clone(), win("b", 900, "claude"), wins[2].clone()];
+        assert_eq!(best(&wins, &before, None).as_deref(), Some("b"));
+        wins[1].urgent = false;
+        wins[1].title = "codex".into();
+        assert_eq!(best(&wins, &before, None).as_deref(), Some("b"));
     }
 
     #[test]

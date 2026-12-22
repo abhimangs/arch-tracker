@@ -31,6 +31,7 @@ pub struct Window {
     pub pid: Option<i64>,
     pub workspace_id: Option<u64>,
     pub is_focused: bool,
+    pub is_urgent: bool,
     pub is_floating: bool,
     pub layout: Layout,
     pub focus_timestamp: Option<Stamp>,
@@ -331,27 +332,30 @@ async fn send(sock: &Path, state: &State, tx: &UnboundedSender<Event>) -> Result
     Ok(())
 }
 
-/// Brings forward the window of the nearest of `pids` (see wm::pick).
-pub async fn focus(sock: &Path, pids: &[u32], caption: Option<&str>) -> Result<()> {
+/// The windows, for wm::pick.
+pub async fn windows(sock: &Path) -> Result<Vec<super::wm::Win>> {
     let reply = request(sock, &json!("Windows")).await?;
     let windows: Vec<Window> =
         serde_json::from_value(reply.get("Windows").cloned().unwrap_or_default())
             .context("reading niri's windows")?;
-    let rows: Vec<(String, i64, String)> = windows
-        .iter()
-        .map(|w| {
-            (
-                w.id.to_string(),
-                w.pid.unwrap_or(0),
-                w.title.clone().unwrap_or_default(),
-            )
-        })
-        .collect();
-    let Some(id) = super::wm::pick(
-        rows.iter().map(|(i, p, t)| (i.as_str(), *p, t.as_str())),
-        pids,
-        caption,
-    ) else {
+    let win = |w: Window| super::wm::Win {
+        id: w.id.to_string(),
+        pid: w.pid.unwrap_or(0),
+        title: w.title.unwrap_or_default(),
+        urgent: w.is_urgent,
+        focused: w.is_focused,
+    };
+    Ok(windows.into_iter().map(win).collect())
+}
+
+/// Brings forward the window of the nearest of `pids` (see wm::pick).
+pub async fn focus(
+    sock: &Path,
+    pids: &[u32],
+    caption: Option<&str>,
+    before: &[super::wm::Win],
+) -> Result<()> {
+    let Some(id) = super::wm::pick(&windows(sock).await?, before, pids, caption) else {
         bail!("no niri window for the agent");
     };
     let id: u64 = id.parse().context("niri's window id")?;
@@ -613,7 +617,9 @@ mod tests {
         assert_eq!(s.windows.len(), 6);
         assert_eq!(s.screens.len(), 2);
         // The focus request goes to the terminal, nearest first, and is answered.
-        focus(&sock, &[300, 302], Some("claude")).await.unwrap();
+        focus(&sock, &[300, 302], Some("claude"), &[])
+            .await
+            .unwrap();
         let want = json!({"Action": {"FocusWindow": {"id": 10}}}).to_string();
         assert!(seen.lock().unwrap().contains(&want));
         // A request with an error is reported.
@@ -662,7 +668,7 @@ mod tests {
                     .await;
             }
         });
-        assert!(focus(&sock, &[4242], None).await.is_err());
+        assert!(focus(&sock, &[4242], None, &[]).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

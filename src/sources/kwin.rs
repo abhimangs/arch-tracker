@@ -339,17 +339,41 @@ const ACTIVATE_NAME: &str = "arch-tracker-activate";
 pub async fn activate(conn: &Connection, pids: &[u32], caption: Option<&str>) -> Result<()> {
     let path = util::runtime_dir().join("kwin-activate.js");
     std::fs::write(&path, activate_script(pids, caption))?;
-    let ran = run_activate(conn, &path.to_string_lossy()).await;
+    let ran = run_once(conn, &path.to_string_lossy(), 400).await;
     // It holds the window's title: not left on disk.
     let _ = std::fs::remove_file(&path);
     ran
 }
 
-async fn run_activate(conn: &Connection, path: &str) -> Result<()> {
+/// Forgets which windows of these processes asked for attention before, where one has several:
+/// the one that asks next is the one its terminal means.
+pub async fn calm(conn: &Connection, pids: &[u32]) {
+    let path = util::runtime_dir().join("kwin-calm.js");
+    let pids = serde_json::to_string(pids).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        "(function () {{
+    var pids = {pids};
+    var own = workspace.windowList().filter(function (w) {{
+        return w.normalWindow && pids.indexOf(w.pid) >= 0;
+    }});
+    if (own.length > 1) own.forEach(function (w) {{ w.demandsAttention = false; }});
+}})();
+"
+    );
+    if std::fs::write(&path, script).is_ok() {
+        let ran = run_once(conn, &path.to_string_lossy(), 40).await;
+        if let Err(e) = ran {
+            tracing::debug!("kwin script: {e:#}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+async fn run_once(conn: &Connection, path: &str, ms: u64) -> Result<()> {
     let _ = scripting(conn, "unloadScript", &(ACTIVATE_NAME,)).await;
     scripting(conn, "loadScript", &(path, ACTIVATE_NAME)).await?;
     scripting(conn, "start", &()).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     let _ = scripting(conn, "unloadScript", &(ACTIVATE_NAME,)).await;
     Ok(())
 }
@@ -367,7 +391,9 @@ fn activate_script(pids: &[u32], caption: Option<&str>) -> String {
         if (i < 0 || !w.normalWindow) return;
         // A window that just asked for focus (its terminal switched to the tab) comes first. The
         // one in front has no need to ask: of windows that are otherwise alike, it is the one.
-        var r = (w.demandsAttention ? 0 : 1000) + i * 2 + (caption !== null && w.caption !== caption ? 1 : 0)
+        // (KWin tells windows of one title apart by a number: \"title <2>\".)
+        var title = w.caption.replace(/ <\\d+>$/, '');
+        var r = (w.demandsAttention ? 0 : 1000) + i * 2 + (caption !== null && w.caption !== caption && title !== caption ? 1 : 0)
             + (w === workspace.activeWindow ? 0 : 0.5);
         if (r < rank) {{ best = w; rank = r; }}
     }});

@@ -254,26 +254,29 @@ pub fn build(tree: &Value) -> Snapshot {
     }
 }
 
-/// Brings forward the window of the nearest of `pids` (see wm::pick).
-pub async fn focus(sock: &Path, pids: &[u32], caption: Option<&str>) -> Result<()> {
+/// The windows, for wm::pick.
+pub async fn windows(sock: &Path) -> Result<Vec<super::wm::Win>> {
     let tree = call(sock, GET_TREE, "").await?;
     let mut found = vec![];
     walk(&tree, "", false, &mut found);
-    let wins: Vec<(String, i64, String)> = found
-        .iter()
-        .map(|f| {
-            (
-                f.node["id"].as_i64().unwrap_or(0).to_string(),
-                f.node["pid"].as_i64().unwrap_or(0),
-                f.node["name"].as_str().unwrap_or("").to_string(),
-            )
-        })
-        .collect();
-    let Some(id) = super::wm::pick(
-        wins.iter().map(|(i, p, t)| (i.as_str(), *p, t.as_str())),
-        pids,
-        caption,
-    ) else {
+    let win = |f: &Found| super::wm::Win {
+        id: f.node["id"].as_i64().unwrap_or(0).to_string(),
+        pid: f.node["pid"].as_i64().unwrap_or(0),
+        title: f.node["name"].as_str().unwrap_or("").to_string(),
+        urgent: f.node["urgent"] == true,
+        focused: f.node["focused"] == true,
+    };
+    Ok(found.iter().map(win).collect())
+}
+
+/// Brings forward the window of the nearest of `pids` (see wm::pick).
+pub async fn focus(
+    sock: &Path,
+    pids: &[u32],
+    caption: Option<&str>,
+    before: &[super::wm::Win],
+) -> Result<()> {
+    let Some(id) = super::wm::pick(&windows(sock).await?, before, pids, caption) else {
         bail!("no sway window for the agent");
     };
     let r = call(sock, RUN_COMMAND, &format!("[con_id={id}] focus")).await?;
@@ -391,7 +394,9 @@ mod tests {
             };
             assert_eq!(s.active.as_deref(), Some("5"));
         }
-        focus(&sock, &[351, 300], Some("claude")).await.unwrap();
+        focus(&sock, &[351, 300], Some("claude"), &[])
+            .await
+            .unwrap();
         assert_eq!(*commands.lock().unwrap(), ["[con_id=5] focus"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
