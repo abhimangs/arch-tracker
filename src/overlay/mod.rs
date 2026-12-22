@@ -77,7 +77,7 @@ const BUDGET: f64 = 0.0012;
 /// What it keeps while the rest is busy (a report being made, say), so Clawd never stops.
 const BUDGET_LEAST: f64 = 0.0004;
 /// What went over the budget is saved again over this long.
-const OWED_OVER: Duration = Duration::from_secs(40);
+const OWED_OVER: Duration = Duration::from_secs(20);
 /// How far back the rest's use is averaged (its work comes in bursts).
 const OTHERS_OVER: Duration = Duration::from_secs(30);
 /// The slowest a picture's animation runs (or the frame rate in the settings, if that is lower).
