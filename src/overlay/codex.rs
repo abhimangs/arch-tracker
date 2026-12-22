@@ -38,6 +38,9 @@ pub enum Status {
     Approval,
     /// Waiting for your answer to a question.
     Answer,
+    /// Its turn ended with a question to you (the ChatGPT app's cards): the server calls it idle,
+    /// its log says so.
+    Asked,
     /// Stopped on an error.
     Error,
 }
@@ -64,6 +67,21 @@ pub struct Thread {
     pub name: String,
     /// When it last changed (ms).
     pub recent: i64,
+    /// Idle when first heard of (or after the server came back): how its last turn ended is not
+    /// known, only its log tells.
+    pub fresh: bool,
+    /// Its log, whose end says whether a turn ended with a question.
+    pub log: PathBuf,
+}
+
+/// What a conversation does now that was doing `was`, by the server's word `st`: a turn that has
+/// just ended may have ended with a question, and that stays until the next one.
+fn ended_asking(was: Status, st: Status, asked: impl FnOnce() -> bool) -> Status {
+    match (was, st) {
+        (Status::Asked, Status::Idle) => Status::Asked,
+        (w, Status::Idle) if w.at_work() && asked() => Status::Asked,
+        _ => st,
+    }
 }
 
 enum Conn {
@@ -641,7 +659,11 @@ impl Server {
                 match (status_of(&p["status"]), self.threads.get_mut(id)) {
                     (Some(st), Some(t)) => {
                         let was = t.status;
+                        let st = ended_asking(was, st, || {
+                            t.parent.is_none() && super::codex_log::asked(&t.log)
+                        });
                         t.status = st;
+                        t.fresh &= st == Status::Idle;
                         t.recent = super::now_ms();
                         if st.at_work() && !was.at_work() {
                             self.events.push(Event::Began(id.to_string(), t.recent));
@@ -724,12 +746,21 @@ impl Server {
         let Some(status) = status_of(&t["status"]) else {
             return self.threads.remove(id).is_some();
         };
+        let old = self.threads.get(id);
+        let parent = t["parentThreadId"].as_str().map(String::from);
+        let log = match t["path"].as_str() {
+            Some(p) => PathBuf::from(p),
+            None => old.map(|o| o.log.clone()).unwrap_or_default(),
+        };
+        let status = ended_asking(old.map_or(status, |o| o.status), status, || {
+            parent.is_none() && super::codex_log::asked(&log)
+        });
         let new = Thread {
             cwd: t["cwd"].as_str().unwrap_or("").to_string(),
             app: from_app(t["originator"].as_str().unwrap_or("")),
             status,
-            limit: self.threads.get(id).and_then(|o| o.limit),
-            parent: t["parentThreadId"].as_str().map(String::from),
+            limit: old.and_then(|o| o.limit),
+            parent,
             name: ["agentNickname", "agentRole"]
                 .iter()
                 .find_map(|k| t[*k].as_str())
@@ -738,6 +769,8 @@ impl Server {
             recent: ms(&t["recencyAt"])
                 .or_else(|| ms(&t["updatedAt"]))
                 .unwrap_or(0),
+            fresh: old.map_or(status == Status::Idle, |o| o.fresh),
+            log,
         };
         if self.threads.get(id) == Some(&new) {
             return false;
@@ -775,6 +808,18 @@ mod tests {
 
     fn server() -> Server {
         Server::at(PathBuf::from("/nonexistent"))
+    }
+
+    #[test]
+    fn a_question_at_a_turns_end_stays_until_the_next_turn() {
+        use Status::*;
+        assert_eq!(ended_asking(Working, Idle, || true), Asked);
+        assert_eq!(ended_asking(Working, Idle, || false), Idle);
+        assert_eq!(ended_asking(Asked, Idle, || false), Asked);
+        assert_eq!(ended_asking(Asked, Working, || true), Working);
+        // One idle since before anyone looked: nothing to tell of.
+        assert_eq!(ended_asking(Idle, Idle, || true), Idle);
+        assert_eq!(ended_asking(Working, Error, || true), Error);
     }
 
     #[test]

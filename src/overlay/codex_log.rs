@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 const TAIL: u64 = 1 << 20;
 /// A log is read this much at a time.
 const CHUNK: usize = 256 << 10;
+/// How much of a log's end is read to see whether its last turn asked you something.
+const ASKED_TAIL: u64 = 128 << 10;
 /// A command that may wait for your approval is looked at this long after it was asked for, then
 /// this often (the log says nothing until it has run).
 const ASK_FIRST: Duration = Duration::from_millis(700);
@@ -62,6 +64,11 @@ struct Told {
     /// Codex never asks for approval in this turn.
     never_asks: bool,
     call: Option<Call>,
+    /// It asked you something in this turn without waiting for the answer there: the ChatGPT app
+    /// shows the question once the turn is over.
+    asked: bool,
+    /// It began to sleep until the answer comes: it waits for that, also between two sleeps.
+    slept: bool,
     /// The conversation that sent it out, for a subagent's.
     parent: Option<String>,
     nickname: String,
@@ -69,6 +76,43 @@ struct Told {
 
 fn has(line: &[u8], needle: &str) -> bool {
     line.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Whether an answer holds a question the ChatGPT app shows as a card, at the start of a line of
+/// it (one that only speaks of such cards doesn't count).
+fn has_card(line: &[u8]) -> bool {
+    has(line, "\":::question_for_user{") || has(line, "\\n:::question_for_user{")
+}
+
+/// Whether a conversation's last turn asked you something it didn't wait for, from the end of its
+/// log.
+pub fn asked(log: &Path) -> bool {
+    let Ok(mut f) = crate::sources::claude::open_read_only(log) else {
+        return false;
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut end = vec![];
+    for tail in [ASKED_TAIL, TAIL] {
+        end.clear();
+        if f.seek(SeekFrom::Start(len.saturating_sub(tail))).is_err()
+            || (&mut f).take(tail).read_to_end(&mut end).is_err()
+        {
+            return false;
+        }
+        // Rarely a turn wrote more than that (pictures, long outputs): further back, once.
+        if len <= tail || has(&end, "\"type\":\"task_started\"") {
+            break;
+        }
+    }
+    let mut told = Told {
+        named: true,
+        ..Default::default()
+    };
+    // (What is left of a line cut in two has no kind, and counts for nothing.)
+    for l in end.split(|b| *b == b'\n') {
+        told.line(l, 0);
+    }
+    told.asked
 }
 
 /// The string after `"key":"` in a line.
@@ -104,6 +148,8 @@ impl Told {
                 self.turns = true;
                 self.failed = false;
                 self.limited = false;
+                self.asked = false;
+                self.slept = false;
                 self.call = None;
             } else if has(head, "\"type\":\"task_complete\"")
                 || has(head, "\"type\":\"turn_complete\"")
@@ -112,6 +158,9 @@ impl Told {
                 self.working = false;
                 self.turns = true;
                 self.call = None;
+                self.asked |= has_card(line);
+                // Stopped by you: nothing is asked any more.
+                self.asked &= !has(head, "\"type\":\"turn_aborted\"");
             } else if has(head, "\"type\":\"error\"") {
                 self.failed = true;
                 self.limited = has(line, "usage_limit");
@@ -128,7 +177,18 @@ impl Told {
                 {
                     self.call = None;
                 }
+            } else if has(head, "\"role\":\"assistant\"") {
+                self.asked |= has_card(line);
+            } else if has(head, "\"role\":\"user\"") {
+                // Your answer, or something else you say instead.
+                self.asked = false;
+                self.slept = false;
             } else if has(head, "_call\"") {
+                self.asked |= has(line, "\"name\":\"request_user_input_async\"")
+                    || has(line, "tools.request_user_input_async(")
+                    || has(line, "tools.message_user__request_user_input_async(");
+                // (Anything else it does then: it went on without your answer.)
+                self.slept = self.asked && has(line, "\"name\":\"sleep\"");
                 self.call = Some(Call {
                     id: field(line, "call_id").unwrap_or_default(),
                     at: now,
@@ -136,7 +196,8 @@ impl Told {
                         || has(line, "apply_patch") && !has(line, "exec_command"),
                     begs: has(line, "request_permissions"),
                     asks: has(line, "\"name\":\"request_user_input\"")
-                        || has(line, "tools.request_user_input("),
+                        || has(line, "tools.request_user_input(")
+                        || has(line, "tools.message_user__request_user_input("),
                 });
             }
         } else if has(head, "\"type\":\"turn_context\"") {
@@ -514,6 +575,11 @@ impl Logs {
         Some(asks.unwrap_or(status))
     }
 
+    /// The conversation on screen in a session that runs itself.
+    pub fn talk(&self, pid: u32) -> Option<String> {
+        self.own.get(&pid)?.main().map(|l| l.id.clone())
+    }
+
     /// When the usage limit a session's turn stopped on resets (Some(None): not known).
     pub fn limit(&self, pid: u32) -> Option<Option<i64>> {
         self.own.get(&pid)?.main()?.limit()
@@ -536,6 +602,8 @@ impl Logs {
                     parent: l.told.parent.clone(),
                     name: l.told.nickname.clone(),
                     recent: l.grew,
+                    fresh: false,
+                    log: l.path.clone().unwrap_or_default(),
                 };
                 (l.id.clone(), t)
             })
@@ -582,8 +650,11 @@ impl Log {
     fn status(&self) -> Status {
         match &self.told {
             t if !t.working && t.failed => Status::Error,
+            t if !t.working && t.asked => Status::Asked,
             t if !t.working => Status::Idle,
             t if t.call.as_ref().is_some_and(|c| c.asks) => Status::Answer,
+            // It asked, and sleeps until the answer comes.
+            t if t.asked && t.slept => Status::Answer,
             t if self.waits || t.call.as_ref().is_some_and(|c| c.begs) => Status::Approval,
             _ => Status::Working,
         }
@@ -757,6 +828,56 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_ends_with_a_question_says_so() {
+        let dir = std::env::temp_dir().join(format!("at-asked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rollout-x.jsonl");
+        let says = |t: &str| item("message", &format!(r#","role":"assistant","text":"{t}""#));
+        let card = r":::question_for_user{}\n\n### Red or blue?";
+        let call = item("function_call", r#","name":"request_user_input_async""#);
+        let (start, end) = (ev("task_started"), ev("task_complete"));
+        let ends = |lines: &[&str]| {
+            std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+            asked(&log)
+        };
+        assert!(ends(&[&start, &says(card), &end]));
+        assert!(ends(&[
+            &start,
+            &says(&format!("One thing:\\n{card}")),
+            &end
+        ]));
+        assert!(ends(&[&start, &call, &says("Question sent."), &end]));
+        assert!(!ends(&[&start, &says("done"), &end]));
+        assert!(!ends(&[
+            &start,
+            &says("the :::question_for_user{} mark"),
+            &end
+        ]));
+        // Yours, or a tool's output, that holds one: not asked by Codex.
+        let yours = item("message", &format!(r#","role":"user","text":"{card}""#));
+        assert!(!ends(&[&start, &yours, &end]));
+        // Answered while it went on.
+        assert!(!ends(&[&start, &call, &yours, &says("Cat."), &end]));
+        // The next turn is about something else; one you stopped asks nothing.
+        assert!(!ends(&[&start, &says(card), &end, &start, &end]));
+        assert!(!ends(&[&start, &call, &ev("turn_aborted")]));
+        // Much written since it asked; and one that only looks for the word in some code.
+        let long = item(
+            "function_call_output",
+            &format!(r#","output":"{}""#, "x".repeat(300 << 10)),
+        );
+        assert!(ends(&[&start, &call, &long, &end]));
+        assert!(!ends(&[&start, &call, &end, &start, &long, &end]));
+        let greps = item(
+            "custom_tool_call",
+            r#","input":"rg request_user_input_async(""#,
+        );
+        assert!(!ends(&[&start, &greps, &end]));
+        assert!(!asked(&dir.join("none.jsonl")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_log_says_whose_it_is_and_when_a_used_up_plan_resets() {
         let mut t = Told::default();
         t.line(
@@ -873,6 +994,27 @@ mod tests {
         logs.events(7);
         assert_eq!(logs.status(me), Some(Status::Working));
         assert!(logs.own[&me].logs.iter().all(|l| l.rest.capacity() == 0));
+        // It asks without waiting there, then sleeps until the answer comes; it ends without one.
+        let call = |name: &str| item("function_call", &format!(r#","name":"{name}""#));
+        let mut then = |l: String| {
+            more(&log, l);
+            logs.events(8);
+            logs.status(me).unwrap()
+        };
+        assert_eq!(then(call("sleep")), Status::Working);
+        assert_eq!(then(call("request_user_input_async")), Status::Working);
+        assert_eq!(then(call("sleep")), Status::Answer);
+        // (Between two sleeps too: one wait, told of once.)
+        let woke = item("function_call_output", r#","output":"""#);
+        assert_eq!(then(woke), Status::Answer);
+        assert_eq!(then(call("exec_command")), Status::Working, "it went on");
+        assert_eq!(then(ev("task_complete")), Status::Asked);
+        assert_eq!(then(ev("task_started")), Status::Working);
+        then(call("request_user_input_async"));
+        assert_eq!(then(call("sleep")), Status::Answer);
+        let yours = item("message", r#","role":"user","text":"Cat""#);
+        assert_eq!(then(yours), Status::Working);
+        assert_eq!(then(ev("task_complete")), Status::Idle);
         logs.forget(me);
         assert_eq!(logs.status(me), None);
         let _ = std::fs::remove_dir_all(&home);

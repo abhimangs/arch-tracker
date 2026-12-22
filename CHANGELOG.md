@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   longer make the tracker look at every window again: a quarter of the CPU while Codex waits in front.
 - Claude Code's agents view: a session opened inside it is found in the tab, pane or window that shows
   it (kitty, Ghostty, tmux), counts as seen there, and sends no notice while you look at it.
+- Codex's questions that don't hold its turn up (the cards in the ChatGPT app, and the same in a terminal):
+  the session shows "needs your answer" instead of done, until you answer or have seen it.
 - A double click opens a detached session once, and with several tmux clients the right terminal
   comes forward. Claude Code's spare background processes are not listed as sessions.
 - One Clawd per session shows as many as the screen has room for, the last with how many more.

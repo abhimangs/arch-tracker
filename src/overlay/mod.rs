@@ -1487,7 +1487,7 @@ impl Runtime {
                 let due = Instant::now() + SEEN_DONE;
                 for s in self.table.sessions.values() {
                     let came = if s.codex { chatgpt_came } else { claude_came };
-                    if s.desktop && came && s.state == State::Done {
+                    if s.desktop && came && s.over() {
                         self.seen_at.insert(s.pid, due);
                     }
                 }
@@ -1505,7 +1505,7 @@ impl Runtime {
                         .table
                         .sessions
                         .values()
-                        .filter(|s| s.state == State::Done && self.in_front(s))
+                        .filter(|s| s.over() && self.in_front(s))
                         .map(|s| s.pid)
                         .collect();
                     for pid in front {
@@ -1767,7 +1767,7 @@ impl Runtime {
         // keyboard) shows as long as one that finishes in front of you, then sleeps if you are
         // still there. Not at once: coming back is when you look.
         if let Some(p) = pid
-            && (self.table.sessions.get(&p)).is_some_and(|s| s.state == State::Done)
+            && (self.table.sessions.get(&p)).is_some_and(|s| s.over())
         {
             self.seen_at.insert(p, Instant::now() + SEEN_DONE);
         }
@@ -1777,7 +1777,7 @@ impl Runtime {
     /// sleep (see check_seen).
     fn finished(&mut self, pid: u32) {
         if let Some(s) = self.table.sessions.get(&pid)
-            && s.state == State::Done
+            && s.over()
             && self.in_front(s)
         {
             self.seen_at.insert(pid, Instant::now() + SEEN_DONE);
@@ -1991,10 +1991,34 @@ impl Runtime {
             .flat_map(|p| self.logs.threads(*p))
             .filter(|(_, t)| t.app || t.parent.is_some())
             .collect();
+        self.still_asked();
         for (pid, busy) in procs {
             self.codex_proc(pid, busy, now);
         }
         self.sync_codex_loose(now);
+    }
+
+    /// Conversations the server names for the first time (or again, after it was away) as idle: the
+    /// log of one that was last seen at work, or with a question open, tells whether it still
+    /// asks. The others' logs aren't read.
+    fn still_asked(&mut self) {
+        use State::{Done, Waiting, Working};
+        for (id, t) in self.codex.threads.iter_mut().filter(|(_, t)| t.fresh) {
+            let key = self.pairs.holder(id).unwrap_or_else(|| app_key(id));
+            let shown = self.table.sessions.get(&key).map(|s| s.state);
+            let was = self.was.get(&(key, id.clone())).map(|w| w.state);
+            let open = matches!(shown, Some(Working | Waiting))
+                || matches!(shown, None | Some(State::Idle))
+                    && matches!(was, Some(Working | Waiting | Done));
+            if !open {
+                // (Its terminal may not be known yet: looked at again then.)
+                continue;
+            }
+            t.fresh = false;
+            if t.status == codex::Status::Idle && t.parent.is_none() && codex_log::asked(&t.log) {
+                t.status = codex::Status::Asked;
+            }
+        }
     }
 
     /// Looks into Codex's terminals the server says nothing of: they may run their conversation
@@ -2106,6 +2130,18 @@ impl Runtime {
         if a.created {
             self.track(pid);
         }
+        if let Some(talk) = id.clone().or_else(|| self.logs.talk(pid)) {
+            if let Some(s) = self.table.sessions.get_mut(&pid) {
+                s.session_id = talk.clone();
+            }
+            // The first look at it after a restart.
+            if let Some(was) = self.was.remove(&(pid, talk))
+                && let Some(st) = status.filter(|s| !s.at_work())
+                && matches!(was.state, State::Done | State::Working | State::Waiting)
+            {
+                self.codex_was(pid, &cwd, st, &was, now);
+            }
+        }
         self.dirty |= a.changed;
         let limit = thread
             .and_then(|t| t.limit)
@@ -2181,7 +2217,7 @@ impl Runtime {
                 s.session_id = id.clone();
             }
             if let Some(was) = &was {
-                self.dirty |= self.table.resume(key, was);
+                self.codex_was(key, &t.cwd, status, was, now);
             }
             if a.created {
                 self.ended.remove(&key);
@@ -2211,6 +2247,28 @@ impl Runtime {
             {
                 self.end(key);
             }
+        }
+    }
+
+    /// A Codex session as it was before a restart: finished unseen, or with its question still open.
+    fn codex_was(
+        &mut self,
+        key: u32,
+        cwd: &str,
+        status: codex::Status,
+        was: &Remembered,
+        now: i64,
+    ) {
+        if !self.table.resume(key, was) {
+            return;
+        }
+        self.dirty = true;
+        self.table.codex(key, cwd, Some(status), false, now);
+        if was.state != State::Working
+            && let Some(s) = self.table.sessions.get_mut(&key)
+        {
+            // Since then, and told of already.
+            s.since = was.since;
         }
     }
 
@@ -3636,6 +3694,84 @@ mod tests {
         assert_eq!(rt.table.sessions[&p].state, State::Idle);
         let _ = kid.kill();
         let _ = kid.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_question_left_open_outlives_the_servers_and_our_own_restart() {
+        let dir = std::env::temp_dir().join(format!("at-open-q-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rollout-x.jsonl");
+        let line = |kind: &str, what: &str| {
+            format!(r#"{{"timestamp":"t","type":"{kind}","payload":{{"type":{what}}}}}"#) + "\n"
+        };
+        let asks = line("event_msg", r#""task_started""#)
+            + &line(
+                "response_item",
+                r#""function_call","name":"request_user_input_async""#,
+            )
+            + &line("event_msg", r#""task_complete""#);
+        std::fs::write(&log, asks).unwrap();
+        let settings = Settings::from_config(&crate::config::Config::default().overlay);
+        let runtime = || {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            Runtime::new(settings.clone(), tx)
+        };
+        // As the server first tells of it: idle.
+        let told = |status, fresh| codex::Thread {
+            cwd: "/p/demo".into(),
+            status,
+            fresh,
+            log: log.clone(),
+            ..Default::default()
+        };
+        let key = app_key("q");
+        let sync = |rt: &mut Runtime, t: codex::Thread, now| {
+            rt.codex.threads.insert("q".into(), t);
+            rt.still_asked();
+            rt.sync_codex_loose(now);
+        };
+        let st = |rt: &Runtime| rt.table.sessions.get(&key).map(|s| (s.state, s.since));
+        let mut rt = runtime();
+        sync(&mut rt, told(codex::Status::Working, false), 10);
+        sync(&mut rt, told(codex::Status::Asked, false), 20);
+        assert_eq!(st(&rt), Some((State::Waiting, 20)));
+        // The server restarts: the same question, as old as it was.
+        sync(&mut rt, told(codex::Status::Idle, true), 30);
+        assert_eq!(st(&rt), Some((State::Waiting, 20)));
+        // We do.
+        let mut was = rt.table.remembered();
+        let was = was.remove(was.iter().position(|w| w.pid == key).unwrap());
+        let mut rt = runtime();
+        rt.was.insert((key, "q".into()), was);
+        sync(&mut rt, told(codex::Status::Idle, true), 40);
+        assert_eq!(st(&rt), Some((State::Waiting, 20)));
+        // The same in a terminal, whose conversation is known only a moment later.
+        let mut rt = runtime();
+        let me = std::process::id();
+        rt.was.insert(
+            (me, "q".into()),
+            Remembered {
+                pid: me,
+                session: "q".into(),
+                state: State::Waiting,
+                since: 20,
+                status_at: 0,
+            },
+        );
+        rt.codex
+            .threads
+            .insert("q".into(), told(codex::Status::Idle, true));
+        rt.still_asked();
+        rt.pairs.give(me, "q");
+        rt.still_asked();
+        rt.codex_proc(me, false, 40);
+        let s = &rt.table.sessions[&me];
+        assert_eq!((s.state, s.since), (State::Waiting, 20));
+        // One nobody saw at work isn't told of, whatever its log says.
+        let mut rt = runtime();
+        sync(&mut rt, told(codex::Status::Idle, true), 50);
+        assert_eq!(st(&rt), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

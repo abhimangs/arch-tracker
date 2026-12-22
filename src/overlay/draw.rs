@@ -2377,7 +2377,12 @@ impl Art {
                 c.project.clone()
             };
             // What it does is never cut for a long name.
-            let doing_w = f.width(&format!("  {doing}"), px);
+            let mut doing_w = f.width(&format!("  {doing}"), px);
+            let room = max - f.width(&name, px).min(max * 0.3);
+            if doing_w > room && c.state == State::Waiting {
+                doing = doing.replace("needs your ", "needs ");
+                doing_w = f.width(&format!("  {doing}"), px);
+            }
             let name = f.fit(&name, px, (max - doing_w).max(max * 0.3));
             let nw = f.width(&name, px);
             f.draw(pm, &name, s(tx), base, px, [236, 236, 236, 255]);

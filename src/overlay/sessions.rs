@@ -129,6 +129,10 @@ pub struct Session {
     pub job: String,
     /// Its last turn stopped on an error (Codex says so).
     pub failed: bool,
+    /// Its last turn ended with a question (Codex): it waits for your answer until you have seen
+    /// it, for nothing tells that a question was skipped.
+    #[serde(skip)]
+    asked: bool,
     /// Claude Code's id for the conversation (a new one after /clear).
     #[serde(skip)]
     pub session_id: String,
@@ -168,11 +172,17 @@ impl Session {
             view: None,
             job: String::new(),
             failed: false,
+            asked: false,
             session_id: String::new(),
             status_at: None,
             resumable: None,
             limit_until: None,
         }
+    }
+
+    /// Its turn is over, and you may not have seen that yet: done, or it ended with a question.
+    pub fn over(&self) -> bool {
+        self.state == State::Done || self.state == State::Waiting && self.asked
     }
 
     fn set(&mut self, state: State, need: Option<Need>, now: i64) -> bool {
@@ -409,7 +419,7 @@ impl Table {
             Some(S::Working) => (Some(State::Working), None),
             Some(S::Approval) => (Some(State::Waiting), Some(Need::Permission)),
             Some(S::Answer) => (Some(State::Waiting), Some(Need::Answer)),
-            Some(S::Idle | S::Error) => (None, None),
+            Some(S::Idle | S::Error | S::Asked) => (None, None),
             None if busy => (Some(State::Working), None),
             None => (None, None),
         };
@@ -420,11 +430,26 @@ impl Table {
                     s.turn_since = Some(now);
                 }
                 s.failed = false;
+                s.asked = false;
                 s.set(st, need, now)
+            }
+            // Its turn ended, with a question: until you have seen that.
+            None if s.asked && status == Some(S::Asked) => false,
+            None if status == Some(S::Asked)
+                && matches!(s.state, State::Working | State::Waiting | State::Done) =>
+            {
+                s.failed = false;
+                s.asked = true;
+                if s.need != Some(Need::Answer) {
+                    s.state = State::Working; // (a new wait, not the one for a permission)
+                    s.set(State::Waiting, Some(Need::Answer), now);
+                }
+                true
             }
             // Its turn ended: done until looked at (an error said so).
             None if matches!(s.state, State::Working | State::Waiting) => {
                 s.failed = failed;
+                s.asked = false;
                 s.set(State::Done, None, now)
             }
             None => false,
@@ -440,7 +465,7 @@ impl Table {
     /// You are looking at this session (its tab is in front): a finished turn has been seen.
     pub fn looking_at(&mut self, pid: u32, now: i64) -> bool {
         match self.sessions.get_mut(&pid) {
-            Some(s) if s.state == State::Done => s.set(State::Idle, None, now),
+            Some(s) if s.over() => s.set(State::Idle, None, now),
             _ => false,
         }
     }
@@ -938,6 +963,24 @@ mod tests {
         t.codex(40, "/p/site", Some(C::Error), false, 8);
         assert_eq!(st(&t), (State::Done, None));
         assert!(t.sessions[&40].failed && t.sessions[&40].codex);
+        // One that ends with a question waits for your answer, until you have seen it.
+        t.codex(40, "/p/site", Some(C::Working), false, 9);
+        assert!(!t.sessions[&40].over());
+        t.codex(40, "/p/site", Some(C::Asked), false, 10);
+        assert_eq!(st(&t), (State::Waiting, Some(Need::Answer)));
+        assert!(t.sessions[&40].over());
+        assert!(!t.codex(40, "/p/site", Some(C::Asked), false, 11).changed);
+        assert!(t.looking_at(40, 12));
+        assert!(!t.codex(40, "/p/site", Some(C::Asked), false, 13).changed);
+        assert_eq!(st(&t), (State::Idle, None));
+        // An approval is no such question: looking at it doesn't answer it.
+        t.codex(40, "/p/site", Some(C::Approval), false, 14);
+        assert!(!t.looking_at(40, 15));
+        // The next turn, answered: done as ever.
+        t.codex(40, "/p/site", Some(C::Asked), false, 16);
+        t.codex(40, "/p/site", Some(C::Working), false, 17);
+        t.codex(40, "/p/site", Some(C::Idle), false, 18);
+        assert_eq!(st(&t), (State::Done, None));
         // Without Codex's server: busy is working, quiet after it is done.
         t.codex(41, "/p/api", None, true, 9);
         assert_eq!(t.sessions[&41].state, State::Working);
