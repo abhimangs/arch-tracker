@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows
 - A click goes to the exact place: tmux panes inside kitty and Ghostty (a detached tmux session opens
   in a new tab), Ghostty's tabs by themselves, the right one of several Ghostty windows on Plasma, and
   a terminal started from another one.
+- On Plasma, titles that blink or turn (Codex waiting for approval, a spinner) and Clawd's own window no
+  longer make the tracker look at every window again: a quarter of the CPU while Codex waits in front.
 - Claude Code's agents view: a session opened inside it is found in the tab, pane or window that shows
   it (kitty, Ghostty, tmux), counts as seen there, and sends no notice while you look at it.
 - A double click opens a detached session once, and with several tmux clients the right terminal

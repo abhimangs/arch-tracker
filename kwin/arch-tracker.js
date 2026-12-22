@@ -5,8 +5,13 @@ var SERVICE = "dev.archtracker.Daemon";
 var PATH = "/dev/archtracker/KWin";
 var IFACE = "dev.archtracker.KWin1";
 
+// Clawd's own window (it grows with his list): nothing of yours.
+function own(w) {
+    return String(w.resourceClass || "") === "arch-tracker";
+}
+
 function relevant(w) {
-    return w && w.managed && !w.deleted && !w.popupWindow && !w.tooltip && !w.notification &&
+    return w && !own(w) && w.managed && !w.deleted && !w.popupWindow && !w.tooltip && !w.notification &&
         !w.criticalNotification && !w.onScreenDisplay && !w.dndIcon && !w.outline && !w.inputMethod;
 }
 
@@ -67,9 +72,51 @@ function schedule() {
     if (!timer.active) timer.start();
 }
 
+// A title without the marks before it: agents turn and blink them every second ("[ ! ] Action
+// Required", a spinner), which says nothing new.
+function bare(title) {
+    var i = 0;
+    for (; i < title.length; i++) {
+        var c = title.charCodeAt(i);
+        var ascii = c < 128 && !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122);
+        if (!ascii && !(c >= 0x2000 && c <= 0x2bff) && c !== 0xb7) break;
+    }
+    return title.slice(i);
+}
+
+// Titles that keep changing (a clock, a percentage) are told ten times at once, then every 5 s.
+var titles = 10;
+var refill = new QTimer();
+refill.interval = 5000;
+refill.timeout.connect(function () {
+    if (owed) {
+        owed = false;
+        titles--;
+        schedule();
+    }
+    if (++titles >= 10) refill.stop();
+});
+var owed = false;
+
+function retitled() {
+    if (titles > 0) {
+        titles--;
+        schedule();
+    } else {
+        owed = true;
+    }
+    if (!refill.active) refill.start();
+}
+
 function watch(w) {
-    if (!w) return;
-    w.captionChanged.connect(schedule);
+    if (!w || own(w)) return;
+    var told = bare(String(w.caption || ""));
+    w.captionChanged.connect(function () {
+        var now = bare(String(w.caption || ""));
+        if (now === told) return;
+        told = now;
+        retitled();
+    });
     w.minimizedChanged.connect(schedule);
     w.desktopsChanged.connect(schedule);
     w.activitiesChanged.connect(schedule);
@@ -86,8 +133,8 @@ function watch(w) {
 }
 
 workspace.windowList().forEach(watch);
-workspace.windowAdded.connect(function (w) { watch(w); schedule(); });
-workspace.windowRemoved.connect(schedule);
+workspace.windowAdded.connect(function (w) { watch(w); if (relevant(w)) schedule(); });
+workspace.windowRemoved.connect(function (w) { if (!w || !own(w)) schedule(); });
 workspace.windowActivated.connect(send);
 workspace.currentDesktopChanged.connect(schedule);
 workspace.currentActivityChanged.connect(schedule);

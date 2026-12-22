@@ -423,7 +423,9 @@ everything in one process, over one to three minutes each:
 Memory is the highest it reached for a moment. With 16 sessions open the list took up to 19 MB and
 0.0083 %, and one Clawd per session 0.0072 %.
 Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
-systemd unit caps it at 64 MB. Short bursts of CPU go higher: the first seconds
+systemd unit caps it at 64 MB. What you do costs a little on top: opening the
+list takes about 0.03 s of processor time and a click 0.04 s, so a minute with several clicks averages above
+0.01 %. Other short bursts: the first seconds
 after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
 The dashboard's page in your browser is not counted.
 
