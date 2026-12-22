@@ -732,6 +732,8 @@ pub struct Art {
     pet_name: String,
     pet: Option<Pet>,
     pet_failed: Option<(String, Vec<u32>)>,
+    /// Clawd's height, when the pet was last him there, and the frame composed then.
+    pet_main: Option<(u32, u64)>,
 }
 
 /// What the cached loops and the frames drawn ahead may hold in all (a loop: its frames' changes
@@ -1067,6 +1069,7 @@ impl Art {
             pet_name: String::new(),
             pet: None,
             pet_failed: None,
+            pet_main: None,
         }
     }
 
@@ -1121,9 +1124,8 @@ impl Art {
         // session is him.
         let main = (geo.cell.1 as f32 * scale).round() as u32;
         let mut heights = vec![((LIST_ROW as f32 - 4.0) * scale).round() as u32];
-        if cells.iter().take(geo.n()).any(|c| c.codex)
-            || self.pet.as_ref().is_some_and(|p| p.has(main))
-        {
+        if cells.iter().take(geo.n()).any(|c| c.codex) {
+            self.pet_main = Some((main, self.drawn));
             heights.push(main);
         }
         self.ready_pet(&heights)
@@ -2197,6 +2199,21 @@ impl Art {
         })
     }
 
+    /// Frees what is not on screen: the loops of pictures played before, and a pet's frames at
+    /// Clawd's size once no Codex session is him. They are made again when they are needed.
+    pub fn let_go(&mut self) {
+        let drawn = self.drawn;
+        self.cache.retain(|_, l| l.used + AHEAD_KEPT >= drawn);
+        self.cache.shrink_to_fit();
+        self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
+        if let (Some(p), Some((size, used))) = (&mut self.pet, self.pet_main)
+            && used + AHEAD_KEPT < drawn
+        {
+            p.drop_height(size);
+            self.pet_main = None;
+        }
+    }
+
     /// Frees cached frames (the overlay hid, or its size changed).
     pub fn trim(&mut self) {
         self.cache.clear();
@@ -2528,6 +2545,33 @@ mod tests {
         let mut v = stack(20);
         crate::overlay::fit_stack(&mut v, &ranked, 136, 50);
         assert_eq!(v.iter().map(|c| c.pid).collect::<Vec<_>>(), [7]);
+    }
+
+    #[test]
+    fn what_is_no_longer_on_screen_is_let_go() {
+        let mut art = Art::new(&Pictures::default());
+        let g = Geometry::new(64, &[0], Labels::Never, false, false);
+        let mut comp = Composer::default();
+        let mut now = 0;
+        let mut play = |art: &mut Art, state, n| {
+            for _ in 0..n {
+                now += 66;
+                let (c, l) = ([cell(state)], Labels::Never);
+                art.compose(&mut comp, g.size(), 1.0, &g, &c, &[], None, l, 15, now);
+            }
+        };
+        play(&mut art, State::Idle, 200);
+        let first: Vec<LoopKey> = art.cache.keys().copied().collect();
+        play(&mut art, State::Working, 200);
+        assert!(!first.is_empty() && first.iter().all(|k| art.cache.contains_key(k)));
+        art.let_go();
+        assert!(!art.cache.is_empty() && !first.iter().any(|k| art.cache.contains_key(k)));
+        let left: usize = art.cache.values().map(|l| l.bytes).sum();
+        assert_eq!(art.cache_bytes, left);
+        // On screen: kept.
+        let on = art.cache.len();
+        art.let_go();
+        assert_eq!(art.cache.len(), on);
     }
 
     #[test]

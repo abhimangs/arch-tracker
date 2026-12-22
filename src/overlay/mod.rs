@@ -359,7 +359,7 @@ fn codex_home() -> PathBuf {
 const SETTLED: Duration = Duration::from_secs(25);
 
 /// How often memory is given back while the list is open.
-const LIST_TRIM: Duration = Duration::from_secs(10);
+const LIST_TRIM: Duration = Duration::from_secs(4);
 
 /// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
 /// 10 s, 1 min, and 5 min from the fourth on.
@@ -1087,6 +1087,9 @@ impl Runtime {
                 self.sync_codex();
             }
             if self.trim_at.is_some_and(|t| t <= Instant::now()) {
+                if let Some(a) = &mut self.art {
+                    a.let_go();
+                }
                 crate::util::trim_memory();
                 // Again now and then while the list is open: it is when the most is in use.
                 self.trim_at = (!self.rows.is_empty()).then(|| Instant::now() + LIST_TRIM);
@@ -2207,7 +2210,13 @@ impl Runtime {
     /// Sizes and places the surface for the current cells.
     fn layout(&mut self) {
         let height = self.win.as_ref().map_or(1080, |w| w.output_size().1);
+        let plays = |c: &[Cell]| c.first().map(|c| (c.state, c.codex));
+        let played = plays(&self.cells);
         self.cells = self.cells(height);
+        if plays(&self.cells) != played && self.trim_at.is_none() {
+            // Another picture: the frames of the one before are let go once this one settled.
+            self.trim_at = Some(Instant::now() + SETTLED);
+        }
         if !self.want_shown() || self.cells.is_empty() || self.win.is_none() {
             return;
         }
@@ -2216,7 +2225,7 @@ impl Runtime {
         self.rows = self.list_rows(height);
         if listed == self.rows.is_empty() {
             // The list took a few megabytes to draw, and more once it is off the screen.
-            self.trim_at = Some(Instant::now() + Duration::from_secs(1));
+            self.trim_at = Some(Instant::now() + Duration::from_millis(400));
         }
         let geo = self
             .geometry(corner)

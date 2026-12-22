@@ -434,6 +434,13 @@ impl Pet {
         Ok(Pet { frames, changes })
     }
 
+    /// Forgets the frames of this height.
+    pub fn drop_height(&mut self, height: u32) {
+        self.frames.retain(|(_, _, h), _| *h != height);
+        self.frames.shrink_to_fit();
+        self.changes.retain(|(_, _, h), _| *h != height);
+    }
+
     pub fn has(&self, height: u32) -> bool {
         self.frames.contains_key(&(Mood::Idle, 0, height.max(8)))
     }
