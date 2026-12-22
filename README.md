@@ -7,7 +7,7 @@
 Screen time for KDE Plasma, GNOME, Hyprland, Sway and niri on Wayland. arch-tracker records which app has your focus, which sites
 you use (with subdomains kept apart), what runs in your terminal, and how long your AI coding agents
 work, then shows it all in a local dashboard with a tray icon. It runs as a small user service (under
-25 MB of memory, under 0.2 % of one core) and nothing leaves your computer.
+20 MB of memory, about 0.01 % of a 16-thread processor) and nothing leaves your computer.
 
 ![Now: the focused window with a live timer, the windows beside it, agents, media and the tracker's health](docs/screenshots/now.png)
 
@@ -83,7 +83,10 @@ screen, the ones that suit a state first.
   working, then waiting for the usage limit, then asleep; the longest waiting first) and a click
   opens it. His grey number says how many sessions are open, the orange one how many want you (need
   you or are done). Rest the pointer on him for a list of every session, each with a small Clawd in
-  its state, its project and what it is doing; click one to open that exact tab. Hover over a small
+  its state, its project and what it is doing (the wheel scrolls a long list); click one to open that
+  exact tab: the kitty tab and pane or the Ghostty tab, through tmux too. A session that runs in the
+  background (Claude Code's background agents, a Codex turn whose terminal you closed) opens in a new
+  tab. Hover over a small
   Clawd below him to see a subagent's task; more than four show as "+n". The Clawd tab can give each
   session its own Clawd instead, and sets his size, the label (on hover by default), the frame rate
   and the animations; changes apply at once.
@@ -103,11 +106,13 @@ while the Claude window is in front and you are there, its finished sessions cou
 click on Clawd opens that very session in the app (`claude://code/continue`, from the app's own note
 naming its id for the session).
 
-Codex sessions join the same Clawd, ranking, numbers and list. Codex runs each terminal session
+Codex sessions join the same Clawd, ranking, numbers and list. Codex runs a terminal session
 inside its own background server, and the overlay listens on that server's local socket for what each
 conversation is doing (working, waiting for your approval or your answer, done, stopped on an error,
-or out of its plan's limit) and its folder; it never starts, resumes or answers one. Codex in the
-ChatGPT app runs on the same server, so its conversations show too: each from when it starts working
+or out of its plan's limit), its subagents and its folder; it never starts, resumes or answers one.
+Terminals that run their conversation themselves, and the ChatGPT app's own Codex, are followed
+through the session logs Codex writes: only what happens in them is read, never what was said. The
+app's conversations show from when one starts working
 until you have seen it finish (the ChatGPT window in front while you are there, or a click, which
 opens that conversation in the app). A Codex session plays a Codex pet if you pick one on the Codex
 page's **Pet** tab: running while it works, waving when it needs you, jumping when done. Pick one of
@@ -402,19 +407,21 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report a problem.
 
 ## Resource use
 
-The whole app (tracker, dashboard server, tray and the Claude overlay) is meant to stay under 0.2 % of
-one core. Measured with a release build on a 3840 x 2160 screen at scale 1.7 with a 136 px Clawd, on a
-16-thread Ryzen 7, everything in one process:
+The whole app (tracker, dashboard server, tray and the Claude overlay) aims at 0.01 % of the
+processor: all its cores together, the way system monitors count. Measured with a release build at
+scale 1.7 with a 136 px Clawd, on a 16-thread Ryzen 7, with 8 to 20 agent sessions open and the ChatGPT
+app running, everything in one process, over one to three minutes each:
 
-| State | CPU (of one core) | Memory (resident) |
-|---|---|---|
-| Locked or away (Clawd holds still) | about 0.04 % | 17 to 18 MB |
-| Away while an agent works | about 0.06 % | 17 to 18 MB |
-| You there, Clawd asleep, working or done | 0.185 to 0.19 % | 17 to 18 MB |
-| You there, Clawd waiting for you | about 0.19 % | about 22 MB |
-| Dashboard open (30 days of data) | about 0.18 % | about 18 MB |
+| State | CPU (whole processor) | CPU (of one core) | Memory (resident) |
+|---|---|---|---|
+| Away or locked | 0.001 % | 0.012 % | 18 MB |
+| You there, Clawd asleep or long done (he lies still) | 0.004 % | 0.06 % | 14 to 15 MB |
+| You there, Clawd at work | 0.010 % | 0.16 % | 15 to 16 MB |
+| You there, Clawd waiting for you | 0.009 to 0.010 % | 0.15 to 0.17 % | 16 to 19 MB |
+| You there, a Codex pet celebrating | 0.008 % | 0.13 % | 18 MB |
+| The list open | | | 14 to 21 MB |
 
-Of the memory, 3 to 8 MB is its own; the rest is the executable and system libraries it maps. The
+Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
 systemd unit caps it at 64 MB. These are steady figures. Short bursts go higher: the first seconds
 after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
 The dashboard's page in your browser is not counted.
@@ -428,9 +435,9 @@ writes.
 The Claude overlay costs nothing while no session is open, holds still at no cost while the screen is
 locked or you are away, and hides while a fullscreen window is in front. A governor measures what the
 overlay and the rest of the app use and draws his frames only as often as the budget affords, evenly
-spaced, never fewer than 3 a second: on the setup above about 6 to 8 a second while he works, sleeps
-or waits, and 4 to 5 while he celebrates. A smaller Clawd or a lower screen scale costs less and moves
-more smoothly. Only what moved is redrawn.
+spaced: on the setup above 3 to 4 a second while he works or waits. Twenty seconds after he falls
+asleep, or a minute and a half after a turn is done, he lies still until something happens. A smaller
+Clawd or a lower screen scale costs less and moves more smoothly. Only what moved is redrawn. One Clawd per session takes more memory (each one more on screen).
 
 ## How it works
 

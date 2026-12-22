@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Every Claude Code and Codex session is on Clawd's list: Codex terminals that run their conversation
+  themselves, several in one folder, Claude Code's background agents and Codex turns whose terminal
+  was closed (a click opens them in a new tab), and Codex's subagents. A long list scrolls.
+- A click goes to the exact place: tmux panes inside kitty and Ghostty (a detached tmux session opens
+  in a new tab), Ghostty's tabs by themselves, the right one of several Ghostty windows on Plasma, and
+  a terminal started from another one.
+- One Clawd per session shows as many as the screen has room for, the last with how many more.
 - niri: windows come from niri's IPC event stream, so the tracker sees each change at once, and a click on an
   agent brings its window forward. The socket is found from `NIRI_SOCKET` or the one niri left in the runtime
   folder, and `doctor` shows the `spawn-at-startup` line to add to niri's config.
