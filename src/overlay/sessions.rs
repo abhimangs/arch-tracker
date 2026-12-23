@@ -133,6 +133,12 @@ pub struct Session {
     /// it, for nothing tells that a question was skipped.
     #[serde(skip)]
     asked: bool,
+    /// ... on a card the ChatGPT app keeps until you answer.
+    #[serde(skip)]
+    card: bool,
+    /// It works since its wait for you ended.
+    #[serde(skip)]
+    after_wait: bool,
     /// Claude Code's id for the conversation (a new one after /clear).
     #[serde(skip)]
     pub session_id: String,
@@ -142,6 +148,9 @@ pub struct Session {
     /// The turn a "done" ended, while it could still go on (see RESUME_MS).
     #[serde(skip)]
     resumable: Option<(i64, Option<i64>)>,
+    /// A turn runs (also while it waits for you).
+    #[serde(skip)]
+    in_turn: bool,
     /// When the usage limit it waits for resets (ms).
     pub limit_until: Option<i64>,
 }
@@ -153,6 +162,10 @@ fn home_folder<S: serde::Serializer>(cwd: &str, s: S) -> Result<S::Ok, S::Error>
     }
     s.serialize_str(&crate::util::abbreviate_home(std::path::Path::new(cwd)))
 }
+
+/// A Codex turn that ends this soon after its wait for you was turned down (one allowed goes on:
+/// the command runs, and Codex says something about it).
+const DENIED_MS: i64 = 1_500;
 
 impl Session {
     fn new(pid: u32, now: i64) -> Session {
@@ -173,16 +186,40 @@ impl Session {
             job: String::new(),
             failed: false,
             asked: false,
+            card: false,
+            after_wait: false,
             session_id: String::new(),
             status_at: None,
             resumable: None,
+            in_turn: false,
             limit_until: None,
         }
     }
 
     /// Its turn is over, and you may not have seen that yet: done, or it ended with a question.
-    pub fn over(&self) -> bool {
+    fn ended(&self) -> bool {
         self.state == State::Done || self.state == State::Waiting && self.asked
+    }
+
+    /// ... and having it in front is seeing it. (The ChatGPT app in front may show another of its
+    /// conversations: a question still open in one stays until you answer it, or come to it by a
+    /// click.)
+    pub fn over(&self) -> bool {
+        self.ended() && !(self.card && self.open_question() && (self.desktop || self.background))
+    }
+
+    /// Its turn ends now on what it waited for: you said no.
+    fn turned_down(&self, now: i64) -> bool {
+        match self.state {
+            State::Waiting => !self.asked,
+            State::Working => self.after_wait && now - self.since <= DENIED_MS,
+            _ => false,
+        }
+    }
+
+    /// It waits for an answer after its turn: as long as its app keeps the question.
+    pub fn open_question(&self) -> bool {
+        self.state == State::Waiting && self.asked
     }
 
     fn set(&mut self, state: State, need: Option<Need>, now: i64) -> bool {
@@ -308,6 +345,11 @@ impl Table {
         if r.status_updated_at.is_some() {
             s.status_at = r.status_updated_at;
         }
+        let turn_ran = match r.status.as_deref() {
+            Some("busy" | "shell") => std::mem::replace(&mut s.in_turn, true),
+            Some("idle") => std::mem::take(&mut s.in_turn),
+            _ => s.in_turn,
+        };
         let changed = match r.status.as_deref() {
             // "shell": a command of yours (or one being stopped) runs.
             Some("busy" | "shell") => match s.resumable.take() {
@@ -337,6 +379,10 @@ impl Table {
             Some("idle") if other_talk => s.set(State::Idle, None, now),
             Some("idle") => match s.state {
                 State::Waiting if focused => s.set(State::Idle, None, now),
+                // A dialog you opened and closed (/cost, /config) between turns: nothing is done.
+                State::Waiting if s.need == Some(Need::Dialog) && !turn_ran => {
+                    s.set(State::Idle, None, now)
+                }
                 State::Working | State::Waiting => {
                     let turn = (s.state == State::Working).then_some((s.since, s.turn_since));
                     let changed = s.set(State::Done, None, now);
@@ -403,6 +449,7 @@ impl Table {
         now: i64,
     ) -> Applied {
         use super::codex::Status as S;
+        let focused = self.focus == Some(pid);
         let mut a = Applied::default();
         let s = self.sessions.entry(pid).or_insert_with(|| {
             a.created = true;
@@ -419,25 +466,28 @@ impl Table {
             Some(S::Working) => (Some(State::Working), None),
             Some(S::Approval) => (Some(State::Waiting), Some(Need::Permission)),
             Some(S::Answer) => (Some(State::Waiting), Some(Need::Answer)),
-            Some(S::Idle | S::Error | S::Asked) => (None, None),
+            Some(S::Idle | S::Error | S::Asked | S::Card) => (None, None),
             None if busy => (Some(State::Working), None),
             None => (None, None),
         };
         let failed = status == Some(S::Error);
+        let asks = matches!(status, Some(S::Asked | S::Card));
+        s.card = status == Some(S::Card);
         a.changed |= match target {
             Some(st) => {
                 if st == State::Working && s.state != State::Working && s.state != State::Waiting {
                     s.turn_since = Some(now);
+                }
+                if st != State::Working || s.state != State::Working {
+                    s.after_wait = st == State::Working && s.state == State::Waiting && !s.asked;
                 }
                 s.failed = false;
                 s.asked = false;
                 s.set(st, need, now)
             }
             // Its turn ended, with a question: until you have seen that.
-            None if s.asked && status == Some(S::Asked) => false,
-            None if status == Some(S::Asked)
-                && matches!(s.state, State::Working | State::Waiting | State::Done) =>
-            {
+            None if s.asked && asks => false,
+            None if asks && matches!(s.state, State::Working | State::Waiting | State::Done) => {
                 s.failed = false;
                 s.asked = true;
                 if s.need != Some(Need::Answer) {
@@ -445,6 +495,12 @@ impl Table {
                     s.set(State::Waiting, Some(Need::Answer), now);
                 }
                 true
+            }
+            // Turned down while you look at it (Esc): nothing left to see, as with Claude's. (Codex
+            // works for a moment more then.)
+            None if focused && !failed && s.turned_down(now) => {
+                s.failed = false;
+                s.set(State::Idle, None, now)
             }
             // Its turn ended: done until looked at (an error said so).
             None if matches!(s.state, State::Working | State::Waiting) => {
@@ -465,7 +521,7 @@ impl Table {
     /// You are looking at this session (its tab is in front): a finished turn has been seen.
     pub fn looking_at(&mut self, pid: u32, now: i64) -> bool {
         match self.sessions.get_mut(&pid) {
-            Some(s) if s.over() => s.set(State::Idle, None, now),
+            Some(s) if s.ended() => s.set(State::Idle, None, now),
             _ => false,
         }
     }
@@ -768,6 +824,17 @@ mod tests {
         t.apply(&rec(7, "waiting", Some("permission prompt")), 61);
         t.apply(&rec(7, "idle", None), 62);
         assert_eq!(state(&t, 7), (State::Idle, None));
+        // A dialog opened and closed between turns, looked at or not: nothing is done.
+        t.focus = Some(99);
+        t.apply(&rec(7, "waiting", Some("dialog open")), 63);
+        assert_eq!(state(&t, 7), (State::Waiting, Some(Need::Dialog)));
+        t.apply(&rec(7, "idle", None), 64);
+        assert_eq!(state(&t, 7), (State::Idle, None));
+        // One opened while a turn ran, which ended behind it: done.
+        t.apply(&rec(7, "busy", None), 65);
+        t.apply(&rec(7, "waiting", Some("dialog open")), 66);
+        t.apply(&rec(7, "idle", None), 67);
+        assert_eq!(state(&t, 7), (State::Done, None));
         // The same wait ended while you were elsewhere: done until you look.
         t.focus = Some(99);
         t.apply(&rec(7, "busy", None), 70);
@@ -973,6 +1040,17 @@ mod tests {
         assert!(t.looking_at(40, 12));
         assert!(!t.codex(40, "/p/site", Some(C::Asked), false, 13).changed);
         assert_eq!(st(&t), (State::Idle, None));
+        // A card of the ChatGPT app stays while the app is in front; a click on it is seeing it.
+        t.codex(42, "/p/chat", Some(C::Working), false, 13);
+        t.codex(42, "/p/chat", Some(C::Card), false, 14);
+        assert!(t.sessions[&42].over(), "in a terminal, its tab shows it");
+        t.sessions.get_mut(&42).unwrap().desktop = true;
+        assert!(!t.sessions[&42].over());
+        assert!(!t.codex(42, "/p/chat", Some(C::Card), false, 15).changed);
+        assert!(t.looking_at(42, 16));
+        t.codex(42, "/p/chat", Some(C::Working), false, 17);
+        t.codex(42, "/p/chat", Some(C::Idle), false, 18);
+        assert!(t.sessions[&42].over(), "answered, and done");
         // An approval is no such question: looking at it doesn't answer it.
         t.codex(40, "/p/site", Some(C::Approval), false, 14);
         assert!(!t.looking_at(40, 15));
@@ -980,6 +1058,28 @@ mod tests {
         t.codex(40, "/p/site", Some(C::Asked), false, 16);
         t.codex(40, "/p/site", Some(C::Working), false, 17);
         t.codex(40, "/p/site", Some(C::Idle), false, 18);
+        assert_eq!(st(&t), (State::Done, None));
+        // An approval turned down in front of you: straight to sleep; elsewhere: done.
+        t.focus = Some(40);
+        t.codex(40, "/p/site", Some(C::Approval), false, 19);
+        t.codex(40, "/p/site", Some(C::Idle), false, 20);
+        assert_eq!(st(&t), (State::Idle, None));
+        // Codex works for a moment after a no; after a yes, for longer.
+        for (ends, then) in [(100, State::Idle), (9_000, State::Done)] {
+            t.codex(40, "/p/site", Some(C::Working), false, 20);
+            t.codex(40, "/p/site", Some(C::Approval), false, 20);
+            t.codex(40, "/p/site", Some(C::Working), false, 21);
+            t.codex(40, "/p/site", Some(C::Idle), false, 21 + ends);
+            assert_eq!(st(&t), (then, None));
+            t.looking_at(40, 21);
+        }
+        // A quick turn that never asked is done.
+        t.codex(40, "/p/site", Some(C::Working), false, 20);
+        t.codex(40, "/p/site", Some(C::Idle), false, 21);
+        assert_eq!(st(&t), (State::Done, None));
+        t.focus = None;
+        t.codex(40, "/p/site", Some(C::Approval), false, 21);
+        t.codex(40, "/p/site", Some(C::Idle), false, 22);
         assert_eq!(st(&t), (State::Done, None));
         // Without Codex's server: busy is working, quiet after it is done.
         t.codex(41, "/p/api", None, true, 9);

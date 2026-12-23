@@ -41,6 +41,8 @@ pub enum Status {
     /// Its turn ended with a question to you (the ChatGPT app's cards): the server calls it idle,
     /// its log says so.
     Asked,
+    /// ... on a card the ChatGPT app keeps until it is answered.
+    Card,
     /// Stopped on an error.
     Error,
 }
@@ -76,10 +78,10 @@ pub struct Thread {
 
 /// What a conversation does now that was doing `was`, by the server's word `st`: a turn that has
 /// just ended may have ended with a question, and that stays until the next one.
-fn ended_asking(was: Status, st: Status, asked: impl FnOnce() -> bool) -> Status {
+fn ended_asking(was: Status, st: Status, asked: impl FnOnce() -> Option<Status>) -> Status {
     match (was, st) {
-        (Status::Asked, Status::Idle) => Status::Asked,
-        (w, Status::Idle) if w.at_work() && asked() => Status::Asked,
+        (Status::Asked | Status::Card, Status::Idle) => was,
+        (w, Status::Idle) if w.at_work() => asked().unwrap_or(st),
         _ => st,
     }
 }
@@ -660,7 +662,9 @@ impl Server {
                     (Some(st), Some(t)) => {
                         let was = t.status;
                         let st = ended_asking(was, st, || {
-                            t.parent.is_none() && super::codex_log::asked(&t.log)
+                            (t.parent.is_none())
+                                .then(|| super::codex_log::asked(&t.log))
+                                .flatten()
                         });
                         t.status = st;
                         t.fresh &= st == Status::Idle;
@@ -753,7 +757,9 @@ impl Server {
             None => old.map(|o| o.log.clone()).unwrap_or_default(),
         };
         let status = ended_asking(old.map_or(status, |o| o.status), status, || {
-            parent.is_none() && super::codex_log::asked(&log)
+            (parent.is_none())
+                .then(|| super::codex_log::asked(&log))
+                .flatten()
         });
         let new = Thread {
             cwd: t["cwd"].as_str().unwrap_or("").to_string(),
@@ -813,13 +819,13 @@ mod tests {
     #[test]
     fn a_question_at_a_turns_end_stays_until_the_next_turn() {
         use Status::*;
-        assert_eq!(ended_asking(Working, Idle, || true), Asked);
-        assert_eq!(ended_asking(Working, Idle, || false), Idle);
-        assert_eq!(ended_asking(Asked, Idle, || false), Asked);
-        assert_eq!(ended_asking(Asked, Working, || true), Working);
+        assert_eq!(ended_asking(Working, Idle, || Some(Asked)), Asked);
+        assert_eq!(ended_asking(Working, Idle, || None), Idle);
+        assert_eq!(ended_asking(Asked, Idle, || None), Asked);
+        assert_eq!(ended_asking(Asked, Working, || Some(Asked)), Working);
         // One idle since before anyone looked: nothing to tell of.
-        assert_eq!(ended_asking(Idle, Idle, || true), Idle);
-        assert_eq!(ended_asking(Working, Error, || true), Error);
+        assert_eq!(ended_asking(Idle, Idle, || Some(Asked)), Idle);
+        assert_eq!(ended_asking(Working, Error, || Some(Asked)), Error);
     }
 
     #[test]

@@ -1899,7 +1899,7 @@ impl Runtime {
                 .table
                 .sessions
                 .get(&pid)
-                .is_some_and(|s| self.in_front(s) && self.used_since(s.since));
+                .is_some_and(|s| s.over() && self.in_front(s) && self.used_since(s.since));
             if seen && self.table.looking_at(pid, now_ms()) {
                 self.dirty = true;
                 self.drop_seen_app(pid);
@@ -2039,8 +2039,11 @@ impl Runtime {
                 continue;
             }
             t.fresh = false;
-            if t.status == codex::Status::Idle && t.parent.is_none() && codex_log::asked(&t.log) {
-                t.status = codex::Status::Asked;
+            if t.status == codex::Status::Idle
+                && t.parent.is_none()
+                && let Some(q) = codex_log::asked(&t.log)
+            {
+                t.status = q;
             }
         }
     }
@@ -2219,6 +2222,11 @@ impl Runtime {
             .map(|s| s.pid)
             .collect();
         for key in gone {
+            // The app was closed on a question: it is there again when the app is.
+            if (self.table.sessions.get(&key)).is_some_and(|s| s.desktop && s.open_question()) {
+                let w = self.table.remembered().into_iter().find(|w| w.pid == key);
+                self.was.extend(w.map(|w| ((key, w.session.clone()), w)));
+            }
             self.end(key);
         }
         for (key, id, t) in open {
@@ -3815,6 +3823,29 @@ mod tests {
         rt.codex_proc(me, false, 40);
         let s = &rt.table.sessions[&me];
         assert_eq!((s.state, s.since), (State::Waiting, 20));
+        // The ChatGPT app is closed on its question and opened again: still open, as old as it was.
+        let mut rt = runtime();
+        let app = |status| codex::Thread {
+            app: true,
+            ..told(status, false)
+        };
+        let then = |rt: &mut Runtime, t: Option<codex::Thread>, now| {
+            rt.app_threads = t.map(|t| ("q".to_string(), t)).into_iter().collect();
+            rt.sync_codex_loose(now);
+        };
+        then(&mut rt, Some(app(codex::Status::Working)), 10);
+        then(&mut rt, Some(app(codex::Status::Card)), 20);
+        assert_eq!(st(&rt), Some((State::Waiting, 20)));
+        then(&mut rt, None, 30);
+        assert_eq!(st(&rt), None);
+        then(&mut rt, Some(app(codex::Status::Card)), 40);
+        assert_eq!(st(&rt), Some((State::Waiting, 20)));
+        // Seen by a click: not there again.
+        rt.table.looking_at(key, 50);
+        rt.drop_seen_app(key);
+        then(&mut rt, None, 60);
+        then(&mut rt, Some(app(codex::Status::Card)), 70);
+        assert_eq!(st(&rt), None);
         // One nobody saw at work isn't told of, whatever its log says.
         let mut rt = runtime();
         sync(&mut rt, told(codex::Status::Idle, true), 50);

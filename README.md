@@ -114,7 +114,8 @@ Terminals that run their conversation themselves, and the ChatGPT app's own Code
 through the session logs Codex writes: only what happens in them is read, never what was said. The
 app's conversations show from when one starts working
 until you have seen it finish (the ChatGPT window in front while you are there, or a click, which
-opens that conversation in the app). A Codex session plays a Codex pet if you pick one on the Codex
+opens that conversation in the app); a question it left you on a card stays until you answer it or
+click its row, also when the app was closed in between. A Codex session plays a Codex pet if you pick one on the Codex
 page's **Pet** tab: running while it works, waving when it needs you, jumping when done. Pick one of
 yours (`~/.codex/pets`, WebP or PNG sheets) or find one in the community gallery (petdex.dev, reached
 only when you search it); installing puts it in `~/.codex/pets`, where Codex's own pet settings find

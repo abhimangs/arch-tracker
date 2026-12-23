@@ -67,6 +67,8 @@ struct Told {
     /// It asked you something in this turn without waiting for the answer there: the ChatGPT app
     /// shows the question once the turn is over.
     asked: bool,
+    /// ... on a card, which stays there until it is answered.
+    card: bool,
     /// It began to sleep until the answer comes: it waits for that, also between two sleeps.
     slept: bool,
     /// The conversation that sent it out, for a subagent's.
@@ -86,9 +88,9 @@ fn has_card(line: &[u8]) -> bool {
 
 /// Whether a conversation's last turn asked you something it didn't wait for, from the end of its
 /// log.
-pub fn asked(log: &Path) -> bool {
+pub fn asked(log: &Path) -> Option<Status> {
     let Ok(mut f) = crate::sources::claude::open_read_only(log) else {
-        return false;
+        return None;
     };
     let len = f.metadata().map_or(0, |m| m.len());
     let mut end = vec![];
@@ -97,7 +99,7 @@ pub fn asked(log: &Path) -> bool {
         if f.seek(SeekFrom::Start(len.saturating_sub(tail))).is_err()
             || (&mut f).take(tail).read_to_end(&mut end).is_err()
         {
-            return false;
+            return None;
         }
         // Rarely a turn wrote more than that (pictures, long outputs): further back, once.
         if len <= tail || has(&end, "\"type\":\"task_started\"") {
@@ -112,7 +114,7 @@ pub fn asked(log: &Path) -> bool {
     for l in end.split(|b| *b == b'\n') {
         told.line(l, 0);
     }
-    told.asked
+    told.question()
 }
 
 /// The string after `"key":"` in a line.
@@ -139,6 +141,16 @@ fn used_up(line: &[u8]) -> Option<i64> {
 }
 
 impl Told {
+    /// The question it left you with, if any.
+    fn question(&self) -> Option<Status> {
+        let q = if self.card {
+            Status::Card
+        } else {
+            Status::Asked
+        };
+        self.asked.then_some(q)
+    }
+
     fn line(&mut self, line: &[u8], now: i64) {
         // The kinds come first in a line, before anything said.
         let head = &line[..line.len().min(220)];
@@ -149,6 +161,7 @@ impl Told {
                 self.failed = false;
                 self.limited = false;
                 self.asked = false;
+                self.card = false;
                 self.slept = false;
                 self.call = None;
             } else if has(head, "\"type\":\"task_complete\"")
@@ -158,7 +171,8 @@ impl Told {
                 self.working = false;
                 self.turns = true;
                 self.call = None;
-                self.asked |= has_card(line);
+                self.card |= has_card(line);
+                self.asked |= self.card;
                 // Stopped by you: nothing is asked any more.
                 self.asked &= !has(head, "\"type\":\"turn_aborted\"");
             } else if has(head, "\"type\":\"error\"") {
@@ -178,10 +192,12 @@ impl Told {
                     self.call = None;
                 }
             } else if has(head, "\"role\":\"assistant\"") {
-                self.asked |= has_card(line);
+                self.card |= has_card(line);
+                self.asked |= self.card;
             } else if has(head, "\"role\":\"user\"") {
                 // Your answer, or something else you say instead.
                 self.asked = false;
+                self.card = false;
                 self.slept = false;
             } else if has(head, "_call\"") {
                 self.asked |= has(line, "\"name\":\"request_user_input_async\"")
@@ -650,8 +666,7 @@ impl Log {
     fn status(&self) -> Status {
         match &self.told {
             t if !t.working && t.failed => Status::Error,
-            t if !t.working && t.asked => Status::Asked,
-            t if !t.working => Status::Idle,
+            t if !t.working => t.question().unwrap_or(Status::Idle),
             t if t.call.as_ref().is_some_and(|c| c.asks) => Status::Answer,
             // It asked, and sleeps until the answer comes.
             t if t.asked && t.slept => Status::Answer,
@@ -838,15 +853,17 @@ mod tests {
         let (start, end) = (ev("task_started"), ev("task_complete"));
         let ends = |lines: &[&str]| {
             std::fs::write(&log, lines.join("\n") + "\n").unwrap();
-            asked(&log)
+            asked(&log).is_some()
         };
         assert!(ends(&[&start, &says(card), &end]));
+        assert_eq!(asked(&log), Some(Status::Card));
         assert!(ends(&[
             &start,
             &says(&format!("One thing:\\n{card}")),
             &end
         ]));
         assert!(ends(&[&start, &call, &says("Question sent."), &end]));
+        assert_eq!(asked(&log), Some(Status::Asked));
         assert!(!ends(&[&start, &says("done"), &end]));
         assert!(!ends(&[
             &start,
@@ -873,7 +890,7 @@ mod tests {
             r#","input":"rg request_user_input_async(""#,
         );
         assert!(!ends(&[&start, &greps, &end]));
-        assert!(!asked(&dir.join("none.jsonl")));
+        assert!(asked(&dir.join("none.jsonl")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
