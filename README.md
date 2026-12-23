@@ -422,7 +422,7 @@ everything in one process, over one to three minutes each:
 | The list open, every dashboard page loading a year | | | 16 MB |
 | One Clawd per session | 0.006 % | 0.09 % | 17 MB |
 
-The two rows with Clawd moving were measured on a laptop on battery, where the same work reads about twice what it does on
+The two rows with Clawd moving were measured with one session, on a laptop on battery, where the same work reads about twice what it does on
 mains; with 8 sessions open it was 0.013 % there, and with one of them changing every 4 seconds 0.024 %. Clawd's frames are drawn once and
 kept by the compositor (up to 7 MB, not in the figures), so the app only says which one to show. Showing them is the
 compositor's work, whichever app they come from: at 15 frames a second KWin used 2.5 % of one core more
