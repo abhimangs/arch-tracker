@@ -416,17 +416,24 @@ everything in one process, over one to three minutes each:
 | State | CPU (whole processor) | CPU (of one core) | Memory (resident) |
 |---|---|---|---|
 | Away or locked | 0.001 % | 0.02 % | 12 MB |
-| You there, Clawd at work | 0.006 % | 0.10 % | 14 MB |
+| You there, Clawd at work (15 frames a second) | 0.009 % | 0.15 % | 13 MB |
+| Clawd waiting for you (10 frames a second) | 0.006 % | 0.10 % | 13 MB |
 | The list open | 0.006 to 0.008 % | 0.10 to 0.13 % | 15 MB |
 | The list open, every dashboard page loading a year | | | 16 MB |
 | One Clawd per session | 0.006 % | 0.09 % | 17 MB |
+
+The two rows with Clawd moving were measured on a laptop on battery, where the same work reads about twice what it does on
+mains; with 8 sessions open it was 0.013 % there, and with one of them changing every 4 seconds 0.024 %. Clawd's frames are drawn once and
+kept by the compositor (up to 7 MB, not in the figures), so the app only says which one to show. Showing them is the
+compositor's work, whichever app they come from: at 15 frames a second KWin used 2.5 % of one core more
+(0.16 % of the processor), at 10 about 1.6 %. Fewer frames (Smoothness in the dashboard) cost less.
 
 Memory is the highest it reached for a moment. With 16 sessions open the list took up to 19 MB and
 0.0083 %, and one Clawd per session 0.0072 %.
 Of the memory, 4 to 7 MB is its own; the rest is the executable and system libraries it maps. The
 systemd unit caps it at 64 MB. What you do costs a little on top: opening and
 closing the list, or a click from it, takes about 0.01 s of processor time: with 5 sessions a minute with ten clicks
-averaged 0.0098 %, one with twelve 0.0115 %; with 17 sessions, four clicks 0.01 % and ten 0.018 %. The first minute after a start averages 0.009 % too: Clawd moves slowly in it. Other short bursts: the first seconds
+averaged 0.0098 %, one with twelve 0.0115 %; with 17 sessions, four clicks 0.01 % and ten 0.018 %. Other short bursts: the first seconds
 after a start, Clawd drawing a new animation's frames for the first time, and reading a long history.
 The dashboard's page in your browser is not counted.
 

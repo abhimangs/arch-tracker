@@ -191,6 +191,8 @@ fn stored_pause(store: &Store, now: i64) -> Option<Option<i64>> {
 
 /// The KWin script re-sends every 60 s: a snapshot older than this is stale, and focus and
 /// visibility are not recorded from it.
+/// Clawd holds still once there was no input for this long (looked at with each tick).
+const OVERLAY_AWAY_MS: i64 = 300_000;
 const KWIN_STALE_MS: i64 = 150_000;
 const KWIN_RETRY_MIN_MS: i64 = 30_000;
 const KWIN_RETRY_MAX_MS: i64 = 600_000;
@@ -895,6 +897,8 @@ impl Tracker {
             });
         }
         self.reconcile(now);
+        // (Away for long enough by now, though nothing said so.)
+        self.feed_overlay();
         if self.last_flush.elapsed().as_secs() >= self.cfg.general.flush_interval_secs {
             util::make_room(util::JOB_ROOM);
             self.flush(now);
@@ -1905,7 +1909,10 @@ impl Tracker {
             .collect();
         // Nobody sees him move while the screen is locked or you are away; a fullscreen window
         // in front (a film, a game) hides him.
-        let freeze = self.locked() || self.suspended || self.input_idle;
+        // (Reading along while an agent works is not away.)
+        let away = self.input_idle
+            && (self.idle_since).is_none_or(|t| crate::util::now_ms() - t >= OVERLAY_AWAY_MS);
+        let freeze = self.locked() || self.suspended || away;
         let front = self.kwin.as_ref().and_then(|k| k.focused());
         let hide = !freeze && front.is_some_and(|w| w.fs);
         // The Claude app in front: its Code sessions count as looked at; the ChatGPT app: its

@@ -1785,7 +1785,7 @@
             field("Sessions", "With several sessions open: one Clawd for the session that wants you most, or one Clawd each.", select("ovlayout", ov.layout || "single", [["single", "One Clawd for all sessions"], ["stack", "One Clawd per session"]])) +
             field("Size", "His height on screen.", '<div class="inline"><input type="range" id="ovsize" min="24" max="256" step="4" value="' + esc(ov.size ?? 64) + '"><span class="unit" id="ovsizev">' + esc(ov.size ?? 64) + " px</span></div>") +
             field("Label", "The project and what Claude is doing, beside him.", select("ovlabels", ov.labels || "hover", [["hover", "When the pointer is on him"], ["always", "Always"], ["never", "Never"]])) +
-            field("Smoothness", "The most frames per second while he moves (a third asleep or waiting for the usage limit). Fewer are drawn when needed to keep the whole app under 0.2 % of one core.", num("ovfps", ov.fps ?? 15, "frames per second", 5, 60)) +
+            field("Smoothness", "The most frames per second while he moves (a third asleep or waiting for the usage limit). More look smoother and cost more, mostly in the desktop's compositor.", num("ovfps", ov.fps ?? 15, "frames per second", 5, 60)) +
             "</div>" +
             field("Where he is", "He hangs from the corner nearest to him and stays exactly where you leave him.", '<div class="inline"><button type="button" class="btn" id="ovshow">Show him again</button><button type="button" class="btn" id="ovreset">Back to the top right</button></div>') +
             '<p class="msg" id="ovmsg" role="status"></p>',

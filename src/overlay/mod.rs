@@ -26,6 +26,7 @@ mod limit;
 pub mod pairs;
 pub mod pets;
 pub mod pictures;
+mod reel;
 pub mod sessions;
 pub mod window;
 
@@ -502,6 +503,10 @@ struct Runtime {
     list_size: (usize, usize),
     /// The frame on screen, redrawn only where pictures move.
     comp: Composer,
+    /// His motion drawn ahead, while nothing else is on screen.
+    /// (The last one is what plays, or played last; the others are kept to be played again.)
+    reels: Vec<reel::Reel>,
+    reel_ids: u32,
     /// Held still (locked, away) or hidden (a fullscreen window in front).
     frozen: bool,
     quiet_hide: bool,
@@ -552,7 +557,9 @@ struct Runtime {
 /// Keeps the overlay's thread under BUDGET of one core: what a frame costs is measured every
 /// window, and frames are drawn no more often than the budget affords, evenly spaced. The
 /// animation keeps its own time, so a slower rate shows fewer of its frames, not slower motion.
-/// The full rate comes back as soon as it is cheap again.
+/// The full rate comes back as soon as it is cheap again. (Only of frames drawn as they come: the
+/// list, subagents coming and going. Frames that are kept, see reel.rs, always come at the full
+/// rate.)
 struct Governor {
     /// What the whole app may use (app_budget).
     app: f64,
@@ -1119,6 +1126,8 @@ impl Runtime {
             list_top: 0,
             list_size: (0, 0),
             comp: Composer::default(),
+            reels: vec![],
+            reel_ids: 0,
             frozen: false,
             quiet_hide: false,
             desktop_front: false,
@@ -1193,6 +1202,11 @@ impl Runtime {
                 t if t < 0 => 250,
                 t => t.min(250),
             };
+            let timeout = if wake >= 0 {
+                self.glide(&mut fds, timeout)
+            } else {
+                timeout
+            };
             // SAFETY: fds is a valid array of pollfd for its length.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
@@ -1259,6 +1273,9 @@ impl Runtime {
                 {
                     // He lies still: neither the next buffers nor the loops played are needed.
                     w.drop_free_buffers();
+                    for r in self.reels.drain(..) {
+                        w.drop_sheet(r.id);
+                    }
                     a.trim();
                 }
                 if self.rows.is_empty() {
@@ -1336,13 +1353,80 @@ impl Runtime {
             return 0;
         }
         let now = Instant::now();
+        // Rounded up: a deadline less than a millisecond away must not make poll() return at
+        // once (it would spin until the deadline passes).
+        self.deadline(true).map_or(-1, |d| {
+            d.saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(60_000) as i32
+        })
+    }
+
+    /// While frames drawn ahead are all there is to do, they are shown from here: looking after
+    /// everything else at each of them would cost several times what the frame does. Returns
+    /// once anything else happens or is due, with how long to wait for it (0: look now).
+    fn glide(&mut self, fds: &mut [libc::pollfd], timeout: i32) -> i32 {
+        let due = |r: &reel::Reel, at: Option<Instant>| at.is_some() && r.due == at;
+        if self.dirty || !self.reels.last().is_some_and(|r| due(r, self.next_frame)) {
+            return timeout;
+        }
+        let other = self.deadline(false);
+        let (Some(w), Some(r)) = (&mut self.win, self.reels.last_mut()) else {
+            return timeout;
+        };
+        if !w.ready() || !w.shows_sheet(r.id) {
+            return timeout;
+        }
+        // (The compositor has nothing to say about these frames: anything it says is news.)
+        fds[2].fd = w.fd();
+        while let Some(at) = self.next_frame {
+            let now = Instant::now();
+            if other.is_some_and(|d| now >= d) {
+                return 0;
+            }
+            let wait = other
+                .map_or(at, |d| at.min(d))
+                .saturating_duration_since(now);
+            let ms = wait.as_micros().div_ceil(1000) as i32;
+            // SAFETY: fds is a valid array of pollfd for its length.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+            if n != 0 || Instant::now() < at {
+                return 0;
+            }
+            let now = now_ms();
+            let (turn, wait) = r.turn(now);
+            let mut sent = true;
+            if let Some(t) = turn {
+                if !w.turn_cell(r.id, t.cell, t.dirty) {
+                    w.show_cell(r.id, t.cell, t.dirty);
+                    sent = w.flush().is_ok();
+                }
+                self.gov.frames += 1;
+            }
+            self.next_frame = Some(Instant::now() + Duration::from_millis(wait));
+            r.due = self.next_frame;
+            if !sent {
+                return 0;
+            }
+            if self.rss_looked.elapsed() > RSS_LOOK {
+                self.rss_looked = Instant::now();
+                crate::util::keep_small();
+            }
+        }
+        0
+    }
+
+    /// When something is due (the next frame too, or only the rest).
+    fn deadline(&self, frames: bool) -> Option<Instant> {
+        let now = Instant::now();
         let mut t: Option<Instant> = None;
         // A frame that is due waits for the compositor to show the last one (its event wakes
         // the loop), not for a timer.
         // Nothing shown (no window, or hidden): no frame is due, whatever next_frame says.
         let frame = self
             .next_frame
-            .filter(|_| self.status.shown && !self.stalled(now));
+            .filter(|_| frames && self.status.shown && !self.stalled(now));
         let gone = self
             .agents
             .next_gone()
@@ -1356,7 +1440,8 @@ impl Runtime {
             .map(|at| now + Duration::from_millis((at - now_ms()).clamp(0, 3_600_000) as u64));
         for d in [
             frame,
-            self.read_after(now),
+            // (Without frames the compositor is listened to all along: see glide.)
+            self.read_after(now).filter(|_| frames),
             self.codex.retry_at(),
             self.codex_look,
             self.codex_left,
@@ -1375,16 +1460,7 @@ impl Runtime {
         {
             t = Some(t.map_or(d, |x: Instant| x.min(d)));
         }
-        match t {
-            None => -1,
-            // Rounded up: a deadline less than a millisecond away must not make poll() return
-            // at once (it would spin until the deadline passes).
-            Some(d) => d
-                .saturating_duration_since(now)
-                .as_micros()
-                .div_ceil(1000)
-                .min(60_000) as i32,
-        }
+        t
     }
 
     /// Due looks at transcripts for the usage limit, and limits that have reset.
@@ -2947,7 +3023,8 @@ impl Runtime {
     /// Gives back the memory of what isn't on screen.
     fn trim(&mut self) {
         if let Some(a) = &mut self.art {
-            a.let_go();
+            // (What was drawn for the last few sheets makes the next ones cheap.)
+            a.let_go_after(80);
         }
         crate::util::trim_memory();
         self.rss_looked = Instant::now();
@@ -3001,6 +3078,82 @@ impl Runtime {
         let now = now_ms();
         let cells = &self.cells;
         let rows: &[Cell] = if geo.list > 0 { &self.rows } else { &[] };
+        // Only he is on screen, and moves: his frames are drawn ahead.
+        let alone = rows.is_empty()
+            && self.hover.is_none()
+            && self.drag.is_none()
+            && !self.frozen
+            && w.sheet_fits()
+            && !cells.iter().all(|c| rests(c, now));
+        if alone {
+            // (A frame due at any other time than it asked for: something happened.)
+            let told = |r: &reel::Reel| r.due == Some(at) && w.has_sheet(r.id);
+            let mut plays = self.reels.last().is_some_and(told);
+            if !plays {
+                self.reels.retain(|r| w.has_sheet(r.id));
+                let size = (bw, bh);
+                if let Some(beat) = art.beat(scale, geo, cells, fps, reel::room(size), now) {
+                    if let Some(k) = self.reels.iter().position(|r| r.plays(&beat, size)) {
+                        let r = self.reels.remove(k);
+                        self.reels.push(r);
+                    } else {
+                        // The ones played longest ago make room.
+                        let mut all = (bw * bh * 4) as usize * beat.frames;
+                        let keep = (self.reels.iter().rev())
+                            .take_while(|r| {
+                                all += r.bytes();
+                                all <= reel::ALL_BYTES
+                            })
+                            .count();
+                        self.reels.drain(..self.reels.len() - keep);
+                        w.keep_sheets(|id| self.reels.iter().any(|r| r.id == id));
+                        self.reel_ids = self.reel_ids.wrapping_add(1);
+                        let id = self.reel_ids;
+                        if let Err(e) = w.new_sheet(id, size, beat.frames) {
+                            self.window_failed(format!("{e:#}"));
+                            return;
+                        }
+                        let scene = reel::Scene {
+                            scale,
+                            geo,
+                            cells,
+                            labels,
+                            fps,
+                        };
+                        let mut wrote = Ok(());
+                        let mut put = |c: usize, b: &[u8]| {
+                            if wrote.is_ok() {
+                                wrote = w.put_cell(id, c, b);
+                            }
+                        };
+                        (self.reels).push(reel::Reel::draw(id, beat, size, art, &scene, &mut put));
+                        w.drop_free_buffers();
+                        if let Err(e) = wrote {
+                            self.window_failed(format!("{e:#}"));
+                            return;
+                        }
+                    }
+                    plays = true;
+                }
+            }
+            if plays && let Some(r) = self.reels.last_mut() {
+                if !w.shows_sheet(r.id) {
+                    r.begin(now);
+                }
+                let (turn, wait) = r.turn(now);
+                if let Some(t) = turn {
+                    w.show_cell(r.id, t.cell, t.dirty);
+                }
+                self.next_frame = Some(Instant::now() + Duration::from_millis(wait));
+                r.due = self.next_frame;
+                self.resting = false;
+                if self.rss_looked.elapsed() > RSS_LOOK {
+                    self.rss_looked = Instant::now();
+                    crate::util::keep_small();
+                }
+                return;
+            }
+        }
         let dirty = art.compose(
             &mut self.comp,
             (bw, bh),
@@ -3013,7 +3166,9 @@ impl Runtime {
             fps,
             now,
         );
-        let shown = match dirty.or_else(|| w.owed()) {
+        // (After the sheet, all of the frame is new on screen.)
+        let all = w.on_sheet().then_some((0, 0, bw as i32, bh as i32));
+        let shown = match dirty.or(all).or_else(|| w.owed()) {
             Some(d) => w.present(self.comp.bytes(), (bw, bh), d),
             None => {
                 w.commit_place();

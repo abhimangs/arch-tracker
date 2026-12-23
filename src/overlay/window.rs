@@ -163,11 +163,12 @@ const BIG_BUFFER: u32 = 3 << 19;
 struct Buffer {
     wl: wl_buffer::WlBuffer,
     pool: wl_shm_pool::WlShmPool,
-    _fd: OwnedFd,
+    fd: OwnedFd,
     ptr: *mut u8,
     len: usize,
     w: u32,
     h: u32,
+    abgr: bool,
     busy: Arc<AtomicBool>,
     /// What this buffer still lacks of the frame as composed (it held an older one meanwhile).
     pending: Option<Rect>,
@@ -177,8 +178,7 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         self.wl.destroy();
         self.pool.destroy();
-        // SAFETY: ptr/len come from the mmap in Buffer::new and are unmapped once.
-        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        self.unmap();
     }
 }
 
@@ -189,6 +189,7 @@ impl Buffer {
         w: u32,
         h: u32,
         format: wl_shm::Format,
+        mapped: bool,
     ) -> Result<Buffer> {
         let stride = w * 4;
         let len = (stride * h) as usize;
@@ -201,21 +202,26 @@ impl Buffer {
         if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } != 0 {
             bail!("ftruncate: {}", std::io::Error::last_os_error());
         }
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                // (Its pages at once: a new buffer is filled whole.)
-                libc::MAP_SHARED | libc::MAP_POPULATE,
-                fd.as_raw_fd(),
-                0,
-            )
+        let (all, len) = (len, if mapped { len } else { 0 });
+        let ptr = if !mapped {
+            std::ptr::null_mut()
+        } else {
+            unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    // (Its pages at once: a new buffer is filled whole.)
+                    libc::MAP_SHARED | libc::MAP_POPULATE,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            }
         };
         if ptr == libc::MAP_FAILED {
             bail!("mmap: {}", std::io::Error::last_os_error());
         }
-        let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
+        let pool = shm.create_pool(fd.as_fd(), all as i32, qh, ());
         let busy = Arc::new(AtomicBool::new(false));
         let wl = pool.create_buffer(
             0,
@@ -229,21 +235,41 @@ impl Buffer {
         Ok(Buffer {
             wl,
             pool,
-            _fd: fd,
+            fd,
             ptr: ptr as *mut u8,
             len,
             w,
             h,
+            abgr: format == wl_shm::Format::Abgr8888,
             busy,
             pending: Some((0, 0, w as i32, h as i32)),
         })
     }
 
+    /// Nothing more is drawn into it: its pages no longer count as this process's.
+    fn unmap(&mut self) {
+        if self.len > 0 {
+            // SAFETY: ptr/len come from the mmap in Buffer::new and are unmapped once.
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+            self.len = 0;
+        }
+    }
+
     fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the mapping lives as long as self, and the compositor only reads it while
-        // busy, which callers check first.
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: the mapping lives until unmap() (len is 0 then), and the compositor only reads
+        // it while busy, which callers check first (of a sheet: it reads another part).
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
+}
+
+struct Sheet {
+    id: u32,
+    buf: Buffer,
+    /// How high a frame of it is.
+    h: u32,
 }
 
 struct Surf {
@@ -257,6 +283,9 @@ struct Surf {
     /// Preferred scale in 120ths (fractional scale), else the integer buffer scale * 120.
     scale120: u32,
     buffers: Vec<Buffer>,
+    /// Frames drawn ahead, one below the other (see reel.rs), and which of them the surface shows.
+    sheets: Vec<Sheet>,
+    on_sheet: Option<u32>,
     frame_pending: bool,
     output: Option<wl_output::WlOutput>,
     /// Where the surface should hang, and where it hangs as committed. A new size or corner
@@ -301,6 +330,7 @@ impl Surf {
 impl Drop for Surf {
     fn drop(&mut self) {
         self.buffers.clear();
+        self.sheets.clear();
         if let Some(v) = &self.viewport {
             v.destroy();
         }
@@ -526,6 +556,8 @@ impl Window {
                 size: (0, 0),
                 scale120: 120,
                 buffers: vec![],
+                sheets: vec![],
+                on_sheet: None,
                 frame_pending: false,
                 output: None,
                 drawn: (0, 0),
@@ -624,6 +656,12 @@ impl Window {
         {
             return Ok(false);
         }
+        // After a sheet, all of it is new on screen.
+        let dirty = if s.on_sheet.is_some() {
+            (0, 0, bw as i32, bh as i32)
+        } else {
+            dirty
+        };
         let Some(dirty) = clip(dirty, bw, bh) else {
             return Ok(false);
         };
@@ -643,7 +681,7 @@ impl Window {
                     wl_shm::Format::Argb8888
                 };
                 s.buffers
-                    .push(Buffer::new(&wl.shm, &wl.qh, bw, bh, format)?);
+                    .push(Buffer::new(&wl.shm, &wl.qh, bw, bh, format, true)?);
                 s.buffers.len() - 1
             }
             None => {
@@ -686,6 +724,11 @@ impl Window {
         // What frames that were never shown changed is new on screen too.
         let damage = damage(s.unshown.take(), dirty, (bw, bh));
         s.wl.damage_buffer(damage.0, damage.1, damage.2, damage.3);
+        if s.on_sheet.take().is_some()
+            && let Some(v) = &s.viewport
+        {
+            v.set_source(-1.0, -1.0, -1.0, -1.0);
+        }
         match &s.viewport {
             Some(v) => v.set_destination(s.size.0 as i32, s.size.1 as i32),
             None => s.wl.set_buffer_scale((s.scale120 / 120).max(1) as i32),
@@ -694,6 +737,153 @@ impl Window {
         s.frame_pending = true;
         s.wl.commit();
         Ok(true)
+    }
+
+    /// Whether a sheet can be shown: the surface is as big and where it should be, and can show
+    /// part of a buffer.
+    pub fn sheet_fits(&self) -> bool {
+        self.wl.surf.as_ref().is_some_and(|s| {
+            s.viewport.is_some()
+                && s.sized == s.size
+                && s.drawn == s.size
+                && s.placed == s.want
+                && s.unshown.is_none()
+        })
+    }
+
+    /// Whether the surface shows one of its sheets.
+    pub fn on_sheet(&self) -> bool {
+        self.wl.surf.as_ref().is_some_and(|s| s.on_sheet.is_some())
+    }
+
+    pub fn shows_sheet(&self, id: u32) -> bool {
+        (self.wl.surf.as_ref()).is_some_and(|s| s.on_sheet == Some(id))
+    }
+
+    pub fn has_sheet(&self, id: u32) -> bool {
+        (self.wl.surf.as_ref()).is_some_and(|s| s.sheets.iter().any(|h| h.id == id))
+    }
+
+    /// A new sheet of `cells` frames.
+    pub fn new_sheet(&mut self, id: u32, (w, h): (u32, u32), cells: usize) -> Result<()> {
+        let wl = &mut self.wl;
+        let Some(s) = wl.surf.as_mut() else {
+            return Ok(());
+        };
+        s.buffers.retain(|b| b.busy.load(Ordering::Acquire));
+        let format = if wl.abgr {
+            wl_shm::Format::Abgr8888
+        } else {
+            wl_shm::Format::Argb8888
+        };
+        let buf = Buffer::new(&wl.shm, &wl.qh, w, h * cells as u32, format, false)?;
+        s.sheets.push(Sheet { id, buf, h });
+        Ok(())
+    }
+
+    /// Draws a frame into a cell of a sheet. (Written, not mapped: megabytes that are only
+    /// passed on never count as this process's.)
+    pub fn put_cell(&mut self, id: u32, cell: usize, frame: &[u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let sheets = self.wl.surf.as_ref().map(|s| &s.sheets);
+        let Some(s) = sheets.and_then(|v| v.iter().find(|h| h.id == id)) else {
+            return Ok(());
+        };
+        let f = std::fs::File::from(s.buf.fd.try_clone()?);
+        let at = cell as u64 * (s.buf.w * s.h * 4) as u64;
+        if s.buf.abgr {
+            return Ok(f.write_all_at(frame, at)?);
+        }
+        let mut to = vec![0; frame.len()];
+        copy_region(
+            frame,
+            &mut to,
+            s.buf.w,
+            (0, 0, s.buf.w as i32, s.h as i32),
+            false,
+        );
+        Ok(f.write_all_at(&to, at)?)
+    }
+
+    /// Lets go of a sheet (of the one on screen, once the compositor doesn't need it).
+    pub fn drop_sheet(&mut self, id: u32) {
+        if let Some(s) = &mut self.wl.surf
+            && let Some(k) = s.sheets.iter().position(|h| h.id == id)
+        {
+            let old = s.sheets.swap_remove(k).buf;
+            s.buffers.push(old);
+            s.buffers.retain(|b| b.busy.load(Ordering::Acquire));
+        }
+    }
+
+    /// Lets go of the sheets that aren't wanted.
+    pub fn keep_sheets(&mut self, wanted: impl Fn(u32) -> bool) {
+        let ids = self
+            .wl
+            .surf
+            .iter()
+            .flat_map(|s| s.sheets.iter().map(|h| h.id));
+        for id in ids.filter(|id| !wanted(*id)).collect::<Vec<_>>() {
+            self.drop_sheet(id);
+        }
+    }
+
+    /// Shows a cell of a sheet: no pixels are sent, only which part is seen and what of it is
+    /// new. (No answer is asked for either: nothing wakes this thread for it.)
+    pub fn show_cell(&mut self, id: u32, cell: usize, dirty: Rect) {
+        let Some(s) = self.wl.surf.as_mut() else {
+            return;
+        };
+        let Some(sheet) = s.sheets.iter().find(|h| h.id == id) else {
+            return;
+        };
+        let Some(v) = &s.viewport else { return };
+        let (w, h, y) = (sheet.buf.w, sheet.h, cell as i32 * sheet.h as i32);
+        let new = s.on_sheet != Some(id);
+        let r = if new {
+            (0, 0, w as i32, h as i32)
+        } else {
+            dirty
+        };
+        if new {
+            sheet.buf.busy.store(true, Ordering::Release);
+            s.wl.attach(Some(&sheet.buf.wl), 0, 0);
+        }
+        v.set_source(0.0, y as f64, w as f64, h as f64);
+        s.wl.damage_buffer(r.0, y + r.1, r.2, r.3);
+        s.wl.commit();
+        s.on_sheet = Some(id);
+    }
+
+    /// The same for a cell that was shown before, straight to the compositor (nothing may be
+    /// queued: see flush): these three requests are all that happens many times a second, and
+    /// woken from sleep the library takes longer over them than the kernel does. False: it
+    /// couldn't be sent.
+    pub fn turn_cell(&mut self, id: u32, cell: usize, dirty: Rect) -> bool {
+        let fd = self.fd();
+        let Some(s) = self.wl.surf.as_ref().filter(|s| s.on_sheet == Some(id)) else {
+            return false;
+        };
+        let (Some(sheet), Some(v)) = (s.sheets.iter().find(|h| h.id == id), &s.viewport) else {
+            return false;
+        };
+        let msg = turn_message(
+            (s.wl.id().protocol_id(), v.id().protocol_id()),
+            (sheet.buf.w, sheet.h),
+            cell,
+            dirty,
+        );
+        // SAFETY: sends from a buffer that outlives the call, on the connection's own socket.
+        let n = unsafe {
+            libc::send(
+                fd,
+                msg.as_ptr() as *const libc::c_void,
+                std::mem::size_of_val(&msg),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        // (So few bytes go whole or not at all: a stream socket splits only what is bigger.)
+        n == std::mem::size_of_val(&msg) as isize
     }
 
     /// A place still waiting for a frame applies when there is nothing new to draw (the size
@@ -826,6 +1016,35 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for Wl {
             busy.store(false, Ordering::Release);
         }
     }
+}
+
+/// The requests that show another cell of a sheet, as they go over the wire (each: the object,
+/// the size and number of the request, its arguments): wp_viewport.set_source,
+/// wl_surface.damage_buffer, wl_surface.commit.
+fn turn_message(
+    (surface, viewport): (u32, u32),
+    (w, h): (u32, u32),
+    cell: usize,
+    r: Rect,
+) -> [u32; 14] {
+    let y = cell as u32 * h;
+    let fixed = |v: u32| v << 8;
+    [
+        viewport,
+        24 << 16 | 1,
+        0,
+        fixed(y),
+        fixed(w),
+        fixed(h),
+        surface,
+        24 << 16 | 9,
+        r.0 as u32,
+        y + r.1 as u32,
+        r.2 as u32,
+        r.3 as u32,
+        surface,
+        8 << 16 | 6,
+    ]
 }
 
 /// What a buffer of size `own` has to catch up on after a frame of size `frame` changed `dirty`:
@@ -1224,6 +1443,37 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Wl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbers of the requests written by hand are the protocol's.
+    #[test]
+    fn a_turn_on_the_wire_is_what_the_protocol_says() {
+        use wayland_client::protocol::wl_surface::{REQ_COMMIT_OPCODE, REQ_DAMAGE_BUFFER_OPCODE};
+        use wayland_protocols::wp::viewporter::client::wp_viewport::REQ_SET_SOURCE_OPCODE;
+        let m = turn_message((7, 9), (200, 100), 3, (4, 5, 60, 70));
+        assert_eq!(
+            m[..6],
+            [
+                9,
+                24 << 16 | REQ_SET_SOURCE_OPCODE as u32,
+                0,
+                300 << 8,
+                200 << 8,
+                100 << 8
+            ]
+        );
+        assert_eq!(
+            m[6..12],
+            [
+                7,
+                24 << 16 | REQ_DAMAGE_BUFFER_OPCODE as u32,
+                4,
+                305,
+                60,
+                70
+            ]
+        );
+        assert_eq!(m[12..], [7, 8 << 16 | REQ_COMMIT_OPCODE as u32]);
+    }
 
     #[test]
     fn a_buffer_of_another_size_catches_up_whole() {

@@ -139,6 +139,54 @@ enum Moment {
     Live(f64),
 }
 
+/// How what is on screen moves: frames played over and over (see reel.rs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Beat {
+    /// What is shown.
+    pub key: u64,
+    /// How long each frame stays (ms), the first one, and how many there are.
+    pub step: f64,
+    pub first: i64,
+    pub frames: usize,
+}
+
+/// Of a loop too long to keep, a stretch to play over and over is looked for from and until
+/// here (ms).
+const SEAM_WITHIN_MS: f64 = 30_000.0;
+const SEAM_AFTER_MS: f64 = 5_000.0;
+/// It is no shorter than this, or than all there is room for if that is LEAST_FRAMES or more.
+const SEAM_LEAST_MS: f64 = 1_400.0;
+const LEAST_FRAMES: usize = 8;
+/// How high (px) Clawd is on the frames drawn to look for it.
+const SEAM_PX: f32 = 32.0;
+/// If it can't be had at the full rate, it is looked for at this one (ms a frame).
+const SEAM_SLOW: f64 = 100.0;
+
+/// The middle of frame `k`, `step` ms each: what it shows doesn't hang on a rounding.
+pub fn middle(k: i64, step: f64) -> i64 {
+    ((k as f64 + 0.5) * step).round() as i64
+}
+
+/// The same cells, all started at 0.
+pub fn timeless(cells: &[Cell]) -> Vec<Cell> {
+    let mut v = cells.to_vec();
+    for c in &mut v {
+        c.since = 0;
+        for a in &mut c.minis {
+            a.since = 0;
+        }
+    }
+    v
+}
+
+fn lcm(a: u64, b: u64) -> u64 {
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    a / x.max(1) * b
+}
+
 /// The frame on screen, kept so that the next one redraws only the pictures that moved: what
 /// lies over them (badges, labels, the list's words) is drawn once, and again only when it
 /// changes.
@@ -818,6 +866,8 @@ pub struct Art {
     /// How many times the pictures were changed (a picture's number in `docs` is not the same
     /// picture after that).
     sets: u32,
+    /// How each scene shown moves (see beat).
+    beats: HashMap<u64, Option<Beat>>,
     scratch: Scratch,
     sprite: Option<Pixmap>,
     font: Option<Option<Font>>,
@@ -1172,6 +1222,7 @@ impl Art {
             ahead: HashMap::new(),
             ahead_bytes: 0,
             sets: 0,
+            beats: HashMap::new(),
             scratch: Scratch::default(),
             sprite: None,
             font: None,
@@ -1257,6 +1308,7 @@ impl Art {
             self.docs.clear();
             self.timing.clear();
             self.splits.clear();
+            self.beats.clear();
             self.index.clear();
             self.cache.clear();
             self.cache_bytes = 0;
@@ -1699,6 +1751,212 @@ impl Art {
         }
         (self.sets, w, ht, j.alpha.to_bits()).hash(&mut h);
         h.finish()
+    }
+
+    /// How the frame without a list, labels or a pointer on it moves, whenever its pictures
+    /// started: at most `room` frames that repeat. None: it can't be kept (subagents coming or
+    /// going, a pet still being unpacked, no room).
+    pub fn beat(
+        &mut self,
+        scale: f32,
+        geo: &Geometry,
+        cells: &[Cell],
+        fps: u32,
+        room: usize,
+        now: i64,
+    ) -> Option<Beat> {
+        use std::hash::{Hash, Hasher};
+        // (A subagent that ended goes on to celebrate and fade by the clock alone.)
+        let ended = |c: &Cell| c.minis.iter().any(|a| a.end.is_some());
+        if geo.list > 0 || geo.label_w > 0 || room == 0 || cells.iter().any(ended) {
+            return None;
+        }
+        let pet = self.pet_ok(scale, geo, cells, &[]);
+        if self.unpacking()
+            || self
+                .jobs(scale, geo, cells, &[], pet, now)
+                .iter()
+                .any(Job::passing)
+        {
+            return None;
+        }
+        let cells = &timeless(cells);
+        let long = SEAM_AFTER_MS as i64 * 2;
+        let jobs = self.jobs(scale, geo, cells, &[], pet, long);
+        let still = self.static_key((0, 0), scale, geo, cells, &[], None, Labels::Never, pet, 0);
+        let mut moves = std::collections::hash_map::DefaultHasher::new();
+        (self.sets, fps, room).hash(&mut moves);
+        for j in &jobs {
+            (j.rect, j.pet, self.doc(j.role)).hash(&mut moves);
+        }
+        let mut key = moves.clone();
+        still.hash(&mut key);
+        // (Badges change nothing about how he moves.)
+        let (key, moves) = (key.finish(), moves.finish());
+        if let Some(b) = self.beats.get(&moves) {
+            return b.map(|b| Beat { key, ..b });
+        }
+        let beat = (self.loops(&jobs, fps, long))
+            .filter(|b| b.2 <= room)
+            .or_else(|| self.seam(geo, cells, fps, room, &jobs))
+            .map(|(step, first, frames)| Beat {
+                key,
+                step,
+                first,
+                frames,
+            });
+        if self.beats.len() > 200 {
+            self.beats.clear();
+        }
+        self.beats.insert(moves, beat);
+        beat
+    }
+
+    /// The frames after which all of these pictures repeat: how long each stays, the first one,
+    /// and how many.
+    fn loops(&mut self, jobs: &[Job], fps: u32, now: i64) -> Option<(f64, i64, usize)> {
+        let rate = jobs.iter().map(|j| Art::fps(j.role.pace(), fps)).max()?;
+        let mut step = 1000.0 / rate.max(1) as f64;
+        let mut period = 1u64;
+        for j in jobs {
+            let own = if let Some(mood) = j.pet {
+                let per = (mood.loop_ms() / mood.frames() as i64).max(1);
+                if jobs.len() == 1 {
+                    step = per as f64;
+                }
+                per as u64 * mood.frames() as u64
+            } else {
+                match self.moment(j.role, j.since, 1, 1, fps, now)? {
+                    (pic, Moment::Loop(..)) => self.timing.get(pic)?.0?.1,
+                    (pic, Moment::Parts(..)) => {
+                        let sp = self.splits.get(pic).copied().flatten()?;
+                        lcm(sp.lower.1.max(1), sp.upper.1.max(1))
+                    }
+                    (_, Moment::Live(_)) => return None,
+                }
+            };
+            period = lcm(period, own.max(1));
+            if period > LOOP_CAP_MS.max(60_000) {
+                return None;
+            }
+        }
+        let steps = period as f64 / step;
+        let whole = (steps - steps.round()).abs() < 1e-6 && steps >= 1.0;
+        whole.then(|| (step, (now as f64 / step) as i64, steps.round() as usize))
+    }
+
+    /// Of a longer loop: the stretch whose end meets its start best. Looked for once, on small
+    /// frames.
+    fn seam(
+        &mut self,
+        geo: &Geometry,
+        cells: &[Cell],
+        fps: u32,
+        room: usize,
+        jobs: &[Job],
+    ) -> Option<(f64, i64, usize)> {
+        if jobs.iter().any(|j| j.pet.is_some()) {
+            return None;
+        }
+        let rate = jobs.iter().map(|j| Art::fps(j.role.pace(), fps)).max()?;
+        let full = 1000.0 / rate.max(1) as f64;
+        let mut best = None;
+        for step in [full, SEAM_SLOW] {
+            if step < full {
+                break;
+            }
+            let least = ((SEAM_LEAST_MS / step).ceil() as usize).min(room);
+            if least < LEAST_FRAMES || (step == full && (least as f64) * step < SEAM_LEAST_MS) {
+                continue;
+            }
+            let (apart, usual, first, frames) = self.closest(geo, cells, fps, step, least, room)?;
+            best = Some((step, first, frames));
+            // Hardly to be seen among the changes from frame to frame.
+            if apart <= usual / 4 {
+                break;
+            }
+        }
+        best
+    }
+
+    /// The stretch of `least` to `most` steps where the frame after its last is most like its
+    /// first: how far they are apart, how far a frame usually is from the next, the first one and
+    /// how many.
+    fn closest(
+        &mut self,
+        geo: &Geometry,
+        cells: &[Cell],
+        fps: u32,
+        step: f64,
+        least: usize,
+        most: usize,
+    ) -> Option<(u64, u64, i64, usize)> {
+        let (w, h) = geo.size();
+        // (All those frames together take a megabyte or two for a moment.)
+        let scale = (SEAM_PX / geo.cell.1 as f32).min((6_000.0 / (w * h) as f32).sqrt());
+        let size = (
+            ((w as f32 * scale).round() as u32).max(1),
+            ((h as f32 * scale).round() as u32).max(1),
+        );
+        let (first, last) = (
+            (SEAM_AFTER_MS / step).ceil() as i64,
+            (SEAM_WITHIN_MS / step) as i64,
+        );
+        let mut comp = Composer::default();
+        let drawn = self.drawn;
+        let mut all: Vec<Box<[u8]>> = Vec::with_capacity((last - first) as usize);
+        for k in first..last {
+            let at = middle(k, step);
+            self.compose(
+                &mut comp,
+                size,
+                scale,
+                geo,
+                cells,
+                &[],
+                None,
+                Labels::Never,
+                fps,
+                at,
+            );
+            all.push(comp.bytes().into());
+        }
+        self.drawn = drawn;
+        self.drop_loops(geo, scale);
+        let apart = |a: &[u8], b: &[u8]| -> u64 {
+            a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum()
+        };
+        let mut usual: Vec<u64> = all.windows(2).map(|p| apart(&p[0], &p[1])).collect();
+        usual.sort_unstable();
+        let mut best: Option<(u64, usize, usize)> = None;
+        for len in (least..=most.min(all.len().saturating_sub(1))).rev() {
+            for s in 0..all.len() - len {
+                let d = apart(&all[s], &all[s + len]);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, s, len));
+                }
+            }
+            // (The longest of those that meet.)
+            if best.is_some_and(|b| b.0 == 0) {
+                break;
+            }
+        }
+        let (d, s, len) = best?;
+        Some((d, *usual.get(usual.len() / 2)?, first + s as i64, len))
+    }
+
+    /// The loops played this big are kept as whole frames: they aren't needed any more.
+    pub fn drop_loops(&mut self, geo: &Geometry, scale: f32) {
+        let high = [geo.cell.1, geo.mini.1].map(|h| (h as f32 * scale).round() as u32);
+        let near = |a: u32| high.iter().any(|h| a.abs_diff(*h) <= 1);
+        self.cache.retain(|k, _| !near(k.2));
+        self.ahead.retain(|k, _| !near(k.0.2));
+        self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
+        self.ahead_bytes = self
+            .ahead
+            .iter()
+            .map(|(k, a)| k.0.1 as usize * k.0.2 as usize * 4 * a.frames)
+            .sum();
     }
 
     /// What everything besides the pictures depends on: when it changes, all is drawn again.
@@ -2377,8 +2635,13 @@ impl Art {
     /// Frees what is not on screen: the loops of pictures played before, and the moods a pet
     /// played. They are made again when they are needed.
     pub fn let_go(&mut self) {
+        self.let_go_after(AHEAD_KEPT);
+    }
+
+    /// The same, but keeps the loops drawn within so many frames.
+    pub fn let_go_after(&mut self, frames: u64) {
         let drawn = self.drawn;
-        self.cache.retain(|_, l| l.used + AHEAD_KEPT >= drawn);
+        self.cache.retain(|_, l| l.used + frames >= drawn);
         self.cache.shrink_to_fit();
         self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
         if let Some(p) = &mut self.pet {
@@ -2723,7 +2986,7 @@ fn draw_close(pm: &mut PixmapMut, scale: f32, (x, y, w, h): (i32, i32, i32, i32)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -2746,7 +3009,7 @@ mod tests {
         }
     }
 
-    fn cell(state: State) -> Cell {
+    pub fn cell(state: State) -> Cell {
         Cell {
             pid: 1,
             state,
@@ -4070,6 +4333,62 @@ mod tests {
                 p.data(),
             )
             .unwrap();
+        }
+    }
+
+    /// What it costs to find frames to keep, and to draw them:
+    /// cargo test --release bench_reel -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_reel() {
+        use super::super::reel::{Reel, Scene, room};
+        let mut art = Art::new(&Pictures::default());
+        for (state, minis, count) in [
+            (State::Working, 0, 1),
+            (State::Working, 0, 2),
+            (State::Waiting, 0, 2),
+            (State::Waiting, 0, 3),
+            (State::Done, 0, 2),
+            (State::Working, 2, 1),
+            (State::Working, 2, 2),
+        ] {
+            let g = Geometry::new(116, &[minis], Labels::Never, true, false);
+            let size = {
+                let (w, h) = g.size();
+                (
+                    (w as f32 * 1.7).round() as u32,
+                    (h as f32 * 1.7).round() as u32,
+                )
+            };
+            let mut c = cell(state);
+            c.count = count;
+            c.minis = (0..minis)
+                .map(|i| agent(&format!("{i}"), 0, None))
+                .collect();
+            let cells = [c];
+            let t = std::time::Instant::now();
+            let beat = art.beat(1.7, &g, &cells, 15, room(size), 60_000).unwrap();
+            let found = t.elapsed();
+            let sc = Scene {
+                scale: 1.7,
+                geo: &g,
+                cells: &cells,
+                labels: Labels::Never,
+                fps: 15,
+            };
+            let mut sheet = vec![0u8; (size.0 * size.1 * 4) as usize * beat.frames];
+            let one = (size.0 * size.1 * 4) as usize;
+            let t = std::time::Instant::now();
+            Reel::draw(1, beat, size, &mut art, &sc, &mut |k, b| {
+                sheet[k * one..][..one].copy_from_slice(b)
+            });
+            println!(
+                "{state:?} +{minis} {size:?}: found in {found:?}, {} frames of {} ms drawn in {:?}, loops {} KB",
+                beat.frames,
+                beat.step,
+                t.elapsed(),
+                art.cache_bytes / 1024
+            );
         }
     }
 
