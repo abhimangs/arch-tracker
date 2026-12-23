@@ -342,6 +342,26 @@ fn live_notes(
     (notes, again)
 }
 
+/// Notices that say the same (two sessions of one folder that finished together) as one that says
+/// how many: Plasma refuses a second one of the same words right after the first.
+fn merged(notes: Vec<Note>) -> Vec<Note> {
+    let mut out: Vec<(Note, usize)> = vec![];
+    for n in notes {
+        match (out.iter_mut()).find(|(o, _)| (&o.summary, &o.body) == (&n.summary, &n.body)) {
+            Some((_, count)) => *count += 1,
+            None => out.push((n, 1)),
+        }
+    }
+    (out.into_iter())
+        .map(|(mut n, count)| {
+            if count > 1 {
+                n.summary = format!("{} ({count} sessions)", n.summary);
+            }
+            n
+        })
+        .collect()
+}
+
 async fn send_all(
     conn: &Connection,
     shared: &SharedRef,
@@ -353,7 +373,7 @@ async fn send_all(
         return;
     }
     let sound = snapshot(shared).0.notifications.sound;
-    for note in notes {
+    for note in merged(notes) {
         let replaces = shown.get(&note.family).copied().unwrap_or(0);
         match notify(conn, &note, replaces, sound).await {
             Ok(id) => {
@@ -436,6 +456,7 @@ fn wants_report(cfg: &Config) -> bool {
 async fn today(db: &std::path::Path, cfg: &Config) -> Option<DayReport> {
     let (db, cfg) = (db.to_path_buf(), cfg.clone());
     tokio::task::spawn_blocking(move || {
+        crate::util::make_room(crate::util::JOB_ROOM);
         let conn = crate::store::open_readonly(&db)?;
         let date = crate::util::local_date(crate::util::now_ms());
         let day = report::build_day(&conn, &cfg, &date);
@@ -891,6 +912,26 @@ mod tests {
     use crate::report::{Row, Session};
 
     const M: i64 = 60_000;
+
+    #[test]
+    fn notices_of_the_same_words_come_as_one() {
+        let note = |family: &str, body: &str| Note {
+            key: family.into(),
+            family: family.into(),
+            route: family.into(),
+            summary: "Codex finished".into(),
+            body: body.into(),
+        };
+        let out = merged(vec![
+            note("a", "In x."),
+            note("b", "In y."),
+            note("c", "In x."),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].summary, "Codex finished (2 sessions)");
+        assert_eq!(out[0].route, "a");
+        assert_eq!(out[1], note("b", "In y."));
+    }
 
     #[test]
     fn idle_agents_are_looked_at_less_often() {
