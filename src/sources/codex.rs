@@ -354,9 +354,11 @@ pub fn scan(conn: &mut Connection, roots: &[PathBuf], budget: u64, keep_from: i6
             .filter(|k| !seen.contains(k))
             .copied()
             .collect();
+        let tx = conn.transaction()?;
         for k in gone {
-            conn.execute("DELETE FROM codex_files WHERE key = ?1", [k])?;
+            tx.execute("DELETE FROM codex_files WHERE key = ?1", [k])?;
         }
+        tx.commit()?;
     }
     Ok(pass)
 }
