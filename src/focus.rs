@@ -74,7 +74,7 @@ async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
         };
         chain = to_terminal(&table, ancestors(&table, client));
     }
-    let mut pane = None;
+    let (mut pane, mut behind) = (None, false);
     for p in &chain {
         if table.get(*p).is_none_or(|s| s.comm != "kitty") {
             continue;
@@ -96,6 +96,7 @@ async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
             if front && kitty::focus_window(&sock, w.id).await.is_ok() {
                 return Ok(());
             }
+            behind = !front;
             pane = Some((sock, w.id, w.title.clone()));
         }
         break;
@@ -127,20 +128,22 @@ async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
         // What its window says of the switch takes a moment.
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     }
-    raise(conn, &chain, caption.as_deref(), &before).await
+    raise(conn, &chain, caption.as_deref(), &before, behind).await
 }
 
 /// Raises the window of one of these processes, the one with this title if it has several.
-/// (`before`: the windows as they were before its terminal was asked to switch tabs.)
+/// (`before`: the windows as they were before its terminal was asked to switch tabs; `behind`: its
+/// terminal said that it isn't the window in front.)
 async fn raise(
     conn: &Connection,
     chain: &[u32],
     caption: Option<&str>,
     before: &[crate::sources::wm::Win],
+    behind: bool,
 ) -> Result<()> {
     use crate::sources::wm::Wm;
     match crate::sources::wm::detect() {
-        Wm::Kwin => crate::sources::kwin::activate(conn, chain, caption).await,
+        Wm::Kwin => crate::sources::kwin::activate(conn, chain, caption, behind).await,
         Wm::Hyprland(dir) => crate::sources::hyprland::focus(&dir, chain, caption, before).await,
         Wm::Sway(sock) => crate::sources::sway::focus(&sock, chain, caption, before).await,
         Wm::Niri(sock) => crate::sources::niri::focus(&sock, chain, caption, before).await,
@@ -171,7 +174,7 @@ pub async fn chatgpt(conn: &Connection, thread: &str) -> Result<()> {
         let _ = child.wait().await;
     });
     if !windows.is_empty() {
-        raise(conn, &windows, None, &[]).await?;
+        raise(conn, &windows, None, &[], false).await?;
     }
     Ok(())
 }
@@ -367,7 +370,7 @@ async fn open(
                     .find(|x| x.id == w)
                     .map(|x| x.title.clone())
             });
-            return raise(conn, &[k.pid], caption.as_deref(), &[]).await;
+            return raise(conn, &[k.pid], caption.as_deref(), &[], false).await;
         }
     }
     for g in table

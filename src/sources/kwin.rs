@@ -336,9 +336,15 @@ const ACTIVATE_NAME: &str = "arch-tracker-activate";
 /// Brings forward the window of the nearest process in `pids` (a process, then its parents) that
 /// has one, preferring one titled `caption`. A one-off KWin script does it, so focus-stealing
 /// prevention doesn't hold it back; KWin switches virtual desktops for it if it has to.
-pub async fn activate(conn: &Connection, pids: &[u32], caption: Option<&str>) -> Result<()> {
+/// `behind`: its terminal said that it isn't the window in front.
+pub async fn activate(
+    conn: &Connection,
+    pids: &[u32],
+    caption: Option<&str>,
+    behind: bool,
+) -> Result<()> {
     let path = util::runtime_dir().join("kwin-activate.js");
-    std::fs::write(&path, activate_script(pids, caption))?;
+    std::fs::write(&path, activate_script(pids, caption, behind))?;
     let ran = run_once(conn, &path.to_string_lossy(), 400).await;
     // It holds the window's title: not left on disk.
     let _ = std::fs::remove_file(&path);
@@ -378,23 +384,25 @@ async fn run_once(conn: &Connection, path: &str, ms: u64) -> Result<()> {
     Ok(())
 }
 
-fn activate_script(pids: &[u32], caption: Option<&str>) -> String {
+fn activate_script(pids: &[u32], caption: Option<&str>, behind: bool) -> String {
     let pids = serde_json::to_string(pids).unwrap_or_else(|_| "[]".into());
     let caption = serde_json::to_string(&caption).unwrap_or_else(|_| "null".into());
     format!(
         "(function () {{
     var pids = {pids};
     var caption = {caption};
+    var behind = {behind};
     var best = null, rank = 1e9;
     workspace.windowList().forEach(function (w) {{
         var i = pids.indexOf(w.pid);
         if (i < 0 || !w.normalWindow) return;
         // A window that just asked for focus (its terminal switched to the tab) comes first. The
-        // one in front has no need to ask: of windows that are otherwise alike, it is the one.
+        // one in front has no need to ask: of windows that are otherwise alike, it is the one
+        // (unless its terminal said it is another).
         // (KWin tells windows of one title apart by a number: \"title <2>\".)
         var title = w.caption.replace(/ <\\d+>$/, '');
         var r = (w.demandsAttention ? 0 : 1000) + i * 2 + (caption !== null && w.caption !== caption && title !== caption ? 1 : 0)
-            + (w === workspace.activeWindow ? 0 : 0.5);
+            + ((w === workspace.activeWindow) === behind ? 0.5 : 0);
         if (r < rank) {{ best = w; rank = r; }}
     }});
     if (best) {{
@@ -486,13 +494,16 @@ mod tests {
 
     #[test]
     fn the_activation_script_names_the_processes_and_the_title() {
-        let js = activate_script(&[950, 900], Some("a \"quoted\" title"));
+        let js = activate_script(&[950, 900], Some("a \"quoted\" title"), false);
         assert!(js.contains("var pids = [950,900];"), "{js}");
         assert!(
             js.contains(r#"var caption = "a \"quoted\" title";"#),
             "{js}"
         );
-        assert!(activate_script(&[1], None).contains("var caption = null;"));
+        assert!(js.contains("var behind = false;"), "{js}");
+        let js = activate_script(&[1], None, true);
+        assert!(js.contains("var caption = null;"), "{js}");
+        assert!(js.contains("var behind = true;"), "{js}");
     }
 
     #[test]
