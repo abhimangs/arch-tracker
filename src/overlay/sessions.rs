@@ -96,7 +96,7 @@ pub struct Record {
     pub started_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Session {
     pub pid: u32,
     /// The folder Claude runs in (for the label). Sent out only as "folder", home-abbreviated.

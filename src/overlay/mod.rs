@@ -75,7 +75,7 @@ fn budget_for(cores: usize) -> f64 {
 /// The most the overlay's thread takes of that, however quiet the rest is.
 const BUDGET: f64 = 0.0012;
 /// What it keeps while the rest is busy (a report being made, say), so Clawd never stops.
-const BUDGET_LEAST: f64 = 0.0004;
+const BUDGET_LEAST: f64 = 0.0002;
 /// What went over the budget is saved again over this long.
 const OWED_OVER: Duration = Duration::from_secs(20);
 /// How far back the rest's use is averaged (its work comes in bursts).
@@ -93,7 +93,6 @@ const _: () = assert!(1000.0 / FLOOR_FPS < BATCH_MAX.as_millis() as f64);
 /// Starting costs about half of what a minute may: for this long after it, he keeps to this much,
 /// so that the first minute stays within the budget too.
 const START_SAVES: Duration = Duration::from_secs(75);
-const START_LEAST: f64 = BUDGET_LEAST / 2.0;
 /// How often the governor looks at what the thread used.
 const BUDGET_WINDOW: Duration = Duration::from_secs(2);
 const SLOW_WINDOW: Duration = Duration::from_secs(12);
@@ -538,6 +537,8 @@ struct Runtime {
     /// When pointer events were last handled (the next burst waits POINTER_BATCH).
     pointer_seen: Option<Instant>,
     out: UnboundedSender<Out>,
+    /// The sessions as last sent out.
+    sent: Option<Vec<Session>>,
     dirty: bool,
 }
 
@@ -627,7 +628,7 @@ impl Governor {
     /// The share of a core this thread may use now.
     fn budget(&self) -> f64 {
         if self.saves_until.is_some_and(|t| Instant::now() < t) {
-            return START_LEAST;
+            return BUDGET_LEAST;
         }
         let owed = self.over / OWED_OVER.as_secs_f64();
         (self.app - self.others - owed).clamp(BUDGET_LEAST, BUDGET)
@@ -1133,6 +1134,7 @@ impl Runtime {
             gov: Governor::starting(),
             pointer_seen: None,
             out,
+            sent: None,
             dirty: true,
         };
         rt.saved = load_saved();
@@ -1301,7 +1303,10 @@ impl Runtime {
                         s
                     })
                     .collect();
-                let _ = self.out.send(Out::Sessions(sessions));
+                if self.sent.as_ref() != Some(&sessions) {
+                    self.sent = Some(sessions.clone());
+                    let _ = self.out.send(Out::Sessions(sessions));
+                }
                 self.status.agents = self.agents.working()
                     + self
                         .codex_crews
@@ -2672,7 +2677,12 @@ impl Runtime {
         }
         if listed == self.rows.is_empty() {
             // What the list left is given back after it, at once only if it is much.
-            self.trim_at = Some(Instant::now() + Duration::from_millis(400));
+            let after = if listed {
+                Duration::from_millis(400)
+            } else {
+                LIST_TRIM
+            };
+            self.trim_at = Some(Instant::now() + after);
             self.after_list = listed;
         }
         let geo = self
@@ -2775,7 +2785,11 @@ impl Runtime {
                         self.list_close_at = Some(Instant::now() + LIST_LINGER);
                     }
                     let listed = self.lists();
-                    if was != at.is_some() && (self.settings.labels == Labels::Hover || listed) {
+                    // (An open list stays as it is until it closes.)
+                    if was != at.is_some()
+                        && self.rows.is_empty()
+                        && (self.settings.labels == Labels::Hover || listed)
+                    {
                         self.dirty = true; // the label area (or the list) comes or goes
                     }
                     // Of a stack, the list opens on the one in the corner.
@@ -3171,7 +3185,7 @@ mod tests {
         g.app = 0.0015;
         assert_eq!(g.wait(15), Duration::from_secs(1));
         window(&mut g, 20, 20 * 300);
-        assert!(share(&g, 15, 300) <= START_LEAST * 1.001);
+        assert!(share(&g, 15, 300) <= BUDGET_LEAST * 1.001);
         // Then as ever.
         g.saves_until = Some(Instant::now());
         window(&mut g, 20, 20 * 60);

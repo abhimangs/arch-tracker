@@ -153,9 +153,39 @@ pub struct Composer {
     /// The list's row under the pointer: where it is on the frame, and what was there before it
     /// was lit.
     lit: Option<(usize, Rect, Vec<u8>)>,
+    /// The frame of the other size, from before the list opened or closed: it is put back as it
+    /// was if nothing on it changed meanwhile.
+    spare: Option<Box<Composer>>,
 }
 
+/// A frame bigger than this isn't kept for later (many sessions' list).
+const SPARE_MAX: usize = 1_500_000;
+
 impl Composer {
+    /// The spare frame takes the place of the one on screen if it is the one wanted now.
+    fn put_back(&mut self, (bw, bh): (u32, u32), key: u64) -> bool {
+        let fits = |c: &Composer| {
+            c.key == key && (c.back.as_ref()).is_some_and(|b| (b.width(), b.height()) == (bw, bh))
+        };
+        if fits(self) || !self.spare.as_deref().is_some_and(fits) {
+            return false;
+        }
+        let Some(spare) = self.spare.take() else {
+            return false;
+        };
+        let was = std::mem::replace(self, *spare);
+        self.keep(was);
+        true
+    }
+
+    /// Keeps a frame for later, without the light on a row.
+    fn keep(&mut self, mut was: Composer) {
+        was.spare = None;
+        was.light(None, 1.0);
+        let small = |b: &Pixmap| b.data().len() <= SPARE_MAX;
+        self.spare = was.back.as_ref().is_some_and(small).then(|| Box::new(was));
+    }
+
     /// Lights the list's row `k` (at `at`, inside the frame) in place of the one lit before,
     /// without drawing anything again. Returns what changed.
     fn light(&mut self, row: Option<(usize, Rect)>, scale: f32) -> Option<Rect> {
@@ -1367,6 +1397,7 @@ impl Art {
         let jobs = self.jobs(scale, geo, cells, rows, pet, now);
         let ids: Vec<u64> = jobs.iter().map(|j| self.frame_id(j, fps, now)).collect();
         let key = self.static_key((bw, bh), scale, geo, cells, rows, hover, labels, pet, now);
+        let put_back = comp.put_back((bw, bh), key);
         let whole = comp
             .back
             .as_ref()
@@ -1381,8 +1412,13 @@ impl Art {
                 .any(|(s, id)| s.1 != *id);
         if whole {
             // A big one (the list, a stack) takes as much again for a moment.
-            if bw * bh * 4 > 1 << 20 {
+            // (For the list, room was made as it opened.)
+            if geo.list == 0 && bw * bh * 4 > 1 << 20 {
                 crate::util::make_room(ROOM_FROM);
+            }
+            if (comp.back.as_ref()).is_some_and(|b| (b.width(), b.height()) != (bw, bh)) {
+                let was = std::mem::take(comp);
+                comp.keep(was);
             }
             let mut back = match comp.back.take() {
                 Some(mut b) if (b.width(), b.height()) == (bw, bh) => {
@@ -1465,6 +1501,10 @@ impl Art {
                 o.put(back, r);
             }
             dirty = Some(dirty.map_or(r, |d| union(d, r)));
+        }
+        if put_back {
+            // (The frame shown before was another.)
+            return Some((0, 0, bw as i32, bh as i32));
         }
         dirty
     }
