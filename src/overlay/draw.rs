@@ -1675,7 +1675,9 @@ impl Art {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let (w, ht) = (j.rect.2.max(0) as u32, j.rect.3.max(0) as u32);
         if let Some(mood) = j.pet {
-            (3u8, mood, mood.frame_at(now - j.since), w, ht).hash(&mut h);
+            let frame = mood.frame_at(now - j.since);
+            // (Of another pet the same frame is another picture.)
+            (3u8, self.sets, mood, frame, w, ht).hash(&mut h);
             return h.finish();
         }
         match self.moment(j.role, j.since, w, ht, fps, now) {
@@ -2782,6 +2784,34 @@ mod tests {
         }
         let closed = Geometry::new(64, &[0], Labels::Never, false, false);
         assert_eq!(held(&closed, None), None);
+    }
+
+    #[test]
+    fn the_frame_from_before_the_list_is_put_back() {
+        let frame = |w: u32, h: u32, key: u64, v: u8| {
+            let mut p = Pixmap::new(w, h).unwrap();
+            p.data_mut().fill(v);
+            Composer {
+                back: Some(p),
+                key,
+                ..Composer::default()
+            }
+        };
+        let mut c = frame(20, 20, 2, 9);
+        c.light(Some((0, (2, 2, 10, 10))), 1.0);
+        let list = std::mem::replace(&mut c, frame(4, 4, 1, 7));
+        c.keep(list);
+        // Another key, or another size: not the one.
+        assert!(!c.put_back((20, 20), 3));
+        assert!(!c.put_back((21, 20), 2));
+        // The list's, without the light on its row; then the small one again.
+        assert!(c.put_back((20, 20), 2));
+        assert_eq!(c.bytes(), [9; 1600]);
+        assert!(c.put_back((4, 4), 1));
+        assert_eq!(c.bytes(), [7; 64]);
+        // A big one isn't kept.
+        c.keep(frame(1000, 400, 5, 1));
+        assert!(c.spare.is_none());
     }
 
     #[test]
