@@ -65,7 +65,7 @@ const LABEL_W: u32 = 300;
 const LIST_HEAD: u32 = 26;
 const LIST_ROW: u32 = 30;
 const LIST_PAD: u32 = 6;
-pub const LIST_MAX: usize = 14;
+pub const LIST_MAX: usize = 10;
 /// The moment of its picture a row's small Clawd shows.
 const ROW_POSE_MS: i64 = 1400;
 
@@ -806,6 +806,8 @@ pub struct Art {
     /// within LOOP_CAP_MS (or stand still).
     cache: HashMap<LoopKey, Loop>,
     cache_bytes: usize,
+    /// What the loops and the frames drawn ahead may hold now: CACHE_MAX, less beside a big frame.
+    cache_max: usize,
     /// Frames composed: tells the loops on screen from those left over.
     drawn: u64,
     /// Loops that did not fit CACHE_MAX: drawn live.
@@ -831,6 +833,14 @@ pub struct Art {
 /// What the cached loops and the frames drawn ahead may hold in all (a loop: its frames' changes
 /// and one whole frame).
 const CACHE_MAX: usize = 8 << 20;
+
+/// What the loops may hold beside a frame of `frame` bytes: it is in memory about four times (as
+/// drawn, in two buffers, and while it changes), and all of it has to fit in the 20 MB.
+fn cache_beside(frame: usize) -> usize {
+    (9_usize << 20)
+        .saturating_sub(4 * frame)
+        .clamp(1 << 20, CACHE_MAX)
+}
 
 /// Pictures whose animations all repeat within this many ms have their frames cached.
 const LOOP_CAP_MS: u64 = 30_000;
@@ -1156,6 +1166,7 @@ impl Art {
             pictures: pictures.clone(),
             cache: HashMap::new(),
             cache_bytes: 0,
+            cache_max: CACHE_MAX,
             drawn: 0,
             too_big: HashSet::new(),
             ahead: HashMap::new(),
@@ -1963,8 +1974,8 @@ impl Art {
         if let Some(l) = self.cache.get_mut(&key) {
             l.used = drawn;
         } else {
-            if whole > CACHE_MAX / 4 || !self.make_room(whole, Some(key)) {
-                self.give_up(key, whole > CACHE_MAX / 4);
+            if whole > self.cache_max / 4 || !self.make_room(whole, Some(key)) {
+                self.give_up(key, whole > self.cache_max / 4);
                 return None;
             }
             self.cache_bytes += whole;
@@ -2059,7 +2070,7 @@ impl Art {
                 .cache
                 .get(&key)
                 .is_some_and(|l| l.seen >= SAMPLE_FRAMES)
-                && projected > CACHE_MAX;
+                && projected > self.cache_max;
             if too_much || !self.make_room(kept, Some(key)) {
                 if let Some(l) = self.cache.remove(&key) {
                     self.cache_bytes = self.cache_bytes.saturating_sub(l.bytes);
@@ -2088,12 +2099,12 @@ impl Art {
     /// and those on screen (pictures taking each other's room would all be drawn afresh forever).
     /// Whether it fits now.
     fn make_room(&mut self, more: usize, keep: Option<LoopKey>) -> bool {
-        if self.cache_bytes + self.ahead_bytes + more <= CACHE_MAX {
+        if self.cache_bytes + self.ahead_bytes + more <= self.cache_max {
             return true;
         }
         self.ahead.clear();
         self.ahead_bytes = 0;
-        if self.cache_bytes + more > CACHE_MAX {
+        if self.cache_bytes + more > self.cache_max {
             // (Its other layers stay too: a picture needs them together.)
             let group = |k: &LoopKey| (k.0 & ((1 << PART_SHIFT) - 1), k.1, k.2, k.3);
             let drawn = self.drawn;
@@ -2102,7 +2113,7 @@ impl Art {
             });
             self.cache_bytes = self.cache.values().map(|l| l.bytes).sum();
         }
-        self.cache_bytes + more <= CACHE_MAX
+        self.cache_bytes + more <= self.cache_max
     }
 
     /// The loop's time for `frame`.
@@ -2206,7 +2217,7 @@ impl Art {
             }
             // Several frames at once when they fit beside the loops (those of pictures that left
             // go first), else one at a time.
-            let room = |a: &Art| CACHE_MAX.saturating_sub(a.cache_bytes + a.ahead_bytes);
+            let room = |a: &Art| a.cache_max.saturating_sub(a.cache_bytes + a.ahead_bytes);
             if room(self) < whole * AHEAD_FRAMES {
                 let drawn = self.drawn;
                 self.ahead.retain(|_, a| a.used + 1 >= drawn);
@@ -2373,6 +2384,20 @@ impl Art {
         if let Some(p) = &mut self.pet {
             p.keep(&self.pet_wants);
         }
+    }
+
+    /// A frame of this many bytes is on screen: the loops keep to what is left beside it.
+    pub fn beside(&mut self, frame: usize) {
+        let max = cache_beside(frame);
+        if max == self.cache_max {
+            return;
+        }
+        if max < self.cache_max && self.cache_bytes + self.ahead_bytes > max {
+            self.trim();
+        }
+        self.cache_max = max;
+        // (What didn't fit then may now.)
+        self.too_big.clear();
     }
 
     /// Frees cached frames (the overlay hid, or its size changed).
@@ -3289,7 +3314,7 @@ mod tests {
         assert_eq!(list_fits(2160, 0), LIST_MAX);
         assert!(list_fits(400, 0) < LIST_MAX);
         // Clawd halfway down: what there is under him.
-        assert!(list_fits(540, 200) < list_fits(540, 0));
+        assert!(list_fits(440, 200) < list_fits(440, 0));
         assert_eq!(list_fits(0, 0), 3);
         assert_eq!(list_head((12, 0)), "12 open");
         assert_eq!(list_head((20, 3)), "20 open · 3 want you");
@@ -3678,6 +3703,28 @@ mod tests {
         let key = *art.cache.keys().next().expect("a loop");
         let lc = &art.cache[&key];
         assert!(lc.deltas.iter().filter(|d| d.is_some()).count() as u32 >= lc.frames - 1);
+    }
+
+    #[test]
+    fn beside_a_big_frame_less_is_kept() {
+        assert_eq!(cache_beside(200 << 10), CACHE_MAX);
+        assert_eq!(cache_beside(1 << 20), 5 << 20);
+        assert_eq!(cache_beside(2 << 20), 1 << 20);
+        assert_eq!(cache_beside(5 << 20), 1 << 20);
+        let mut art = Art::new(&Pictures::default());
+        let (pic, _) = (art.moment(Role::Session(State::Working), 0, 200, 200, 15, 1500)).unwrap();
+        for f in 0..20 {
+            art.loop_pix((pic, 200, 200, 15), f);
+        }
+        assert!(art.cache_bytes > 0);
+        art.cache_bytes = 2 << 20;
+        art.beside(5 << 20);
+        assert_eq!(
+            (art.cache_bytes, art.cache.len(), art.cache_max),
+            (0, 0, 1 << 20)
+        );
+        art.beside(0);
+        assert_eq!(art.cache_max, CACHE_MAX);
     }
 
     #[test]

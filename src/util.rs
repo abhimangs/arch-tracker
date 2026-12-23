@@ -85,6 +85,10 @@ pub fn make_room(over: u64) {
     }
 }
 
+/// A job beside the drawing (reading usage logs, looking at every process) begins with no more than
+/// this in use: with a long list open, what it needs on top would go past the 20 MB.
+pub const JOB_ROOM: u64 = 31 << 19;
+
 /// Of these mappings, those of files that also hold code: programs and libraries, which stay. Any
 /// other file (a font) may be let go by another thread between the look and the drop, and memory
 /// in use take its place.

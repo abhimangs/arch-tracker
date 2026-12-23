@@ -95,6 +95,7 @@ pub fn spawn(shared: SharedRef, db: PathBuf) {
             };
             let db = db.clone();
             let pass = tokio::task::spawn_blocking(move || -> Result<Pass> {
+                crate::util::make_room(crate::util::JOB_ROOM);
                 let mut conn = Connection::open_with_flags(
                     &db,
                     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

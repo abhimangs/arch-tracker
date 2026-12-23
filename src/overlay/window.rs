@@ -157,6 +157,9 @@ pub enum UiEvent {
     RightClick,
 }
 
+/// Of frames bigger than this (bytes), only two buffers are kept.
+const BIG_BUFFER: u32 = 3 << 19;
+
 struct Buffer {
     wl: wl_buffer::WlBuffer,
     pool: wl_shm_pool::WlShmPool,
@@ -632,7 +635,8 @@ impl Window {
             .position(|b| !b.busy.load(Ordering::Acquire) && b.w == bw && b.h == bh)
         {
             Some(i) => i,
-            None if s.buffers.len() < 3 => {
+            // (A big one is megabytes: two do, one on screen and one to draw in.)
+            None if s.buffers.len() < if bw * bh * 4 > BIG_BUFFER { 2 } else { 3 } => {
                 let format = if wl.abgr {
                     wl_shm::Format::Abgr8888
                 } else {

@@ -379,6 +379,11 @@ const ROOM_AFTER: u64 = 31 << 19;
 /// is given back.
 const RSS_LOOK: Duration = Duration::from_secs(3);
 
+/// More than this is never kept in use while frames are drawn: looked at with each, given back at
+/// once, though not more often than every CEILING_EVERY.
+const CEILING: u64 = 32 << 19;
+const CEILING_EVERY: Duration = Duration::from_millis(500);
+
 /// How long the overlay waits before starting over after its n-th fault in ten minutes: 2 s, then
 /// 10 s, 1 min, and 5 min from the fourth on.
 fn restart_wait(n: usize) -> Duration {
@@ -527,6 +532,8 @@ struct Runtime {
     after_list: bool,
     /// When the memory in use was last looked at.
     rss_looked: Instant,
+    /// When the ceiling last had memory given back.
+    held: Instant,
     /// Nothing on screen moves.
     resting: bool,
     /// The screen's scale, as of the last frame.
@@ -1129,6 +1136,7 @@ impl Runtime {
             after_list: false,
             trim_at: Some(Instant::now() + SETTLED),
             rss_looked: Instant::now(),
+            held: Instant::now(),
             resting: false,
             scale: 1.0,
             gov: Governor::starting(),
@@ -2975,6 +2983,14 @@ impl Runtime {
             a.set_pet(pet);
             a
         });
+        art.beside((bw * bh * 4) as usize);
+        if self.held.elapsed() > CEILING_EVERY
+            && crate::util::process_rss().is_some_and(|b| b > CEILING)
+        {
+            self.held = Instant::now();
+            art.let_go();
+            crate::util::trim_memory();
+        }
         let hover = if self.drag.is_some() {
             None
         } else {

@@ -835,6 +835,7 @@ impl Tracker {
             // The old index (every desktop entry) was just freed: give the pages back.
             util::trim_heap();
         }
+        util::make_room(util::JOB_ROOM);
         // One read of /proc per tick, shared by terminal inspection and the agent scan.
         let procs = (self.paused.is_none() && !self.suspended).then(|| {
             let agents = self.agent_scanner.tool_pids();
@@ -895,6 +896,7 @@ impl Tracker {
         }
         self.reconcile(now);
         if self.last_flush.elapsed().as_secs() >= self.cfg.general.flush_interval_secs {
+            util::make_room(util::JOB_ROOM);
             self.flush(now);
         }
     }
