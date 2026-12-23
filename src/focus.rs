@@ -74,13 +74,7 @@ async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
         };
         chain = to_terminal(&table, ancestors(&table, client));
     }
-    // An older wish for attention (a bell) of another of its windows would pass for this one's.
-    let wm = crate::sources::wm::detect();
-    if let crate::sources::wm::Wm::Kwin = wm {
-        crate::sources::kwin::calm(conn, &chain).await;
-    }
-    let before = crate::sources::wm::windows(&wm).await;
-    let mut caption = None;
+    let mut pane = None;
     for p in &chain {
         if table.get(*p).is_none_or(|s| s.comm != "kitty") {
             continue;
@@ -97,16 +91,27 @@ async fn agent_now(conn: &Connection, pid: u32) -> Result<()> {
                 panes.find(|w| w.holds(&chain)).map(|w| (o.is_focused, w))
             })
         {
-            // The tab and pane; the window is raised below even if kitty refuses.
-            if kitty::focus_window(&sock, w.id).await.is_ok() {
-                if front {
-                    // Its window already is in front: looking for it could only find another.
-                    return Ok(());
-                }
-                caption = Some(w.title.clone());
+            // Its window already is in front: the tab and pane are all there is to do (looking for
+            // the window could only find another).
+            if front && kitty::focus_window(&sock, w.id).await.is_ok() {
+                return Ok(());
             }
+            pane = Some((sock, w.id, w.title.clone()));
         }
         break;
+    }
+    // An older wish for attention (a bell) of another of its windows would pass for this one's.
+    let wm = crate::sources::wm::detect();
+    if let crate::sources::wm::Wm::Kwin = wm {
+        crate::sources::kwin::calm(conn, &chain).await;
+    }
+    let before = crate::sources::wm::windows(&wm).await;
+    let mut caption = None;
+    // The tab and pane; the window is raised below even if kitty refuses.
+    if let Some((sock, id, title)) = pane
+        && kitty::focus_window(&sock, id).await.is_ok()
+    {
+        caption = Some(title);
     }
     // Ghostty: its own action switches to the exact tab (and split).
     let mut asked = !before.is_empty();
