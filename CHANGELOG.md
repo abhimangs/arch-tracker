@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows
   processor time. His frames are drawn once into a buffer the compositor keeps, and each frame shown is only
   another part of it. Of a loop too long to keep, a stretch whose end meets its start is played.
 - He keeps moving while you only watch, and holds still after 5 minutes without input (it was 30 seconds).
+  Asleep he goes on breathing (he lay still after 20 seconds), and done he goes on celebrating until you have seen it.
 - Every Claude Code and Codex session is on Clawd's list: Codex terminals that run their conversation
   themselves, several in one folder, Claude Code's background agents and Codex turns whose terminal
   was closed (a click opens them in a new tab), and Codex's subagents. A long list scrolls.

@@ -145,6 +145,10 @@ impl Reel {
         while next - step < n && self.shots[at(next)].cell == shot.cell {
             next += 1;
         }
+        if self.shots[at(next)].cell == shot.cell {
+            // A picture that doesn't move.
+            return (turn, 60_000);
+        }
         let at = self.start as f64 + next as f64 * self.beat.step;
         (turn, (at - now as f64).ceil().max(1.0) as u64)
     }
@@ -247,6 +251,30 @@ mod tests {
             // (He stands still between two jumps.)
             assert!(turns >= 6 * fps, "{state:?}: {turns} {b:?}");
         }
+    }
+
+    #[test]
+    fn a_sleeping_clawd_moves_and_a_still_picture_costs_nothing() {
+        let (_, drawn, turns) = play(&[cell(State::Idle)], 34);
+        assert!(drawn > 10 && turns > 50, "{drawn} {turns}");
+        let mut art = Art::new(&Pictures {
+            idle: "static-base".into(),
+            ..Pictures::default()
+        });
+        let geo = Geometry::new(40, &[0], Labels::Never, true, false);
+        let cells = [cell(State::Idle)];
+        let beat = art.beat(1.0, &geo, &cells, FPS, 34, 60_000).unwrap();
+        let sc = Scene {
+            scale: 1.0,
+            geo: &geo,
+            cells: &cells,
+            labels: Labels::Never,
+            fps: FPS,
+        };
+        let mut r = Reel::draw(1, beat, geo.size(), &mut art, &sc, &mut |_, _| ());
+        r.begin(0);
+        assert!(r.turn(0).0.is_some());
+        assert_eq!(r.turn(5_000), (None, 60_000));
     }
 
     #[test]

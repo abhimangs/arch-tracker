@@ -444,10 +444,9 @@ opencode's and Hermes' records act only when something changes, at most twice a 
 writes.
 
 The Claude overlay costs nothing while no session is open, holds still at no cost while the screen is
-locked or you are away, and hides while a fullscreen window is in front. A governor measures what the
-overlay and the rest of the app use and draws his frames only as often as the budget affords, evenly
-spaced: on the setup above 3 to 4 a second while he works or waits. Twenty seconds after he falls
-asleep, or a minute and a half after a turn is done, he lies still until something happens. A smaller
+locked or you are away, and hides while a fullscreen window is in front. Asleep he
+breathes at 5 to 6 frames a second for as long as you are there (0.007 %, and KWin's 0.05 %). Where his frames can't
+be kept (the list open, labels always shown, subagents coming and going) a governor draws them only as often as the budget affords. A smaller
 Clawd or a lower screen scale costs less and moves more smoothly. Only what moved is redrawn. One Clawd per session takes more memory (each one more on screen).
 
 ## How it works

@@ -159,8 +159,10 @@ const SEAM_LEAST_MS: f64 = 1_400.0;
 const LEAST_FRAMES: usize = 8;
 /// How high (px) Clawd is on the frames drawn to look for it.
 const SEAM_PX: f32 = 32.0;
-/// If it can't be had at the full rate, it is looked for at this one (ms a frame).
+/// If it can't be had at the full rate, it is looked for at these (ms a frame): the second one
+/// only for who moves slowly anyway (asleep, or waiting for the usage limit).
 const SEAM_SLOW: f64 = 100.0;
+const SEAM_SLOWER: f64 = 180.0;
 
 /// The middle of frame `k`, `step` ms each: what it shows doesn't hang on a rounding.
 pub fn middle(k: i64, step: f64) -> i64 {
@@ -1627,8 +1629,7 @@ impl Art {
             v.push(Job {
                 rect: if pet.is_some() { pet_rect(rect) } else { rect },
                 role: Role::Session(c.state),
-                // (Once he has moved long enough he holds the moment it ended.)
-                since: super::moves_for(c.state).map_or(c.since, |ms| c.since.max(now - ms)),
+                since: c.since,
                 alpha: 1.0,
                 grow: None,
                 pet,
@@ -1860,23 +1861,32 @@ impl Art {
         }
         let rate = jobs.iter().map(|j| Art::fps(j.role.pace(), fps)).max()?;
         let full = 1000.0 / rate.max(1) as f64;
-        let mut best = None;
-        for step in [full, SEAM_SLOW] {
-            if step < full {
+        let slow = jobs
+            .iter()
+            .all(|j| matches!(j.role.pace(), State::Idle | State::Limit));
+        let mut best: Option<(f64, (f64, i64, usize))> = None;
+        for step in [full, SEAM_SLOW, SEAM_SLOWER] {
+            if step < full || (step == SEAM_SLOWER && !slow) {
                 break;
+            }
+            if best.is_some_and(|(_, b)| b.0 == step) {
+                continue;
             }
             let least = ((SEAM_LEAST_MS / step).ceil() as usize).min(room);
             if least < LEAST_FRAMES || (step == full && (least as f64) * step < SEAM_LEAST_MS) {
                 continue;
             }
             let (apart, usual, first, frames) = self.closest(geo, cells, fps, step, least, room)?;
-            best = Some((step, first, frames));
+            let jump = apart as f64 / usual.max(1) as f64;
+            if best.is_none_or(|b| jump < b.0) {
+                best = Some((jump, (step, first, frames)));
+            }
             // Hardly to be seen among the changes from frame to frame.
-            if apart <= usual / 4 {
+            if jump <= 0.25 {
                 break;
             }
         }
-        best
+        best.map(|b| b.1)
     }
 
     /// The stretch of `least` to `most` steps where the frame after its last is most like its
@@ -3215,36 +3225,6 @@ pub mod tests {
             }
         }
         assert!(parts > 40, "{parts}");
-    }
-
-    #[test]
-    fn a_clawd_who_moved_long_enough_holds_still() {
-        let mut art = Art::new(&Pictures::default());
-        let g = Geometry::new(64, &[0], Labels::Never, false, false);
-        let mut comp = Composer::default();
-        let mut draws = |state, t| {
-            art.compose(
-                &mut comp,
-                g.size(),
-                1.0,
-                &g,
-                &[cell(state)],
-                &[],
-                None,
-                Labels::Never,
-                15,
-                t,
-            )
-        };
-        assert!(draws(State::Idle, 5_000).is_some());
-        assert!((1..9).any(|k| draws(State::Idle, 5_000 + k * 200).is_some()));
-        draws(State::Idle, 25_000);
-        for k in 1..9 {
-            assert!(draws(State::Idle, 25_000 + k * 700).is_none());
-        }
-        // At work he never does.
-        draws(State::Working, 900_000);
-        assert!((1..9).any(|k| draws(State::Working, 900_000 + k * 200).is_some()));
     }
 
     fn agent(id: &str, since: i64, end: Option<(End, i64)>) -> Agent {

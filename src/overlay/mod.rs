@@ -110,11 +110,6 @@ const CODEX_SETTLE: Duration = Duration::from_millis(200);
 const CODEX_OPENS: Duration = Duration::from_millis(2500);
 /// Codex's own words send the overlay looking for new terminals at most this often.
 const CODEX_SCAN_EVERY: Duration = Duration::from_secs(2);
-/// A Clawd who fell asleep, or finished, moves for this long; then he lies still.
-const REST_IDLE_MS: i64 = 20_000;
-const REST_DONE_MS: i64 = 90_000;
-/// How often a label beside a still Clawd is brought up to date ("done 5m").
-const REST_LABEL: Duration = Duration::from_secs(20);
 /// How long a session whose file went away is not brought back from the process list (the
 /// process takes a moment to exit).
 const ENDED_GRACE: Duration = Duration::from_secs(10);
@@ -539,8 +534,6 @@ struct Runtime {
     rss_looked: Instant,
     /// When the ceiling last had memory given back.
     held: Instant,
-    /// Nothing on screen moves.
-    resting: bool,
     /// The screen's scale, as of the last frame.
     scale: f32,
     gov: Governor,
@@ -672,20 +665,6 @@ impl Governor {
     fn wait(&self, want: u32) -> Duration {
         Duration::from_secs_f64(1.0 / self.rate.min(want.max(1) as f64))
     }
-}
-
-/// How long a Clawd moves for what he shows, before he lies still (None: for as long as it lasts).
-fn moves_for(state: State) -> Option<i64> {
-    match state {
-        State::Idle => Some(REST_IDLE_MS),
-        State::Done => Some(REST_DONE_MS),
-        _ => None,
-    }
-}
-
-/// Whether nothing of a cell moves any more.
-fn rests(c: &Cell, now: i64) -> bool {
-    c.minis.is_empty() && moves_for(c.state).is_some_and(|ms| now - c.since >= ms)
 }
 
 /// A stack is drawn in no more pixels than this: each takes 12 bytes (the frame, and the two
@@ -1146,7 +1125,6 @@ impl Runtime {
             trim_at: Some(Instant::now() + SETTLED),
             rss_looked: Instant::now(),
             held: Instant::now(),
-            resting: false,
             scale: 1.0,
             gov: Governor::starting(),
             pointer_seen: None,
@@ -1268,16 +1246,6 @@ impl Runtime {
                 self.sync_codex();
             }
             if self.trim_at.is_some_and(|t| t <= Instant::now()) {
-                if self.resting
-                    && let (Some(w), Some(a)) = (&mut self.win, &mut self.art)
-                {
-                    // He lies still: neither the next buffers nor the loops played are needed.
-                    w.drop_free_buffers();
-                    for r in self.reels.drain(..) {
-                        w.drop_sheet(r.id);
-                    }
-                    a.trim();
-                }
                 if self.rows.is_empty() {
                     // (After the list, only if there is much: see layout.)
                     let much = crate::util::process_rss().is_none_or(|b| b > ROOM_AFTER);
@@ -3083,8 +3051,7 @@ impl Runtime {
             && self.hover.is_none()
             && self.drag.is_none()
             && !self.frozen
-            && w.sheet_fits()
-            && !cells.iter().all(|c| rests(c, now));
+            && w.sheet_fits();
         if alone {
             // (A frame due at any other time than it asked for: something happened.)
             let told = |r: &reel::Reel| r.due == Some(at) && w.has_sheet(r.id);
@@ -3146,7 +3113,6 @@ impl Runtime {
                 }
                 self.next_frame = Some(Instant::now() + Duration::from_millis(wait));
                 r.due = self.next_frame;
-                self.resting = false;
                 if self.rss_looked.elapsed() > RSS_LOOK {
                     self.rss_looked = Instant::now();
                     crate::util::keep_small();
@@ -3199,23 +3165,10 @@ impl Runtime {
             self.next_frame = Some(Instant::now() + Duration::from_millis(100));
             return;
         }
-        // Asleep, or long done: he lies still, and costs nothing, until something happens. Only
-        // what his label says of the time goes on.
-        if self.cells.iter().all(|c| rests(c, now)) {
-            if !self.resting {
-                self.resting = true;
-                self.trim_at = Some(Instant::now() + Duration::from_millis(400));
-            }
-            let says_time = labels == Labels::Always || self.hover.is_some();
-            self.next_frame = says_time.then(|| Instant::now() + REST_LABEL);
-            return;
-        }
-        self.resting = false;
         // Agents (coming, building, celebrating, going) move at the full rate.
         let fastest = self
             .cells
             .iter()
-            .filter(|c| !rests(c, now))
             .map(|c| {
                 if c.minis.is_empty() {
                     Art::fps(c.state, fps)
