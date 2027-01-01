@@ -22,7 +22,7 @@ notify = { version = "9.0.0", default-features = false }
 psl = "2"
 regex-lite = "0.1.9"
 roxmltree = "0.21.2"
-rusqlite = "0.43.0"
+rusqlite = "0.44.0"
 rust-embed = "8.14.0"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 sd-notify = "0.5.0"
